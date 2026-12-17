@@ -1,16 +1,22 @@
 package mihon.core.migration
 
+import io.mockk.every
+import io.mockk.mockkObject
 import io.mockk.slot
 import io.mockk.spyk
+import io.mockk.unmockkObject
 import io.mockk.verify
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.newSingleThreadContext
-import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.jupiter.api.AfterAll
+import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertInstanceOf
@@ -20,6 +26,7 @@ import org.junit.jupiter.api.Test
 
 class MigratorTest {
 
+    private lateinit var strategyScope: CoroutineScope
     lateinit var migrationCompletedListener: MigrationCompletedListener
     lateinit var migrationContext: MigrationContext
     lateinit var migrationJobFactory: MigrationJobFactory
@@ -27,14 +34,23 @@ class MigratorTest {
 
     @BeforeEach
     fun initilize() {
+        strategyScope = CoroutineScope(Dispatchers.Main + Job())
+        mockkObject(Migrator)
+        every { Migrator.scope } returns strategyScope
         migrationContext = MigrationContext(false)
-        migrationJobFactory = spyk(MigrationJobFactory(migrationContext, CoroutineScope(Dispatchers.Main + Job())))
+        migrationJobFactory = spyk(MigrationJobFactory(migrationContext, strategyScope))
         migrationCompletedListener = spyk<MigrationCompletedListener>(block = {})
         migrationStrategyFactory = spyk(MigrationStrategyFactory(migrationJobFactory, migrationCompletedListener))
     }
 
+    @AfterEach
+    fun cleanupScope() {
+        strategyScope.cancel()
+        unmockkObject(Migrator)
+    }
+
     @Test
-    fun initialVersion() = runBlocking {
+    fun initialVersion() = runTest {
         val strategy = migrationStrategyFactory.create(0, 1)
         assertInstanceOf(InitialMigrationStrategy::class.java, strategy)
 
@@ -42,6 +58,7 @@ class MigratorTest {
         val execute = strategy(listOf(Migration.of(Migration.ALWAYS) { true }, Migration.of(2f) { false }))
 
         execute.await()
+        runCurrent()
 
         verify { migrationJobFactory.create(capture(migrations)) }
         assertEquals(1, migrations.captured.size)
@@ -49,7 +66,7 @@ class MigratorTest {
     }
 
     @Test
-    fun sameVersion() = runBlocking {
+    fun sameVersion() = runTest {
         val strategy = migrationStrategyFactory.create(1, 1)
         assertInstanceOf(NoopMigrationStrategy::class.java, strategy)
 
@@ -62,7 +79,7 @@ class MigratorTest {
     }
 
     @Test
-    fun noMigrations() = runBlocking {
+    fun noMigrations() = runTest {
         val strategy = migrationStrategyFactory.create(1, 2)
         assertInstanceOf(VersionRangeMigrationStrategy::class.java, strategy)
 
@@ -75,7 +92,7 @@ class MigratorTest {
     }
 
     @Test
-    fun smallMigration() = runBlocking {
+    fun smallMigration() = runTest {
         val strategy = migrationStrategyFactory.create(1, 2)
         assertInstanceOf(VersionRangeMigrationStrategy::class.java, strategy)
 
@@ -83,6 +100,7 @@ class MigratorTest {
         val execute = strategy(listOf(Migration.of(Migration.ALWAYS) { true }, Migration.of(2f) { true }))
 
         execute.await()
+        runCurrent()
 
         verify { migrationJobFactory.create(capture(migrations)) }
         assertEquals(2, migrations.captured.size)
@@ -90,7 +108,7 @@ class MigratorTest {
     }
 
     @Test
-    fun largeMigration() = runBlocking {
+    fun largeMigration() = runTest {
         val input = listOf(
             Migration.of(Migration.ALWAYS) { true },
             Migration.of(2f) { true },
@@ -111,6 +129,7 @@ class MigratorTest {
         val execute = strategy(input)
 
         execute.await()
+        runCurrent()
 
         verify { migrationJobFactory.create(capture(migrations)) }
         assertEquals(10, migrations.captured.size)
@@ -118,7 +137,7 @@ class MigratorTest {
     }
 
     @Test
-    fun withinRangeMigration() = runBlocking {
+    fun withinRangeMigration() = runTest {
         val strategy = migrationStrategyFactory.create(1, 2)
         assertInstanceOf(VersionRangeMigrationStrategy::class.java, strategy)
 
@@ -132,6 +151,7 @@ class MigratorTest {
         )
 
         execute.await()
+        runCurrent()
 
         verify { migrationJobFactory.create(capture(migrations)) }
         assertEquals(2, migrations.captured.size)
@@ -140,7 +160,7 @@ class MigratorTest {
 
     companion object {
 
-        val mainThreadSurrogate = newSingleThreadContext("UI thread")
+        val mainThreadSurrogate = StandardTestDispatcher()
 
         @BeforeAll
         @JvmStatic
@@ -152,7 +172,6 @@ class MigratorTest {
         @JvmStatic
         fun tearDown() {
             Dispatchers.resetMain() // reset the main dispatcher to the original Main dispatcher
-            mainThreadSurrogate.close()
         }
     }
 }
