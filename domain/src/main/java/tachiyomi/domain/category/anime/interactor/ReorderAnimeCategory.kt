@@ -11,15 +11,23 @@ import tachiyomi.domain.category.model.CategoryUpdate
 
 class ReorderAnimeCategory(
     private val categoryRepository: AnimeCategoryRepository,
+    private val requireUnbound: Boolean = false,
 ) {
 
     private val mutex = Mutex()
 
-    suspend fun await(category: Category, newIndex: Int) = withNonCancellableContext {
+    suspend fun await(
+        category: Category,
+        newIndex: Int,
+        isCurrent: () -> Boolean = { true },
+    ) = withNonCancellableContext {
+        if (!isCurrent()) return@withNonCancellableContext Result.Unchanged
         mutex.withLock {
+            if (!isCurrent()) return@withNonCancellableContext Result.Unchanged
             val categories = categoryRepository.getAllAnimeCategories()
                 .filterNot(Category::isSystemCategory)
                 .toMutableList()
+            if (!isCurrent()) return@withNonCancellableContext Result.Unchanged
 
             val currentIndex = categories.indexOfFirst { it.id == category.id }
             if (currentIndex == -1) {
@@ -36,7 +44,12 @@ class ReorderAnimeCategory(
                     )
                 }
 
-                categoryRepository.updatePartialAnimeCategories(updates)
+                if (!isCurrent()) return@withNonCancellableContext Result.Unchanged
+                if (requireUnbound) {
+                    categoryRepository.updateUnboundCategories(updates, isCurrent)
+                } else {
+                    categoryRepository.updatePartialAnimeCategories(updates)
+                }
                 Result.Success
             } catch (e: Exception) {
                 logcat(LogPriority.ERROR, e)

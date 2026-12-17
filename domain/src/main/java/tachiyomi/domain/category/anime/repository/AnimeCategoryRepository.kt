@@ -1,10 +1,26 @@
 package tachiyomi.domain.category.anime.repository
 
+import aniyomi.domain.sync.causal.AssociationCategory
 import kotlinx.coroutines.flow.Flow
 import tachiyomi.domain.category.model.Category
 import tachiyomi.domain.category.model.CategoryUpdate
 
 interface AnimeCategoryRepository {
+
+    suspend fun updateUnboundCategories(updates: List<CategoryUpdate>, isCurrent: () -> Boolean): Unit =
+        error("Guarded category writer is unavailable")
+
+    suspend fun previewCategoryDeletion(categoryId: Long): AssociationCategory? =
+        error("Category deletion preview is unavailable")
+
+    suspend fun deleteUnboundCategory(preview: AssociationCategory, isCurrent: () -> Boolean): Unit =
+        error("Category deletion preview is unavailable")
+
+    suspend fun deleteUnboundCategory(categoryId: Long, isCurrent: () -> Boolean): Unit =
+        error("Guarded category deletion is unavailable")
+
+    suspend fun toggleUnboundCategoryHidden(categoryId: Long, isCurrent: () -> Boolean): Unit =
+        error("Guarded category presentation is unavailable")
 
     suspend fun getAnimeCategory(id: Long): Category?
 

@@ -15,6 +15,8 @@ class GetMangaCategories(
         return categoryRepository.getCategoriesByMangaIdAsFlow(mangaId)
     }
 
+    suspend fun awaitOne(categoryId: Long): Category? = categoryRepository.getMangaCategory(categoryId)
+
     suspend fun await(): List<Category> {
         return categoryRepository.getAllMangaCategories()
     }

@@ -15,4 +15,14 @@ class SetMangaCategories(
             logcat(LogPriority.ERROR, e)
         }
     }
+    suspend fun await(mangaId: Long, categoryIds: List<Long>, isCurrent: () -> Boolean): Boolean {
+        if (!isCurrent()) return false
+        return try {
+            mangaRepository.setMangaCategories(mangaId, categoryIds, isCurrent)
+            true
+        } catch (e: Exception) {
+            logcat(LogPriority.ERROR, e)
+            false
+        }
+    }
 }

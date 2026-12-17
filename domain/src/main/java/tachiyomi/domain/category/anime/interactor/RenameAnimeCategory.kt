@@ -9,16 +9,27 @@ import tachiyomi.domain.category.model.CategoryUpdate
 
 class RenameAnimeCategory(
     private val categoryRepository: AnimeCategoryRepository,
+    private val requireUnbound: Boolean = false,
 ) {
 
-    suspend fun await(categoryId: Long, name: String) = withNonCancellableContext {
+    suspend fun await(
+        categoryId: Long,
+        name: String,
+        isCurrent: () -> Boolean = { true },
+    ) = withNonCancellableContext {
+        if (!isCurrent()) return@withNonCancellableContext Result.Expired
         val update = CategoryUpdate(
             id = categoryId,
             name = name,
         )
 
         try {
-            categoryRepository.updatePartialAnimeCategory(update)
+            if (!isCurrent()) return@withNonCancellableContext Result.Expired
+            if (requireUnbound) {
+                categoryRepository.updateUnboundCategories(listOf(update), isCurrent)
+            } else {
+                categoryRepository.updatePartialAnimeCategory(update)
+            }
             Result.Success
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e)
@@ -26,9 +37,11 @@ class RenameAnimeCategory(
         }
     }
 
-    suspend fun await(category: Category, name: String) = await(category.id, name)
+    suspend fun await(category: Category, name: String, isCurrent: () -> Boolean = { true }) =
+        await(category.id, name, isCurrent)
 
     sealed interface Result {
+        data object Expired : Result
         data object Success : Result
         data class InternalError(val error: Throwable) : Result
     }

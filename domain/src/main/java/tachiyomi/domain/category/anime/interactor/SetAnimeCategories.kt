@@ -15,4 +15,14 @@ class SetAnimeCategories(
             logcat(LogPriority.ERROR, e)
         }
     }
+    suspend fun await(animeId: Long, categoryIds: List<Long>, isCurrent: () -> Boolean): Boolean {
+        if (!isCurrent()) return false
+        return try {
+            animeRepository.setAnimeCategories(animeId, categoryIds, isCurrent)
+            true
+        } catch (e: Exception) {
+            logcat(LogPriority.ERROR, e)
+            false
+        }
+    }
 }

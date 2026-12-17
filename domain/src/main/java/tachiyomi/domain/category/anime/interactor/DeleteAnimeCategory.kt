@@ -1,5 +1,6 @@
 package tachiyomi.domain.category.anime.interactor
 
+import aniyomi.domain.sync.causal.AssociationCategory
 import logcat.LogPriority
 import tachiyomi.core.common.util.lang.withNonCancellableContext
 import tachiyomi.core.common.util.system.logcat
@@ -12,17 +13,41 @@ class DeleteAnimeCategory(
     private val categoryRepository: AnimeCategoryRepository,
     private val libraryPreferences: LibraryPreferences,
     private val downloadPreferences: DownloadPreferences,
+    private val requireUnbound: Boolean = false,
 ) {
 
-    suspend fun await(categoryId: Long) = withNonCancellableContext {
+    suspend fun preview(categoryId: Long): AssociationCategory {
+        require(categoryId > 0) { "System category is not editable" }
+        return requireNotNull(categoryRepository.previewCategoryDeletion(categoryId))
+    }
+
+    suspend fun await(categoryId: Long, isCurrent: () -> Boolean = { true }) =
+        awaitInternal(categoryId, null, isCurrent)
+
+    suspend fun await(preview: AssociationCategory, isCurrent: () -> Boolean = { true }) =
+        awaitInternal(preview.localId, preview, isCurrent)
+
+    private suspend fun awaitInternal(
+        categoryId: Long,
+        preview: AssociationCategory?,
+        isCurrent: () -> Boolean,
+    ) = withNonCancellableContext {
+        if (!isCurrent()) return@withNonCancellableContext Result.Expired
         try {
-            categoryRepository.deleteAnimeCategory(categoryId)
+            if (!isCurrent()) return@withNonCancellableContext Result.Expired
+            if (preview != null) {
+                categoryRepository.deleteUnboundCategory(preview, isCurrent)
+            } else if (requireUnbound) {
+                error("Category deletion requires an observed preview")
+            } else {
+                categoryRepository.deleteAnimeCategory(categoryId)
+            }
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e)
             return@withNonCancellableContext Result.InternalError(e)
         }
 
-        val categories = categoryRepository.getAllAnimeCategories()
+        val categories = if (requireUnbound) emptyList() else categoryRepository.getAllAnimeCategories()
         val updates = categories.mapIndexed { index, category ->
             CategoryUpdate(
                 id = category.id,
@@ -30,28 +55,18 @@ class DeleteAnimeCategory(
             )
         }
 
-        val defaultCategory = libraryPreferences.defaultAnimeCategory().get()
-        if (defaultCategory == categoryId.toInt()) {
-            libraryPreferences.defaultAnimeCategory().delete()
-        }
-
-        val categoryPreferences = listOf(
-            libraryPreferences.animeUpdateCategories(),
-            libraryPreferences.animeUpdateCategoriesExclude(),
-            downloadPreferences.removeExcludeAnimeCategories(),
-            downloadPreferences.downloadNewEpisodeCategories(),
-            downloadPreferences.downloadNewEpisodeCategoriesExclude(),
-        )
-        val categoryIdString = categoryId.toString()
-        categoryPreferences.forEach { preference ->
-            val ids = preference.get()
-            if (categoryIdString !in ids) return@forEach
-            preference.set(ids.minus(categoryIdString))
-        }
+        val localReferencesRemain = libraryPreferences.defaultAnimeCategory().get().toLong() == categoryId ||
+            listOf(
+                libraryPreferences.animeUpdateCategories(),
+                libraryPreferences.animeUpdateCategoriesExclude(),
+                downloadPreferences.removeExcludeAnimeCategories(),
+                downloadPreferences.downloadNewEpisodeCategories(),
+                downloadPreferences.downloadNewEpisodeCategoriesExclude(),
+            ).any { categoryId.toString() in it.get() }
 
         try {
-            categoryRepository.updatePartialAnimeCategories(updates)
-            Result.Success
+            if (!requireUnbound) categoryRepository.updatePartialAnimeCategories(updates)
+            if (localReferencesRemain) Result.LocalReferencesPending else Result.Success
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e)
             Result.InternalError(e)
@@ -59,7 +74,9 @@ class DeleteAnimeCategory(
     }
 
     sealed interface Result {
+        data object Expired : Result
         data object Success : Result
+        data object LocalReferencesPending : Result
         data class InternalError(val error: Throwable) : Result
     }
 }

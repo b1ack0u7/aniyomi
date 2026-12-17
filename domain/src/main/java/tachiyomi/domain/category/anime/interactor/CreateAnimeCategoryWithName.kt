@@ -18,8 +18,10 @@ class CreateAnimeCategoryWithName(
             return sort.type.flag or sort.direction.flag
         }
 
-    suspend fun await(name: String): Result = withNonCancellableContext {
+    suspend fun await(name: String, isCurrent: () -> Boolean = { true }): Result = withNonCancellableContext {
+        if (!isCurrent()) return@withNonCancellableContext Result.Expired
         val categories = categoryRepository.getAllAnimeCategories()
+        if (!isCurrent()) return@withNonCancellableContext Result.Expired
         val nextOrder = categories.maxOfOrNull { it.order }?.plus(1) ?: 0
         val newCategory = Category(
             id = 0,
@@ -30,6 +32,7 @@ class CreateAnimeCategoryWithName(
         )
 
         try {
+            if (!isCurrent()) return@withNonCancellableContext Result.Expired
             categoryRepository.insertAnimeCategory(newCategory)
             Result.Success
         } catch (e: Exception) {
@@ -39,6 +42,7 @@ class CreateAnimeCategoryWithName(
     }
 
     sealed interface Result {
+        data object Expired : Result
         data object Success : Result
         data class InternalError(val error: Throwable) : Result
     }

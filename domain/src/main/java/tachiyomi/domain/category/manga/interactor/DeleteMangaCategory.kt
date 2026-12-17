@@ -1,5 +1,6 @@
 package tachiyomi.domain.category.manga.interactor
 
+import aniyomi.domain.sync.causal.AssociationCategory
 import logcat.LogPriority
 import tachiyomi.core.common.util.lang.withNonCancellableContext
 import tachiyomi.core.common.util.system.logcat
@@ -12,17 +13,41 @@ class DeleteMangaCategory(
     private val categoryRepository: MangaCategoryRepository,
     private val libraryPreferences: LibraryPreferences,
     private val downloadPreferences: DownloadPreferences,
+    private val requireUnbound: Boolean = false,
 ) {
 
-    suspend fun await(categoryId: Long) = withNonCancellableContext {
+    suspend fun preview(categoryId: Long): AssociationCategory {
+        require(categoryId > 0) { "System category is not editable" }
+        return requireNotNull(categoryRepository.previewCategoryDeletion(categoryId))
+    }
+
+    suspend fun await(categoryId: Long, isCurrent: () -> Boolean = { true }) =
+        awaitInternal(categoryId, null, isCurrent)
+
+    suspend fun await(preview: AssociationCategory, isCurrent: () -> Boolean = { true }) =
+        awaitInternal(preview.localId, preview, isCurrent)
+
+    private suspend fun awaitInternal(
+        categoryId: Long,
+        preview: AssociationCategory?,
+        isCurrent: () -> Boolean,
+    ) = withNonCancellableContext {
+        if (!isCurrent()) return@withNonCancellableContext Result.Expired
         try {
-            categoryRepository.deleteMangaCategory(categoryId)
+            if (!isCurrent()) return@withNonCancellableContext Result.Expired
+            if (preview != null) {
+                categoryRepository.deleteUnboundCategory(preview, isCurrent)
+            } else if (requireUnbound) {
+                error("Category deletion requires an observed preview")
+            } else {
+                categoryRepository.deleteMangaCategory(categoryId)
+            }
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e)
             return@withNonCancellableContext Result.InternalError(e)
         }
 
-        val categories = categoryRepository.getAllMangaCategories()
+        val categories = if (requireUnbound) emptyList() else categoryRepository.getAllMangaCategories()
         val updates = categories.mapIndexed { index, category ->
             CategoryUpdate(
                 id = category.id,
@@ -30,28 +55,18 @@ class DeleteMangaCategory(
             )
         }
 
-        val defaultCategory = libraryPreferences.defaultMangaCategory().get()
-        if (defaultCategory == categoryId.toInt()) {
-            libraryPreferences.defaultMangaCategory().delete()
-        }
-
-        val categoryPreferences = listOf(
-            libraryPreferences.mangaUpdateCategories(),
-            libraryPreferences.mangaUpdateCategories(),
-            downloadPreferences.removeExcludeCategories(),
-            downloadPreferences.downloadNewChapterCategories(),
-            downloadPreferences.downloadNewChapterCategoriesExclude(),
-        )
-        val categoryIdString = categoryId.toString()
-        categoryPreferences.forEach { preference ->
-            val ids = preference.get()
-            if (categoryIdString !in ids) return@forEach
-            preference.set(ids.minus(categoryIdString))
-        }
+        val localReferencesRemain = libraryPreferences.defaultMangaCategory().get().toLong() == categoryId ||
+            listOf(
+                libraryPreferences.mangaUpdateCategories(),
+                libraryPreferences.mangaUpdateCategoriesExclude(),
+                downloadPreferences.removeExcludeCategories(),
+                downloadPreferences.downloadNewChapterCategories(),
+                downloadPreferences.downloadNewChapterCategoriesExclude(),
+            ).any { categoryId.toString() in it.get() }
 
         try {
-            categoryRepository.updatePartialMangaCategories(updates)
-            Result.Success
+            if (!requireUnbound) categoryRepository.updatePartialMangaCategories(updates)
+            if (localReferencesRemain) Result.LocalReferencesPending else Result.Success
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e)
             Result.InternalError(e)
@@ -59,7 +74,9 @@ class DeleteMangaCategory(
     }
 
     sealed interface Result {
+        data object Expired : Result
         data object Success : Result
+        data object LocalReferencesPending : Result
         data class InternalError(val error: Throwable) : Result
     }
 }
