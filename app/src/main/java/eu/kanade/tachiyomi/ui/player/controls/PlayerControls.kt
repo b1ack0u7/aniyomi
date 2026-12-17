@@ -45,6 +45,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -74,10 +75,6 @@ import eu.kanade.tachiyomi.ui.player.controls.components.TextPlayerUpdate
 import eu.kanade.tachiyomi.ui.player.controls.components.ThumbnailPreview
 import eu.kanade.tachiyomi.ui.player.controls.components.VolumeSlider
 import eu.kanade.tachiyomi.ui.player.controls.components.sheets.toFixed
-import eu.kanade.tachiyomi.ui.player.settings.AudioPreferences
-import eu.kanade.tachiyomi.ui.player.settings.GesturePreferences
-import eu.kanade.tachiyomi.ui.player.settings.PlayerPreferences
-import eu.kanade.tachiyomi.ui.player.settings.SubtitlePreferences
 import `is`.xyz.mpv.MPVLib
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.delay
@@ -86,8 +83,6 @@ import tachiyomi.presentation.core.components.material.padding
 import tachiyomi.presentation.core.i18n.stringResource
 import tachiyomi.presentation.core.util.collectAsState
 import tachiyomi.source.local.entries.anime.LocalAnimeSource
-import uy.kohesive.injekt.Injekt
-import uy.kohesive.injekt.api.get
 
 @Suppress("CompositionLocalAllowlist")
 val LocalPlayerButtonsClickEvent = staticCompositionLocalOf { {} }
@@ -99,10 +94,11 @@ fun PlayerControls(
     modifier: Modifier = Modifier,
 ) {
     val spacing = MaterialTheme.padding
-    val playerPreferences = remember { Injekt.get<PlayerPreferences>() }
-    val gesturePreferences = remember { Injekt.get<GesturePreferences>() }
-    val audioPreferences = remember { Injekt.get<AudioPreferences>() }
-    val subtitlePreferences = remember { Injekt.get<SubtitlePreferences>() }
+    val sessionPreferences = LocalPlayerSessionPreferences.current
+    val playerPreferences = sessionPreferences.player
+    val gesturePreferences = sessionPreferences.gesture
+    val audioPreferences = sessionPreferences.audio
+    val subtitlePreferences = sessionPreferences.subtitle
     val interactionSource = remember { MutableInteractionSource() }
 
     val controlsShown by viewModel.controlsShown.collectAsState()
@@ -291,7 +287,7 @@ fun PlayerControls(
                 }
 
                 val currentPlayerUpdate by viewModel.playerUpdate.collectAsState()
-                val aspectRatio by playerPreferences.aspectState().collectAsState()
+                val aspectRatio by viewModel.videoAspect.collectAsState()
                 LaunchedEffect(currentPlayerUpdate, aspectRatio) {
                     if (currentPlayerUpdate is PlayerUpdates.DoubleSpeed || currentPlayerUpdate is PlayerUpdates.None) {
                         return@LaunchedEffect
@@ -402,26 +398,25 @@ fun PlayerControls(
                     val invertDuration by playerPreferences.invertDuration().collectAsState()
                     val readAhead by viewModel.readAhead.collectAsState()
                     val preciseSeeking by gesturePreferences.playerSmoothSeek().collectAsState()
-                    SeekbarWithTimers(
-                        playerPosition = position,
-                        seekPosition = seekPosition,
-                        isSeeking = isSeeking,
-                        duration = duration,
-                        readAheadValue = readAhead,
-                        onValueChange = {
-                            viewModel.updateSeekPos(it)
-                            viewModel.updateIsSeeking(true)
-                        },
-                        onValueChangeFinished = {
-                            viewModel.updatePlayBackPos(seekPosition)
-                            viewModel.updateIsSeeking(false)
-                            viewModel.seekTo(seekPosition.toInt(), preciseSeeking)
-                        },
-                        timersInverted = Pair(false, invertDuration),
-                        durationTimerOnCLick = { playerPreferences.invertDuration().set(!invertDuration) },
-                        positionTimerOnClick = {},
-                        chapters = chapters,
-                    )
+                    val episode by viewModel.currentEpisode.collectAsState()
+                    key(episode?.id) {
+                        SeekbarWithTimers(
+                            playerPosition = position,
+                            seekPosition = seekPosition,
+                            isSeeking = isSeeking,
+                            duration = duration,
+                            readAheadValue = readAhead,
+                            onValueChange = {
+                                viewModel.updateSeekPos(it)
+                                viewModel.updateIsSeeking(true)
+                            },
+                            onValueChangeFinished = { viewModel.finishSeek(preciseSeeking) },
+                            timersInverted = Pair(false, invertDuration),
+                            durationTimerOnCLick = { playerPreferences.invertDuration().set(!invertDuration) },
+                            positionTimerOnClick = {},
+                            chapters = chapters,
+                        )
+                    }
                 }
 
                 val mediaTitle by viewModel.mediaTitle.collectAsState()
@@ -455,7 +450,7 @@ fun PlayerControls(
                     )
                 }
                 // Top right controls
-                val autoPlayEnabled by playerPreferences.autoplayEnabled().collectAsState()
+                val autoPlayEnabled by viewModel.autoPlayEnabled.collectAsState()
                 val isEpisodeOnline by viewModel.isEpisodeOnline.collectAsState()
                 AnimatedVisibility(
                     controlsShown && !areControlsLocked,
@@ -520,7 +515,7 @@ fun PlayerControls(
                         isPipAvailable = activity.isPipSupportedAndEnabled,
                         onPipClick = {
                             if (!viewModel.isLoadingEpisode.value) {
-                                activity.enterPictureInPictureMode(activity.createPipParams())
+                                activity.tryEnterPictureInPicture()
                             }
                         },
                         onAspectClick = {
@@ -648,6 +643,7 @@ fun PlayerControls(
                 viewModel.showSheet(Sheets.None)
                 viewModel.unpause()
             },
+            isIncognito = viewModel.isIncognito,
             onOpenPanel = viewModel::showPanel,
             onDismissRequest = { viewModel.showSheet(Sheets.None) },
             dismissSheet = dismissSheet,

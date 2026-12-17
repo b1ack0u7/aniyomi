@@ -59,6 +59,7 @@ import eu.kanade.tachiyomi.util.system.copyToClipboard
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
 import tachiyomi.i18n.MR
+import tachiyomi.i18n.aniyomi.AYMR
 import tachiyomi.presentation.core.components.ScrollbarLazyColumn
 import tachiyomi.presentation.core.components.material.Scaffold
 import tachiyomi.presentation.core.components.material.padding
@@ -79,13 +80,16 @@ fun MangaExtensionDetailsScreen(
 ) {
     val uriHandler = LocalUriHandler.current
     val url = remember(state.extension) {
-        val regex = """https://raw.githubusercontent.com/(.+?)/(.+?)/.+""".toRegex()
-        regex.find(state.extension?.repoUrl.orEmpty())
-            ?.let {
-                val (user, repo) = it.destructured
-                "https://github.com/$user/$repo"
+        state.extension?.storeWebsite?.takeIf { it.isNotBlank() }
+            ?: state.extension?.repoUrl?.takeIf { it.isNotBlank() }?.let { repoUrl ->
+                val regex = """https://raw.githubusercontent.com/(.+?)/(.+?)/.+""".toRegex()
+                regex.find(repoUrl)
+                    ?.let {
+                        val (user, repo) = it.destructured
+                        "https://github.com/$user/$repo"
+                    }
+                    ?: repoUrl
             }
-            ?: state.extension?.repoUrl
     }
 
     Scaffold(
@@ -352,7 +356,7 @@ private fun DetailsHeader(
         TextPreferenceWidget(
             modifier = Modifier.padding(horizontal = MaterialTheme.padding.small),
             title = stringResource(MR.strings.pref_incognito_mode),
-            subtitle = stringResource(MR.strings.pref_incognito_mode_extension_summary),
+            subtitle = stringResource(AYMR.strings.pref_incognito_mode_extension_summary),
             icon = ImageVector.vectorResource(R.drawable.ic_glasses_24dp),
             widget = {
                 Row(
@@ -360,11 +364,12 @@ private fun DetailsHeader(
                 ) {
                     Switch(
                         checked = extIncognitoMode,
-                        onCheckedChange = onExtIncognitoChange,
+                        onCheckedChange = null,
                         modifier = Modifier.padding(start = TrailingWidgetBuffer),
                     )
                 }
             },
+            onPreferenceClick = { onExtIncognitoChange(!extIncognitoMode) },
         )
 
         HorizontalDivider()

@@ -72,6 +72,7 @@ class BackupReader(
     private val parser: ProtoBuf,
     private val legacy: Boolean = false,
     private val collectMetadata: Boolean = true,
+    private val collectExtensions: Boolean = true,
 ) : Closeable {
     private val metadata = Buffer()
     private var entryLength = NO_ENTRY
@@ -117,7 +118,9 @@ class BackupReader(
                 return type
             }
 
-            val destination = metadata.takeIf { collectMetadata && field in METADATA_FIELDS }
+            val destination = metadata.takeIf {
+                collectMetadata && field in METADATA_FIELDS && (collectExtensions || field != EXTENSION_FIELD)
+            }
             destination?.writeVarint(tag)
             when (wireType) {
                 WIRE_TYPE_VARINT -> {
@@ -226,6 +229,7 @@ private const val WIRE_TYPE_FIXED32 = 5
 private const val MANGA_FIELD = 1L
 private const val LEGACY_ANIME_FIELD = 3L
 private const val ANIME_FIELD = 501L
+private const val EXTENSION_FIELD = 504L
 private const val MAX_FIELD_NUMBER = 0x1FFFFFFFL
 private const val NO_ENTRY = -1L
 private val TITLE_FIELDS = setOf(MANGA_FIELD, LEGACY_ANIME_FIELD, ANIME_FIELD)

@@ -32,3 +32,24 @@ val backupCategoryMapper = { category: Category ->
         hidden = category.hidden,
     )
 }
+
+internal class BackupCategoryLayout(source: List<BackupCategory>) {
+    // The portable format stores membership references in the order field.
+    val categories = source.sortedWith(compareBy(BackupCategory::order, BackupCategory::name, BackupCategory::id))
+        .let { ordered ->
+            if (ordered.distinctBy { it.order }.size == ordered.size) {
+                ordered
+            } else {
+                ordered.mapIndexed { order, category ->
+                    BackupCategory(category.name, order.toLong(), category.id, category.flags, category.hidden)
+                }
+            }
+        }
+    val ordersById = categories.associate { it.id to it.order }
+
+    init {
+        require(ordersById.size == categories.size)
+    }
+
+    fun orders(ids: List<Long>): List<Long> = ids.mapNotNull(ordersById::get).distinct().sorted()
+}

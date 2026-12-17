@@ -13,20 +13,29 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.ForegroundInfo
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkInfo
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.hippo.unifile.UniFile
 import eu.kanade.tachiyomi.data.backup.BackupNotifier
-import eu.kanade.tachiyomi.data.backup.restore.BackupRestoreJob
+import eu.kanade.tachiyomi.data.backup.restore.ReviewedBackupRestoreJob
 import eu.kanade.tachiyomi.data.notification.Notifications
 import eu.kanade.tachiyomi.util.system.cancelNotification
 import eu.kanade.tachiyomi.util.system.isRunning
 import eu.kanade.tachiyomi.util.system.setForegroundSafely
 import eu.kanade.tachiyomi.util.system.workManager
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import logcat.LogPriority
+import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.backup.service.BackupPreferences
+import tachiyomi.domain.backup.service.BackupScheduleClock
 import tachiyomi.domain.storage.service.StorageManager
+import tachiyomi.i18n.aniyomi.AYMR
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import java.util.concurrent.TimeUnit
@@ -36,14 +45,24 @@ class BackupCreateJob(private val context: Context, workerParams: WorkerParamete
 
     private val notifier = BackupNotifier(context)
 
-    override suspend fun doWork(): Result {
-        val isAutoBackup = inputData.getBoolean(IS_AUTO_BACKUP_KEY, true)
+    override suspend fun doWork(): Result = creationMutex.withLock { createBackup() }
 
-        if (isAutoBackup && BackupRestoreJob.isRunning(context)) return Result.retry()
+    private suspend fun createBackup(): Result {
+        val isAutoBackup = inputData.getBoolean(IS_AUTO_BACKUP_KEY, true)
+        val manual = !isAutoBackup || inputData.getBoolean(SCHEDULED_MANUAL_KEY, false)
+
+        if (isAutoBackup && ReviewedBackupRestoreJob.isAnyRestoreRunning(context)) return Result.retry()
 
         val uri = inputData.getString(LOCATION_URI_KEY)?.toUri()
             ?: getAutomaticBackupLocation()
-            ?: return Result.failure()
+            ?: run {
+                if (!manual) {
+                    notifier.showAutoBackupError(
+                        context.stringResource(AYMR.strings.backup_schedule_failed),
+                    )
+                }
+                return Result.failure(workDataOf(BACKUP_FINISHED_AT to System.currentTimeMillis()))
+            }
 
         setForegroundSafely()
 
@@ -52,14 +71,28 @@ class BackupCreateJob(private val context: Context, workerParams: WorkerParamete
 
         return try {
             val location = BackupCreator(context, isAutoBackup).backup(uri, options)
-            if (!isAutoBackup) {
+            BackupScheduleClock(Injekt.get()).completed(
+                BackupScheduleClock.Destination.LOCAL,
+                System.currentTimeMillis(),
+            )
+            if (manual) {
+                setupTask(context)
                 notifier.showBackupComplete(UniFile.fromUri(context, location.toUri())!!)
             }
-            Result.success()
+            Result.success(workDataOf(BACKUP_FINISHED_AT to System.currentTimeMillis()))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e)
-            if (!isAutoBackup) notifier.showBackupError(e.message)
-            Result.failure()
+            if (manual) {
+                notifier.showBackupError(e.message)
+            } else {
+                notifier.showAutoBackupError(
+                    e.message?.takeIf { it.isNotBlank() }
+                        ?: context.stringResource(AYMR.strings.backup_schedule_failed),
+                )
+            }
+            Result.failure(workDataOf(BACKUP_FINISHED_AT to System.currentTimeMillis()))
         } finally {
             context.cancelNotification(Notifications.ID_BACKUP_PROGRESS)
         }
@@ -83,6 +116,8 @@ class BackupCreateJob(private val context: Context, workerParams: WorkerParamete
     }
 
     companion object {
+        private val creationMutex = Mutex()
+
         fun isManualJobRunning(context: Context): Boolean {
             return context.workManager.isRunning(TAG_MANUAL)
         }
@@ -105,12 +140,35 @@ class BackupCreateJob(private val context: Context, workerParams: WorkerParamete
                     .addTag(TAG_AUTO)
                     .setConstraints(constraints)
                     .setInputData(workDataOf(IS_AUTO_BACKUP_KEY to true))
+                    .apply {
+                        BackupScheduleClock(backupPreferences).next(
+                            BackupScheduleClock.Destination.LOCAL,
+                            interval,
+                            System.currentTimeMillis(),
+                        )?.let { setNextScheduleTimeOverride(it) }
+                    }
                     .build()
 
                 context.workManager.enqueueUniquePeriodicWork(TAG_AUTO, ExistingPeriodicWorkPolicy.UPDATE, request)
             } else {
                 context.workManager.cancelUniqueWork(TAG_AUTO)
             }
+        }
+
+        fun startScheduledNow(context: Context) {
+            val request = OneTimeWorkRequestBuilder<BackupCreateJob>()
+                .addTag(TAG_MANUAL)
+                .addTag("$BACKUP_REQUESTED_AT${System.currentTimeMillis()}")
+                .setInputData(workDataOf(IS_AUTO_BACKUP_KEY to true, SCHEDULED_MANUAL_KEY to true))
+                .build()
+            context.workManager.enqueueUniqueWork(TAG_MANUAL, ExistingWorkPolicy.KEEP, request)
+        }
+
+        fun observe(context: Context): Flow<List<WorkInfo>> = combine(
+            context.workManager.getWorkInfosByTagFlow(TAG_MANUAL),
+            context.workManager.getWorkInfosByTagFlow(TAG_AUTO),
+        ) { manual, auto ->
+            mergeBackupWorkInfos(manual, auto)
         }
 
         fun startNow(context: Context, uri: Uri, options: BackupOptions) {
@@ -121,6 +179,7 @@ class BackupCreateJob(private val context: Context, workerParams: WorkerParamete
             )
             val request = OneTimeWorkRequestBuilder<BackupCreateJob>()
                 .addTag(TAG_MANUAL)
+                .addTag("$BACKUP_REQUESTED_AT${System.currentTimeMillis()}")
                 .setInputData(inputData)
                 .build()
             context.workManager.enqueueUniqueWork(TAG_MANUAL, ExistingWorkPolicy.KEEP, request)
@@ -134,3 +193,17 @@ private const val TAG_MANUAL = "$TAG_AUTO:manual"
 private const val IS_AUTO_BACKUP_KEY = "is_auto_backup" // Boolean
 private const val LOCATION_URI_KEY = "location_uri" // String
 private const val OPTIONS_KEY = "options" // BooleanArray
+
+private const val SCHEDULED_MANUAL_KEY = "scheduled_manual"
+
+internal const val BACKUP_FINISHED_AT = "backup_finished_at"
+
+internal const val BACKUP_REQUESTED_AT = "backup_requested_at:"
+
+internal fun mergeBackupWorkInfos(
+    manual: List<WorkInfo>,
+    periodic: List<WorkInfo>,
+): List<WorkInfo> {
+    val activeOrFinishedPeriodic = periodic.filter { it.state == WorkInfo.State.RUNNING || it.state.isFinished }
+    return (manual + activeOrFinishedPeriodic).distinctBy { it.id }
+}

@@ -64,6 +64,7 @@ import eu.kanade.presentation.player.components.ExposedTextDropDownMenu
 import eu.kanade.presentation.player.components.SliderItem
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.ui.player.controls.CARDS_MAX_WIDTH
+import eu.kanade.tachiyomi.ui.player.controls.LocalPlayerSessionPreferences
 import eu.kanade.tachiyomi.ui.player.controls.panelCardsColors
 import eu.kanade.tachiyomi.ui.player.settings.SubtitleJustification
 import eu.kanade.tachiyomi.ui.player.settings.SubtitlePreferences
@@ -85,7 +86,7 @@ import uy.kohesive.injekt.api.get
 fun SubtitleSettingsTypographyCard(
     modifier: Modifier = Modifier,
 ) {
-    val preferences = remember { Injekt.get<SubtitlePreferences>() }
+    val preferences = LocalPlayerSessionPreferences.current.subtitle
     val storageManager = remember { Injekt.get<StorageManager>() }
     var isExpanded by remember { mutableStateOf(true) }
 

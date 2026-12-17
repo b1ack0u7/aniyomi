@@ -4,6 +4,7 @@ import app.cash.sqldelight.db.QueryResult
 import app.cash.sqldelight.db.SqlDriver
 import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
 import io.kotest.matchers.shouldBe
+import io.kotest.matchers.shouldNotBe
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.ValueSource
@@ -134,7 +135,10 @@ class LibrarySchemaMigrationTest {
                 scalar("SELECT count(*) FROM $newHistory") shouldBe "0"
                 scalar("SELECT count(*) FROM ${stack}_track") shouldBe "0"
                 scalar("SELECT count(*) FROM ${stack}_category") shouldBe "0"
-                scalar("SELECT count(*) FROM extension_repos") shouldBe "1"
+                scalar("SELECT count(*) FROM extension_store") shouldBe "1"
+                scalar(
+                    "SELECT index_url || '|' || name || '|' || badge_label || '|' || is_legacy FROM extension_store",
+                ) shouldBe "https://example.test/repo.json|Repo|Repo|1"
                 assertIntegrity()
             }
         }
@@ -211,6 +215,20 @@ class LibrarySchemaMigrationTest {
         }
     }
 
+    @Test
+    fun `schema canonicalization ignores token spacing but preserves quoted values and constraints`() {
+        canonicalSchemaSql("CREATE TABLE sample (value TEXT CHECK(value IN ('A  B', '--literal')))") shouldBe
+            canonicalSchemaSql("create table sample(value text check (value in ('A  B','--literal'))) -- comment")
+        canonicalSchemaSql("CREATE TABLE sample(value TEXT DEFAULT 'A  B')") shouldNotBe
+            canonicalSchemaSql("CREATE TABLE sample(value TEXT DEFAULT 'A B')")
+        canonicalSchemaSql("CREATE TABLE sample(value TEXT DEFAULT 'A')") shouldNotBe
+            canonicalSchemaSql("CREATE TABLE sample(value TEXT DEFAULT 'a')")
+        canonicalSchemaSql("CREATE TABLE sample(value INTEGER CHECK(value > 0))") shouldNotBe
+            canonicalSchemaSql("CREATE TABLE sample(value INTEGER)")
+        canonicalSchemaSql("CREATE TABLE \"quoted name\"(value TEXT DEFAULT 'it''s /* literal */')") shouldBe
+            canonicalSchemaSql("CREATE /* comment */ TABLE \"quoted name\" (value TEXT DEFAULT 'it''s /* literal */')")
+    }
+
     @ParameterizedTest
     @ValueSource(strings = ["manga", "anime"])
     fun `migrated schema matches a fresh installation`(stack: String) {
@@ -220,6 +238,23 @@ class LibrarySchemaMigrationTest {
                 if (stack == "anime") AnimeDatabase.Schema.create(fresh) else Database.Schema.create(fresh)
                 fixture.schemaObjects(fixture.driver) shouldBe fixture.schemaObjects(fresh)
             }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = ["manga", "anime"])
+    fun `system category delete trigger uses single-quoted literal and blocks deleting id 0`(stack: String) {
+        Fixture(stack).use { fixture ->
+            fixture.migrate()
+            val triggerSql = requireNotNull(
+                fixture.scalar(
+                    "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'system_category_delete_trigger'",
+                ),
+            )
+            triggerSql.contains("'System category cannot be deleted'") shouldBe true
+            triggerSql.contains('"') shouldBe false
+            val failure = runCatching { fixture.execute("DELETE FROM category WHERE id = 0") }.exceptionOrNull()
+            requireNotNull(failure).message?.contains("System category cannot be deleted") shouldBe true
         }
     }
 
@@ -424,8 +459,7 @@ class LibrarySchemaMigrationTest {
             { cursor ->
                 val objects = mutableListOf<String>()
                 while (cursor.next().value) {
-                    objects += cursor.getString(0)!!.replace(Regex("--[^\\n]*"), "")
-                        .replace(Regex("\\s+"), " ").trim().lowercase()
+                    objects += canonicalSchemaSql(cursor.getString(0)!!)
                 }
                 QueryResult.Value(objects)
             },
@@ -441,4 +475,38 @@ class LibrarySchemaMigrationTest {
 
         override fun close() = driver.close()
     }
+}
+
+private fun canonicalSchemaSql(sql: String): String {
+    val tokens = mutableListOf<String>()
+    var index = 0
+    while (index < sql.length) {
+        val character = sql[index]
+        when {
+            character.isWhitespace() -> index++
+            sql.startsWith("--", index) -> index = sql.indexOf('\n', index).takeIf { it >= 0 } ?: sql.length
+            sql.startsWith("/*", index) -> {
+                val end = sql.indexOf("*/", index + 2)
+                require(end >= 0)
+                index = end + 2
+            }
+            character in "'\"`[" -> {
+                val closing = if (character == '[') ']' else character
+                val start = index++
+                while (index < sql.length) {
+                    if (sql[index++] == closing) {
+                        if (index < sql.length && sql[index] == closing) index++ else break
+                    }
+                }
+                tokens += sql.substring(start, index)
+            }
+            character.isLetterOrDigit() || character == '_' -> {
+                val start = index++
+                while (index < sql.length && (sql[index].isLetterOrDigit() || sql[index] == '_')) index++
+                tokens += sql.substring(start, index).lowercase()
+            }
+            else -> tokens += sql[index++].toString()
+        }
+    }
+    return tokens.joinToString(" ")
 }

@@ -13,7 +13,7 @@ class AnimeCategoriesRestorer(
     private val libraryPreferences: LibraryPreferences = Injekt.get(),
 ) {
 
-    suspend operator fun invoke(backupCategories: List<BackupCategory>) {
+    suspend operator fun invoke(backupCategories: List<BackupCategory>, reviewed: Boolean = false) {
         if (backupCategories.isNotEmpty()) {
             val dbCategories = getAnimeCategories.await()
             val dbCategoriesByName = dbCategories.associateBy { it.name }.toMutableMap()
@@ -24,11 +24,16 @@ class AnimeCategoriesRestorer(
                 .map {
                     val dbCategory = dbCategoriesByName[it.name]
                     if (dbCategory != null) {
-                        val hidden = it.hidden ?: return@map dbCategory
+                        val flags = it.flags.takeIf { reviewed }
+                        val hidden = it.hidden
+                        if (flags == null && hidden == null) return@map dbCategory
                         animeHandler.await {
-                            categoryQueries.update(null, null, null, if (hidden) 1L else 0L, dbCategory.id)
+                            categoryQueries.update(null, null, flags, hidden?.let { if (it) 1L else 0L }, dbCategory.id)
                         }
-                        return@map dbCategory.copy(hidden = hidden).also { category ->
+                        return@map dbCategory.copy(
+                            hidden = hidden ?: dbCategory.hidden,
+                            flags = flags ?: dbCategory.flags,
+                        ).also { category ->
                             dbCategoriesByName[category.name] = category
                         }
                     }
@@ -45,6 +50,7 @@ class AnimeCategoriesRestorer(
                         .also { category -> dbCategoriesByName[category.name] = category }
                 }
 
+            if (reviewed) return
             libraryPreferences.categorizedDisplaySettings().set(
                 (dbCategories + categories)
                     .distinctBy { it.flags }

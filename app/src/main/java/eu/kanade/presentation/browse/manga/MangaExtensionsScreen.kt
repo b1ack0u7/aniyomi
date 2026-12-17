@@ -27,6 +27,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ProvideTextStyle
@@ -47,21 +48,25 @@ import androidx.compose.ui.unit.dp
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import dev.icerock.moko.resources.StringResource
+import eu.kanade.domain.source.service.SourcePreferences
 import eu.kanade.presentation.browse.BaseBrowseItem
 import eu.kanade.presentation.browse.manga.components.MangaExtensionIcon
+import eu.kanade.presentation.components.IncognitoBadge
 import eu.kanade.presentation.components.WarningBanner
 import eu.kanade.presentation.entries.components.DotSeparatorNoSpaceText
-import eu.kanade.presentation.more.settings.screen.browse.MangaExtensionReposScreen
+import eu.kanade.presentation.more.settings.screen.browse.MangaExtensionStoresScreen
 import eu.kanade.presentation.util.animateItemFastScroll
 import eu.kanade.presentation.util.rememberRequestPackageInstallsPermissionState
 import eu.kanade.tachiyomi.extension.InstallStep
 import eu.kanade.tachiyomi.extension.manga.model.MangaExtension
 import eu.kanade.tachiyomi.ui.browse.manga.extension.MangaExtensionUiModel
 import eu.kanade.tachiyomi.ui.browse.manga.extension.MangaExtensionsScreenModel
+import eu.kanade.tachiyomi.ui.browse.manga.extension.isInstallableSyncedExtension
 import eu.kanade.tachiyomi.util.system.LocaleHelper
 import eu.kanade.tachiyomi.util.system.launchRequestPackageInstallsPermission
-import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.toImmutableList
 import tachiyomi.i18n.MR
+import tachiyomi.i18n.aniyomi.AYMR
 import tachiyomi.presentation.core.components.FastScrollLazyColumn
 import tachiyomi.presentation.core.components.material.PullRefresh
 import tachiyomi.presentation.core.components.material.padding
@@ -71,8 +76,11 @@ import tachiyomi.presentation.core.screens.EmptyScreen
 import tachiyomi.presentation.core.screens.EmptyScreenAction
 import tachiyomi.presentation.core.screens.LoadingScreen
 import tachiyomi.presentation.core.theme.header
+import tachiyomi.presentation.core.util.collectAsState
 import tachiyomi.presentation.core.util.plus
 import tachiyomi.presentation.core.util.secondaryItemAlpha
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.get
 
 @Composable
 fun MangaExtensionScreen(
@@ -88,7 +96,9 @@ fun MangaExtensionScreen(
     onTrustExtension: (MangaExtension.Untrusted) -> Unit,
     onOpenExtension: (MangaExtension.Installed) -> Unit,
     onClickUpdateAll: () -> Unit,
+    onClickInstallAllSynced: () -> Unit,
     onRefresh: () -> Unit,
+    onToggleAccountFilter: (() -> Unit)? = null,
 ) {
     val navigator = LocalNavigator.currentOrThrow
 
@@ -100,21 +110,33 @@ fun MangaExtensionScreen(
         when {
             state.isLoading -> LoadingScreen(Modifier.padding(contentPadding))
             state.isEmpty -> {
-                val msg = if (!searchQuery.isNullOrEmpty()) {
-                    MR.strings.no_results_found
-                } else {
-                    MR.strings.empty_screen
+                val msg = when {
+                    !searchQuery.isNullOrEmpty() -> MR.strings.no_results_found
+                    state.fromSyncOnly -> AYMR.strings.sync_extensions_empty_account_filter
+                    else -> MR.strings.empty_screen
                 }
-                EmptyScreen(
-                    stringRes = msg,
-                    modifier = Modifier.padding(contentPadding),
-                    actions = persistentListOf(
+                val actions = buildList {
+                    if (state.fromSyncOnly && onToggleAccountFilter != null) {
+                        add(
+                            EmptyScreenAction(
+                                stringRes = AYMR.strings.sync_extensions_show_all,
+                                icon = Icons.Outlined.Public,
+                                onClick = onToggleAccountFilter,
+                            ),
+                        )
+                    }
+                    add(
                         EmptyScreenAction(
                             stringRes = MR.strings.label_extension_repos,
                             icon = Icons.Outlined.Settings,
-                            onClick = { navigator.push(MangaExtensionReposScreen()) },
+                            onClick = { navigator.push(MangaExtensionStoresScreen()) },
                         ),
-                    ),
+                    )
+                }.toImmutableList()
+                EmptyScreen(
+                    stringRes = msg,
+                    modifier = Modifier.padding(contentPadding),
+                    actions = actions,
                 )
             }
             else -> {
@@ -130,6 +152,7 @@ fun MangaExtensionScreen(
                     onTrustExtension = onTrustExtension,
                     onOpenExtension = onOpenExtension,
                     onClickUpdateAll = onClickUpdateAll,
+                    onClickInstallAllSynced = onClickInstallAllSynced,
                 )
             }
         }
@@ -149,12 +172,15 @@ private fun ExtensionContent(
     onTrustExtension: (MangaExtension.Untrusted) -> Unit,
     onOpenExtension: (MangaExtension.Installed) -> Unit,
     onClickUpdateAll: () -> Unit,
+    onClickInstallAllSynced: () -> Unit,
 ) {
     val context = LocalContext.current
     var trustState by remember { mutableStateOf<MangaExtension.Untrusted?>(null) }
     var loadError by remember { mutableStateOf<String?>(null) }
     val clipboard = LocalClipboardManager.current
     val installGranted = rememberRequestPackageInstallsPermissionState(initialValue = true)
+    val sourcePreferences = remember { Injekt.get<SourcePreferences>() }
+    val incognitoExtensions by sourcePreferences.incognitoMangaExtensions().collectAsState()
 
     FastScrollLazyColumn(
         contentPadding = contentPadding + topSmallPaddingValues,
@@ -166,6 +192,43 @@ private fun ExtensionContent(
                     modifier = Modifier.clickable {
                         context.launchRequestPackageInstallsPermission()
                     },
+                )
+            }
+        }
+
+        if (state.fromSyncOnly && state.isRefreshing) {
+            item(key = "extension-sync-loading-repos") {
+                Row(
+                    modifier = Modifier
+                        .padding(
+                            horizontal = MaterialTheme.padding.medium,
+                            vertical = MaterialTheme.padding.small,
+                        )
+                        .secondaryItemAlpha(),
+                    horizontalArrangement = Arrangement.spacedBy(MaterialTheme.padding.small),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                    )
+                    Text(
+                        text = stringResource(AYMR.strings.ext_sync_loading_repos),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+        } else if (state.showNoExtensionReposHint) {
+            item(key = "extension-sync-no-repos-hint") {
+                Text(
+                    text = stringResource(AYMR.strings.ext_sync_no_repos_hint),
+                    modifier = Modifier
+                        .padding(
+                            horizontal = MaterialTheme.padding.medium,
+                            vertical = MaterialTheme.padding.small,
+                        )
+                        .secondaryItemAlpha(),
+                    style = MaterialTheme.typography.bodySmall,
                 )
             }
         }
@@ -185,6 +248,28 @@ private fun ExtensionContent(
                                             text = stringResource(MR.strings.ext_update_all),
                                             style = LocalTextStyle.current.copy(
                                                 color = MaterialTheme.colorScheme.onPrimary,
+                                            ),
+                                        )
+                                    }
+                                }
+                            } else if (
+                                header.textRes == AYMR.strings.sync_extensions_available_in_account &&
+                                items.any { it.isInstallableSyncedExtension() }
+                            ) {
+                                {
+                                    val waitingForRepos = state.fromSyncOnly && state.isRefreshing
+                                    Button(
+                                        onClick = { onClickInstallAllSynced() },
+                                        enabled = !waitingForRepos,
+                                    ) {
+                                        Text(
+                                            text = stringResource(AYMR.strings.sync_extensions_install_all),
+                                            style = LocalTextStyle.current.copy(
+                                                color = if (waitingForRepos) {
+                                                    LocalContentColor.current
+                                                } else {
+                                                    MaterialTheme.colorScheme.onPrimary
+                                                },
                                             ),
                                         )
                                     }
@@ -221,6 +306,8 @@ private fun ExtensionContent(
                 ExtensionItem(
                     modifier = Modifier.animateItemFastScroll(),
                     item = item,
+                    fromSyncOnly = state.fromSyncOnly,
+                    isIncognito = item.extension.pkgName in incognitoExtensions,
                     onClickItem = {
                         when (it) {
                             is MangaExtension.Available -> onInstallExtension(it)
@@ -299,6 +386,8 @@ private fun ExtensionContent(
 @Composable
 private fun ExtensionItem(
     item: MangaExtensionUiModel.Item,
+    fromSyncOnly: Boolean,
+    isIncognito: Boolean,
     onClickItem: (MangaExtension) -> Unit,
     onLongClickItem: (MangaExtension) -> Unit,
     onClickItemCancel: (MangaExtension) -> Unit,
@@ -354,6 +443,9 @@ private fun ExtensionItem(
         ExtensionItemContent(
             extension = extension,
             installStep = installStep,
+            syncedInstallSource = item.syncedInstallSource,
+            fromSyncOnly = fromSyncOnly,
+            isIncognito = isIncognito,
             modifier = Modifier.weight(1f),
         )
     }
@@ -363,17 +455,29 @@ private fun ExtensionItem(
 private fun ExtensionItemContent(
     extension: MangaExtension,
     installStep: InstallStep,
+    syncedInstallSource: MangaExtensionUiModel.InstallSource?,
+    fromSyncOnly: Boolean,
+    isIncognito: Boolean,
     modifier: Modifier = Modifier,
 ) {
     Column(
         modifier = modifier.padding(start = MaterialTheme.padding.medium),
     ) {
-        Text(
-            text = extension.name,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            style = MaterialTheme.typography.bodyMedium,
-        )
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = extension.name,
+                modifier = Modifier.weight(1f, fill = false),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            if (isIncognito) {
+                IncognitoBadge()
+            }
+        }
         // Won't look good but it's not like we can ellipsize overflowing content
         FlowRow(
             modifier = Modifier.secondaryItemAlpha(),
@@ -393,6 +497,25 @@ private fun ExtensionItemContent(
                     Text(
                         text = extension.versionName,
                     )
+                }
+
+                val provenanceRes = when {
+                    fromSyncOnly && extension is MangaExtension.Available -> syncedInstallSource?.labelRes
+                    extension is MangaExtension.Available && extension.cloudCandidate != null ->
+                        AYMR.strings.sync_extensions_from_account
+                    extension is MangaExtension.Installed && extension.updateFromSync ->
+                        if (fromSyncOnly) {
+                            AYMR.strings.ext_sync_source_account
+                        } else {
+                            AYMR.strings.sync_extensions_from_account
+                        }
+                    else -> null
+                }
+                if (provenanceRes != null) {
+                    if (extension.versionName.isNotEmpty()) {
+                        DotSeparatorNoSpaceText()
+                    }
+                    Text(text = stringResource(provenanceRes))
                 }
 
                 val warning = when {
@@ -487,7 +610,7 @@ private fun ExtensionItemActions(
                         }
                     }
                     is MangaExtension.Available -> {
-                        if (extension.sources.isNotEmpty()) {
+                        if (extension.sources.any { it.baseUrl.isNotBlank() }) {
                             IconButton(
                                 onClick = { onClickItemSecondaryAction(extension) },
                             ) {

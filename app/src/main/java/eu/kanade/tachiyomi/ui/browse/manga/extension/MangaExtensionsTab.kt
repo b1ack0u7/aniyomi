@@ -15,12 +15,12 @@ import cafe.adriel.voyager.navigator.currentOrThrow
 import eu.kanade.presentation.browse.manga.MangaExtensionScreen
 import eu.kanade.presentation.components.AppBar
 import eu.kanade.presentation.components.TabContent
-import eu.kanade.presentation.more.settings.screen.browse.MangaExtensionReposScreen
+import eu.kanade.presentation.more.settings.screen.browse.MangaExtensionStoresScreen
 import eu.kanade.tachiyomi.extension.manga.model.MangaExtension
 import eu.kanade.tachiyomi.ui.browse.manga.extension.details.MangaExtensionDetailsScreen
 import eu.kanade.tachiyomi.ui.webview.WebViewScreen
 import eu.kanade.tachiyomi.util.system.isPackageInstalled
-import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.toImmutableList
 import tachiyomi.i18n.MR
 import tachiyomi.i18n.aniyomi.AYMR
 import tachiyomi.presentation.core.i18n.stringResource
@@ -28,6 +28,8 @@ import tachiyomi.presentation.core.i18n.stringResource
 @Composable
 fun mangaExtensionsTab(
     extensionsScreenModel: MangaExtensionsScreenModel,
+    showAccountFilter: Boolean = true,
+    navigateUp: (() -> Unit)? = null,
 ): TabContent {
     val navigator = LocalNavigator.currentOrThrow
     val context = LocalContext.current
@@ -39,16 +41,35 @@ fun mangaExtensionsTab(
         titleRes = AYMR.strings.label_manga_extensions,
         badgeNumber = state.updates.takeIf { it > 0 },
         searchEnabled = true,
-        actions = persistentListOf(
-            AppBar.OverflowAction(
-                title = stringResource(MR.strings.action_filter),
-                onClick = { navigator.push(MangaExtensionFilterScreen()) },
-            ),
-            AppBar.OverflowAction(
-                title = stringResource(MR.strings.label_extension_repos),
-                onClick = { navigator.push(MangaExtensionReposScreen()) },
-            ),
-        ),
+        navigateUp = navigateUp,
+        actions = buildList {
+            if (showAccountFilter) {
+                add(
+                    AppBar.OverflowAction(
+                        title = stringResource(
+                            if (state.fromSyncOnly) {
+                                AYMR.strings.sync_extensions_show_all
+                            } else {
+                                AYMR.strings.sync_extensions_only_account
+                            },
+                        ),
+                        onClick = extensionsScreenModel::toggleAccountFilter,
+                    ),
+                )
+            }
+            add(
+                AppBar.OverflowAction(
+                    title = stringResource(MR.strings.action_filter),
+                    onClick = { navigator.push(MangaExtensionFilterScreen()) },
+                ),
+            )
+            add(
+                AppBar.OverflowAction(
+                    title = stringResource(MR.strings.label_extension_repos),
+                    onClick = { navigator.push(MangaExtensionStoresScreen()) },
+                ),
+            )
+        }.toImmutableList(),
         content = { contentPadding, _ ->
             MangaExtensionScreen(
                 state = state,
@@ -70,8 +91,9 @@ fun mangaExtensionsTab(
                 },
                 onClickItemCancel = extensionsScreenModel::cancelInstallUpdateExtension,
                 onClickUpdateAll = extensionsScreenModel::updateAllExtensions,
+                onClickInstallAllSynced = extensionsScreenModel::installAllSyncedExtensions,
                 onOpenWebView = { extension ->
-                    extension.sources.getOrNull(0)?.let {
+                    extension.sources.firstOrNull { it.baseUrl.isNotBlank() }?.let {
                         navigator.push(
                             WebViewScreen(
                                 url = it.baseUrl,
@@ -87,6 +109,7 @@ fun mangaExtensionsTab(
                 onUninstallExtension = { extensionsScreenModel.uninstallExtension(it) },
                 onUpdateExtension = extensionsScreenModel::updateExtension,
                 onRefresh = extensionsScreenModel::findAvailableExtensions,
+                onToggleAccountFilter = extensionsScreenModel::toggleAccountFilter.takeIf { showAccountFilter },
             )
 
             privateExtensionToUninstall?.let { extension ->

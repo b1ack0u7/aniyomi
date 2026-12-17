@@ -203,7 +203,19 @@ class LibrarySchemaPreservationTest {
                     .values.toList() shouldBe historyBefore.values.toList()
                 snapshot("${stack}_track", trackFields.map { if (it == "_id") "id" else it }, "id = 50")
                     .values.toList() shouldBe trackBefore.values.toList()
-                snapshot("extension_repos", columns("extension_repos")) shouldBe repoBefore
+                scalar("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'extension_repos'") shouldBe
+                    "0"
+                snapshot("extension_store", columns("extension_store")) shouldBe linkedMapOf(
+                    "index_url" to "'https://repo.example.test/repo.json'",
+                    "name" to repoBefore["name"],
+                    "badge_label" to repoBefore["short_name"],
+                    "signing_key" to repoBefore["signing_key_fingerprint"],
+                    "contact_website" to repoBefore["website"],
+                    "contact_discord" to "NULL",
+                    "is_legacy" to "1",
+                    "extension_list_url" to "NULL",
+                    "icon_url" to "NULL",
+                )
                 scalar("SELECT name || ':' || flags || ':' || hidden FROM category WHERE id = 4") shouldBe "Hidden:77:1"
                 scalar("SELECT sort FROM category WHERE id = 4") shouldBe "0"
                 scalar("SELECT category_id FROM ${stack}_category WHERE id = 6 AND $titleForeignKey = 10") shouldBe "4"

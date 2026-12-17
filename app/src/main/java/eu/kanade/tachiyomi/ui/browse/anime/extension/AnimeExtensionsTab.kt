@@ -15,12 +15,12 @@ import cafe.adriel.voyager.navigator.currentOrThrow
 import eu.kanade.presentation.browse.anime.AnimeExtensionScreen
 import eu.kanade.presentation.components.AppBar
 import eu.kanade.presentation.components.TabContent
-import eu.kanade.presentation.more.settings.screen.browse.AnimeExtensionReposScreen
+import eu.kanade.presentation.more.settings.screen.browse.AnimeExtensionStoresScreen
 import eu.kanade.tachiyomi.extension.anime.model.AnimeExtension
 import eu.kanade.tachiyomi.ui.browse.anime.extension.details.AnimeExtensionDetailsScreen
 import eu.kanade.tachiyomi.ui.webview.WebViewScreen
 import eu.kanade.tachiyomi.util.system.isPackageInstalled
-import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.toImmutableList
 import tachiyomi.i18n.MR
 import tachiyomi.i18n.aniyomi.AYMR
 import tachiyomi.presentation.core.i18n.stringResource
@@ -28,6 +28,8 @@ import tachiyomi.presentation.core.i18n.stringResource
 @Composable
 fun animeExtensionsTab(
     extensionsScreenModel: AnimeExtensionsScreenModel,
+    showAccountFilter: Boolean = true,
+    navigateUp: (() -> Unit)? = null,
 ): TabContent {
     val navigator = LocalNavigator.currentOrThrow
     val context = LocalContext.current
@@ -39,20 +41,39 @@ fun animeExtensionsTab(
         titleRes = AYMR.strings.label_anime_extensions,
         badgeNumber = state.updates.takeIf { it > 0 },
         searchEnabled = true,
-        actions = persistentListOf(
-            AppBar.OverflowAction(
-                title = stringResource(MR.strings.action_filter),
-                onClick = {
-                    navigator.push(
-                        AnimeExtensionFilterScreen(),
-                    )
-                },
-            ),
-            AppBar.OverflowAction(
-                title = stringResource(MR.strings.label_extension_repos),
-                onClick = { navigator.push(AnimeExtensionReposScreen()) },
-            ),
-        ),
+        navigateUp = navigateUp,
+        actions = buildList {
+            if (showAccountFilter) {
+                add(
+                    AppBar.OverflowAction(
+                        title = stringResource(
+                            if (state.fromSyncOnly) {
+                                AYMR.strings.sync_extensions_show_all
+                            } else {
+                                AYMR.strings.sync_extensions_only_account
+                            },
+                        ),
+                        onClick = extensionsScreenModel::toggleAccountFilter,
+                    ),
+                )
+            }
+            add(
+                AppBar.OverflowAction(
+                    title = stringResource(MR.strings.action_filter),
+                    onClick = {
+                        navigator.push(
+                            AnimeExtensionFilterScreen(),
+                        )
+                    },
+                ),
+            )
+            add(
+                AppBar.OverflowAction(
+                    title = stringResource(MR.strings.label_extension_repos),
+                    onClick = { navigator.push(AnimeExtensionStoresScreen()) },
+                ),
+            )
+        }.toImmutableList(),
         content = { contentPadding, _ ->
             AnimeExtensionScreen(
                 state = state,
@@ -74,8 +95,9 @@ fun animeExtensionsTab(
                 },
                 onClickItemCancel = extensionsScreenModel::cancelInstallUpdateExtension,
                 onClickUpdateAll = extensionsScreenModel::updateAllExtensions,
+                onClickInstallAllSynced = extensionsScreenModel::installAllSyncedExtensions,
                 onOpenWebView = { extension ->
-                    extension.sources.getOrNull(0)?.let {
+                    extension.sources.firstOrNull { it.baseUrl.isNotBlank() }?.let {
                         navigator.push(
                             WebViewScreen(
                                 url = it.baseUrl,
@@ -92,6 +114,7 @@ fun animeExtensionsTab(
                 onUninstallExtension = { extensionsScreenModel.uninstallExtension(it) },
                 onUpdateExtension = extensionsScreenModel::updateExtension,
                 onRefresh = extensionsScreenModel::findAvailableExtensions,
+                onToggleAccountFilter = extensionsScreenModel::toggleAccountFilter.takeIf { showAccountFilter },
             )
 
             privateExtensionToUninstall?.let { extension ->

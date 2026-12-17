@@ -2,17 +2,24 @@ package eu.kanade.tachiyomi.extension.manga
 
 import android.content.Context
 import android.graphics.drawable.Drawable
+import android.os.Build
+import aniyomi.domain.sync.causal.Stack
 import eu.kanade.domain.extension.manga.interactor.TrustMangaExtension
 import eu.kanade.domain.source.service.SourcePreferences
-import eu.kanade.tachiyomi.extension.ExtensionUpdateNotifier
+import eu.kanade.tachiyomi.extension.ExtensionStoreCatalogState
 import eu.kanade.tachiyomi.extension.ExtensionUpdatePolicy
 import eu.kanade.tachiyomi.extension.InstallStep
+import eu.kanade.tachiyomi.extension.hasSignedExtensionUpdate
 import eu.kanade.tachiyomi.extension.manga.api.MangaExtensionApi
 import eu.kanade.tachiyomi.extension.manga.model.MangaExtension
 import eu.kanade.tachiyomi.extension.manga.model.MangaLoadResult
 import eu.kanade.tachiyomi.extension.manga.util.MangaExtensionInstallReceiver
 import eu.kanade.tachiyomi.extension.manga.util.MangaExtensionInstaller
 import eu.kanade.tachiyomi.extension.manga.util.MangaExtensionLoader
+import eu.kanade.tachiyomi.extension.sync.CloudExtensionCandidate
+import eu.kanade.tachiyomi.extension.sync.ExtensionInstallQueue
+import eu.kanade.tachiyomi.extension.sync.ExtensionSyncRegistry
+import eu.kanade.tachiyomi.extension.sync.ExtensionUpdatesRegistry
 import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -35,12 +42,15 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import logcat.LogPriority
+import mihon.domain.extensionstore.manga.interactor.GetMangaExtensionStore
+import mihon.domain.extensionstore.model.ExtensionStore
 import tachiyomi.core.common.util.lang.withUIContext
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.source.manga.model.StubMangaSource
 import tachiyomi.i18n.MR
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
+import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
@@ -55,6 +65,7 @@ class MangaExtensionManager(
     private val context: Context,
     private val preferences: SourcePreferences = Injekt.get(),
     private val trustExtension: TrustMangaExtension = Injekt.get(),
+    private val getExtensionStore: GetMangaExtensionStore = Injekt.get(),
 ) {
 
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -84,11 +95,32 @@ class MangaExtensionManager(
     val untrustedExtensionsFlow = untrustedExtensionsMapFlow.mapExtensions(scope)
 
     private val loadMutex = Mutex()
-    private var hasFetchedAvailableExtensions = false
-    private var availableCandidates: List<MangaExtension.Available> = emptyList()
+    private val fetchMutex = Mutex()
+    private val catalogState = ExtensionStoreCatalogState<MangaExtension.Available>(
+        pkgNameOf = MangaExtension.Available::pkgName,
+        signingKeyOf = MangaExtension.Available::repoSigningKey,
+        versionCodeOf = MangaExtension.Available::versionCode,
+        libVersionOf = MangaExtension.Available::libVersion,
+        repoUrlOf = MangaExtension.Available::repoUrl,
+        withRepoUrl = { ext, url -> ext.copy(repoUrl = url) },
+    )
 
     init {
         MangaExtensionInstallReceiver(InstallationListener()).register(context)
+        ExtensionInstallQueue.initialize(context)
+        scope.launch {
+            ExtensionSyncRegistry.candidates.collect {
+                loadMutex.withLock { updateAvailableExtensions() }
+            }
+        }
+        scope.launch {
+            getExtensionStore.subscribeAll().collect { stores ->
+                loadMutex.withLock {
+                    catalogState.onStoresChanged(stores)
+                    updateAvailableExtensions()
+                }
+            }
+        }
         scope.launch {
             merge(
                 flowOf(Unit),
@@ -140,10 +172,16 @@ class MangaExtensionManager(
         }
     }
 
+    @Volatile
     private var availableExtensionsSourcesData: Map<Long, StubMangaSource> = emptyMap()
 
     private fun setupAvailableExtensionsSourcesDataMap(extensions: List<MangaExtension.Available>) {
-        if (extensions.isEmpty()) return
+        if (extensions.isEmpty()) {
+            if (catalogState.configuredStores.isEmpty()) {
+                availableExtensionsSourcesData = emptyMap()
+            }
+            return
+        }
         availableExtensionsSourcesData = extensions
             .flatMap { ext -> ext.sources.map { it.toStubSource() } }
             .associateBy { it.id }
@@ -163,7 +201,8 @@ class MangaExtensionManager(
             untrustedExtensionsMapFlow.value = extensions
                 .filterIsInstance<MangaLoadResult.Untrusted>()
                 .associate { it.extension.pkgName to it.extension }
-            updateAvailableExtensions(availableCandidates)
+            updateAvailableExtensions()
+            ExtensionSyncRegistry.requestRefresh?.invoke()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
@@ -173,43 +212,108 @@ class MangaExtensionManager(
         }
     }
 
-    private fun updateAvailableExtensions(extensions: List<MangaExtension.Available>) {
-        availableCandidates = extensions
-        if (!hasFetchedAvailableExtensions) return
-        availableExtensionsMapFlow.value = extensions.groupBy { it.pkgName }.mapNotNull { (pkg, candidates) ->
+    private fun updateAvailableExtensions() {
+        val extensions = catalogState.availableCandidates
+        val shared = ExtensionSyncRegistry.candidates.value.filter { candidate ->
+            Stack.MANGA in candidate.stacks &&
+                candidate.minSdk <= Build.VERSION.SDK_INT &&
+                (candidate.abis.isEmpty() || candidate.abis.any { it in Build.SUPPORTED_ABIS }) &&
+                candidate.libVersionFor(Stack.MANGA) in MangaExtensionLoader.SUPPORTED_LIB_VERSIONS &&
+                (preferences.showNsfwSource().get() || !candidate.isNsfw)
+        }.map { candidate ->
+            MangaExtension.Available(
+                name = candidate.name,
+                pkgName = candidate.packageName,
+                versionName = candidate.versionName,
+                versionCode = candidate.versionCode,
+                libVersion = candidate.libVersionFor(Stack.MANGA),
+                lang = candidate.lang,
+                isNsfw = candidate.isNsfw,
+                sources = candidate.sources.map {
+                    MangaExtension.Available.MangaSource(it.id, it.lang, it.name, it.baseUrl)
+                },
+                apkUrl = "",
+                iconUrl = "",
+                repoUrl = "",
+                repoSigningKey = candidate.signatureHashes.sorted().firstOrNull().orEmpty(),
+                cloudCandidate = candidate,
+            )
+        }
+        val all = extensions + shared
+        availableExtensionsMapFlow.value = all.groupBy { it.pkgName }.mapNotNull { (pkg, candidates) ->
             val installed = installedExtensionsMapFlow.value[pkg]
+            val normalizedInstalledSigs = installed?.signatureHashes
+                ?.mapTo(HashSet()) { ExtensionStore.normalizeSigningKey(it) }
             ExtensionUpdatePolicy.select(
                 candidates,
-                installed?.signatureHashes,
-                MangaExtension.Available::repoSigningKey,
+                normalizedInstalledSigs,
+                { ExtensionStore.normalizeSigningKey(it.repoSigningKey) },
                 MangaExtension.Available::versionCode,
                 MangaExtension.Available::libVersion,
+                artifactHash = { it.cloudCandidate?.sha256 },
             )
-                ?.let { pkg to it }
+                ?.let { selected ->
+                    val sharedHashes = candidates.mapNotNull { candidate ->
+                        candidate.cloudCandidate?.takeIf {
+                            it.versionCode == selected.versionCode &&
+                                it.signatureHashes.any { sig ->
+                                    ExtensionStore.signingKeysMatch(sig, selected.repoSigningKey)
+                                }
+                        }?.sha256
+                    }.distinct()
+                    val resolved = if (selected.cloudCandidate == null && sharedHashes.size == 1) {
+                        selected.copy(expectedCloudSha256 = sharedHashes.single())
+                    } else {
+                        selected
+                    }
+                    pkg to resolved
+                }
         }.toMap()
         updatedInstalledExtensionsStatuses(availableExtensionsMapFlow.value.values.toList())
+        setupAvailableExtensionsSourcesDataMap(availableExtensionsMapFlow.value.values.toList())
+    }
+
+    internal suspend fun onStoresMigrated(swaps: Map<String, String>) {
+        if (swaps.isEmpty()) return
+        loadMutex.withLock {
+            catalogState.onStoresMigrated(swaps)
+            updateAvailableExtensions()
+        }
     }
 
     /**
      * Finds the available extensions in the [api] and updates [availableExtensionsMapFlow].
      */
-    suspend fun findAvailableExtensions() {
-        val extensions: List<MangaExtension.Available> = try {
+    suspend fun findAvailableExtensions() = fetchMutex.withLock {
+        val result = try {
             api.findExtensions()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e)
             withUIContext { context.toast(MR.strings.extension_api_error) }
-            emptyList()
+            return@withLock
         }
 
-        enableAdditionalSubLanguages(extensions)
+        if (result.configuredStores.isNotEmpty() && result.succeeded.isEmpty() && result.failed.isNotEmpty()) {
+            withUIContext { context.toast(MR.strings.extension_api_error) }
+        }
+
+        val currentStores = try {
+            getExtensionStore.getAll()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            result.configuredStores
+        }
 
         awaitInitialized()
-        loadMutex.withLock {
-            hasFetchedAvailableExtensions = true
-            updateAvailableExtensions(extensions)
+        val extensions = loadMutex.withLock {
+            catalogState.applyFetchResult(result, currentStores = currentStores)
+            updateAvailableExtensions()
+            catalogState.availableCandidates
         }
-        setupAvailableExtensionsSourcesDataMap(extensions)
+        enableAdditionalSubLanguages(extensions)
     }
 
     /**
@@ -255,24 +359,35 @@ class MangaExtensionManager(
 
         for ((pkgName, extension) in installedExtensionsMap) {
             val availableExt = availableExtensions.find { it.pkgName == pkgName }
+            val repository = catalogState.findMatchingCandidate(pkgName, extension.signatureHashes)
+            val matchingStore = catalogState.findMatchingStore(repository, extension.signatureHashes)
+            val isObsolete = catalogState.computeIsObsolete(
+                previousIsObsolete = extension.isObsolete,
+                signatureHashes = extension.signatureHashes,
+                hasMatchingListing = repository != null,
+            )
+            val repoUrl = matchingStore?.indexUrl ?: repository?.repoUrl
+            val storeWebsite = matchingStore?.contact?.website?.takeIf { it.isNotBlank() }
 
-            if (availableExt == null && !extension.isObsolete) {
-                installedExtensionsMap[pkgName] = extension.copy(isObsolete = true, hasUpdate = false, repoUrl = null)
-                changed = true
-            } else if (availableExt != null) {
-                val hasUpdate = extension.updateExists(availableExt)
-                if (extension.hasUpdate != hasUpdate) {
-                    installedExtensionsMap[pkgName] = extension.copy(
-                        hasUpdate = hasUpdate,
-                        isObsolete = false,
-                        repoUrl = availableExt.repoUrl,
-                    )
-                } else {
-                    installedExtensionsMap[pkgName] = extension.copy(
-                        isObsolete = false,
-                        repoUrl = availableExt.repoUrl,
-                    )
-                }
+            val updated = if (availableExt == null) {
+                extension.copy(
+                    isObsolete = isObsolete,
+                    hasUpdate = false,
+                    updateFromSync = false,
+                    repoUrl = repoUrl,
+                    storeWebsite = storeWebsite,
+                )
+            } else {
+                extension.copy(
+                    hasUpdate = extension.updateExists(availableExt),
+                    updateFromSync = availableExt.cloudCandidate != null,
+                    isObsolete = isObsolete,
+                    repoUrl = repoUrl,
+                    storeWebsite = storeWebsite,
+                )
+            }
+            if (updated != extension) {
+                installedExtensionsMap[pkgName] = updated
                 changed = true
             }
         }
@@ -289,9 +404,20 @@ class MangaExtensionManager(
      *
      * @param extension The extension to be installed.
      */
+    suspend fun installFromBackup(
+        file: File,
+        candidate: CloudExtensionCandidate,
+        eligible: () -> Boolean,
+        onRequested: () -> Unit = {},
+    ): InstallStep = installer.installFromBackup(file, candidate, eligible, onRequested)
+
     fun installExtension(extension: MangaExtension.Available): Flow<InstallStep> {
         val requestedExtension = extension.copy(pkgName = extension.pkgName.substringBefore('-'))
-        return installer.downloadAndInstall(api.getApkUrl(requestedExtension), requestedExtension)
+        return if (requestedExtension.cloudCandidate != null) {
+            installer.installFromCloud(requestedExtension)
+        } else {
+            installer.downloadAndInstall(api.getApkUrl(requestedExtension), requestedExtension)
+        }
     }
 
     /**
@@ -307,7 +433,9 @@ class MangaExtensionManager(
     }
 
     fun cancelInstallUpdateExtension(extension: MangaExtension) {
-        installer.cancelInstall(extension.pkgName.substringBefore('-'))
+        val packageName = extension.pkgName.substringBefore('-')
+        ExtensionInstallQueue.cancel(packageName)
+        installer.cancelInstall(packageName)
     }
 
     /**
@@ -316,11 +444,13 @@ class MangaExtensionManager(
      * @param downloadId The id of the download.
      */
     fun setInstalling(downloadId: Long) {
-        installer.updateInstallStep(downloadId, InstallStep.Installing)
+        if (!ExtensionInstallQueue.updateInstallStep(downloadId, InstallStep.Installing)) {
+            installer.updateInstallStep(downloadId, InstallStep.Installing)
+        }
     }
 
     fun updateInstallStep(downloadId: Long, step: InstallStep) {
-        installer.updateInstallStep(downloadId, step)
+        if (!ExtensionInstallQueue.updateInstallStep(downloadId, step)) installer.updateInstallStep(downloadId, step)
     }
 
     /**
@@ -388,7 +518,8 @@ class MangaExtensionManager(
                     registerNewExtension(extension.withUpdateCheck())
                     updatePendingUpdatesCount()
 
-                    updateAvailableExtensions(availableCandidates)
+                    updateAvailableExtensions()
+                    ExtensionSyncRegistry.requestRefresh?.invoke()
                 }
             }
         }
@@ -399,7 +530,8 @@ class MangaExtensionManager(
                     registerUpdatedExtension(extension.withUpdateCheck())
                     updatePendingUpdatesCount()
 
-                    updateAvailableExtensions(availableCandidates)
+                    updateAvailableExtensions()
+                    ExtensionSyncRegistry.requestRefresh?.invoke()
                 }
             }
         }
@@ -411,7 +543,8 @@ class MangaExtensionManager(
                     untrustedExtensionsMapFlow.value += extension
                     updatePendingUpdatesCount()
 
-                    updateAvailableExtensions(availableCandidates)
+                    updateAvailableExtensions()
+                    ExtensionSyncRegistry.requestRefresh?.invoke()
                 }
             }
         }
@@ -423,7 +556,8 @@ class MangaExtensionManager(
                     unregisterExtension(pkgName)
                     updatePendingUpdatesCount()
 
-                    updateAvailableExtensions(availableCandidates)
+                    updateAvailableExtensions()
+                    ExtensionSyncRegistry.requestRefresh?.invoke()
                 }
             }
         }
@@ -447,15 +581,25 @@ class MangaExtensionManager(
             ?: availableExtensionsMapFlow.value[pkgName]
             ?: return false
 
-        return (availableExt.versionCode > versionCode || availableExt.libVersion > libVersion)
+        return hasSignedExtensionUpdate(
+            installedVersionCode = versionCode,
+            installedSignatureHashes = signatureHashes,
+            availableVersionCode = availableExt.versionCode,
+            availableSigningKey = availableExt.repoSigningKey,
+        )
     }
 
     private fun updatePendingUpdatesCount() {
-        val pendingUpdateCount = installedExtensionsMapFlow.value.values.count { it.hasUpdate }
-        preferences.mangaExtensionUpdatesCount().set(pendingUpdateCount)
-        if (pendingUpdateCount == 0) {
-            ExtensionUpdateNotifier(context).dismiss()
+        val pendingPackages = installedExtensionsMapFlow.value.values.filter { it.hasUpdate }.mapTo(mutableSetOf()) {
+            it.pkgName
         }
+        ExtensionUpdatesRegistry.update(
+            Stack.MANGA,
+            installedExtensionsMapFlow.value.values.filter { it.hasUpdate }.associate { it.pkgName to it.name },
+        )
+        val pendingUpdateCount = pendingPackages.size
+        preferences.mangaExtensionUpdatesCount().set(pendingUpdateCount)
+        ExtensionUpdatesRegistry.notifyIfChanged(context)
     }
 
     private operator fun <T : MangaExtension> Map<String, T>.plus(extension: T) = plus(extension.pkgName to extension)

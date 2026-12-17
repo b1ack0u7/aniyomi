@@ -10,7 +10,13 @@ import android.os.Build
 import android.os.Bundle
 import androidx.core.content.FileProvider
 import androidx.core.net.toUri
-import eu.kanade.domain.base.BasePreferences
+import aniyomi.domain.sync.causal.ContentSession
+import aniyomi.domain.sync.causal.ContentSessions
+import aniyomi.domain.sync.causal.Field
+import aniyomi.domain.sync.causal.Position
+import aniyomi.domain.sync.causal.Stack
+import eu.kanade.domain.source.anime.interactor.GetAnimeIncognitoState
+import eu.kanade.domain.sync.ContentContinuation
 import eu.kanade.domain.track.anime.interactor.TrackEpisode
 import eu.kanade.domain.track.service.TrackPreferences
 import eu.kanade.tachiyomi.animesource.AnimeSource
@@ -22,8 +28,6 @@ import eu.kanade.tachiyomi.ui.player.loader.HosterLoader
 import eu.kanade.tachiyomi.ui.player.settings.PlayerPreferences
 import eu.kanade.tachiyomi.util.system.LocaleHelper
 import eu.kanade.tachiyomi.util.system.toast
-import kotlinx.coroutines.DelicateCoroutinesApi
-import tachiyomi.core.common.util.lang.launchIO
 import tachiyomi.core.common.util.lang.withIOContext
 import tachiyomi.core.common.util.lang.withUIContext
 import tachiyomi.domain.download.service.DownloadPreferences
@@ -32,9 +36,9 @@ import tachiyomi.domain.entries.anime.model.Anime
 import tachiyomi.domain.history.anime.interactor.UpsertAnimeHistory
 import tachiyomi.domain.history.anime.model.AnimeHistoryUpdate
 import tachiyomi.domain.items.episode.interactor.GetEpisodesByAnimeId
-import tachiyomi.domain.items.episode.interactor.UpdateEpisode
 import tachiyomi.domain.items.episode.model.Episode
 import tachiyomi.domain.items.episode.model.EpisodeUpdate
+import tachiyomi.domain.items.episode.repository.EpisodeRepository
 import tachiyomi.domain.source.anime.service.AnimeSourceManager
 import tachiyomi.source.local.entries.anime.LocalAnimeSource
 import uy.kohesive.injekt.Injekt
@@ -55,6 +59,20 @@ class ExternalIntents {
 
     var animeId: Long? = null
     var episodeId: Long? = null
+    var privateSession: Boolean = true
+        private set
+    private var contentSession: ContentSession? = null
+    var pendingResumeToken: String? = null
+    var resultOccurredAtUtcMs: Long = 0
+    var pendingPlaybackBasis: String? = null
+
+    fun playbackBasis(): String? = if (privateSession) {
+        null
+    } else {
+        "${episode.lastSecondSeen},${episode.totalSeconds},${playerPreferences.progressPreference().get()}"
+    }
+
+    fun resumeToken(): String? = contentSession?.resumeToken()
 
     /**
      * Returns the [Intent] to be sent to an external player.
@@ -68,8 +86,18 @@ class ExternalIntents {
         animeId: Long,
         episodeId: Long,
         chosenVideo: Video?,
+        continuation: String? = null,
     ): Intent? {
+        contentSession?.close()
+        contentSession = null
+        continuationPosition = null
+        privateSession = true
+        this.animeId = null
+        this.episodeId = null
         if (!initAnime(animeId, episodeId)) return null
+        continuationPosition = continuation?.let {
+            validateContinuation(it, animeId, episodeId) { contentSession?.isCurrentContext == true }.positionMs
+        }
         val hosters = EpisodeLoader.getHosters(episode, anime, source)
 
         val video = chosenVideo
@@ -91,11 +119,33 @@ class ExternalIntents {
         }
     }
 
-    suspend fun initAnime(animeId: Long, episodeId: Long): Boolean {
+    suspend fun initAnime(
+        animeId: Long,
+        episodeId: Long,
+        privateSession: Boolean? = null,
+        allowProvider: Boolean = true,
+    ): Boolean {
         anime = getAnime.await(animeId) ?: return false
         source = sourceManager.get(anime.source) ?: return false
         episode = getEpisodesByAnimeId.await(anime.id).find { it.id == episodeId } ?: return false
 
+        val sameSession = this.animeId == animeId &&
+            this.episodeId == episodeId &&
+            (privateSession == null || this.privateSession == privateSession)
+        this.privateSession = privateSession ?: Injekt.get<GetAnimeIncognitoState>().await(anime.source)
+        if (!sameSession || pendingResumeToken != null || !allowProvider) {
+            contentSession?.close()
+            contentSession = ContentSessions.open(
+                Stack.ANIME,
+                animeId,
+                episodeId,
+                this.privateSession,
+                resumeToken = pendingResumeToken,
+                replayPending = pendingResumeToken != null,
+                allowProvider = allowProvider,
+            )
+            pendingResumeToken = null
+        }
         this.animeId = animeId
         this.episodeId = episodeId
 
@@ -144,7 +194,25 @@ class ExternalIntents {
     /**
      * Returns the second to start the external player at.
      */
+    internal suspend fun validateContinuation(
+        observation: String,
+        animeId: Long,
+        episodeId: Long,
+        current: () -> Boolean,
+    ): Position.Milliseconds = ContentContinuation.validate(
+        observation,
+        Stack.ANIME,
+        animeId,
+        episodeId,
+        privateSession,
+        requireNotNull(contentSession),
+        current,
+    ) as Position.Milliseconds
+
+    private var continuationPosition: Long? = null
+
     private fun getLastSecondSeen(): Long {
+        continuationPosition?.let { return it }
         val preserveWatchPos = playerPreferences.preserveWatchingPosition().get()
         val isEpisodeWatched = episode.lastSecondSeen == episode.totalSeconds
 
@@ -340,27 +408,53 @@ class ExternalIntents {
      *
      * @param intent the [Intent] that contains the episode's position and duration.
      */
-    @OptIn(DelicateCoroutinesApi::class)
     @Suppress("DEPRECATION")
-    fun onActivityResult(intent: Intent?) {
+    suspend fun onActivityResult(intent: Intent?) {
         val data = intent ?: return
         if (animeId == null || episodeId == null) return
 
         val anime = anime
         val currentExtEpisode = episode
-        val progress = externalPlaybackProgress(currentExtEpisode.totalSeconds) { data.extras?.get(it) }
+        val baseline = pendingPlaybackBasis?.split(',')
+        val initialPosition = baseline?.getOrNull(0)?.toLongOrNull() ?: currentExtEpisode.lastSecondSeen
+        val initialDuration = baseline?.getOrNull(1)?.toLongOrNull() ?: currentExtEpisode.totalSeconds
+        val threshold =
+            baseline?.getOrNull(2)?.toDoubleOrNull() ?: playerPreferences.progressPreference().get().toDouble()
+        val progress = externalPlaybackProgress(initialDuration) { data.extras?.get(it) }
 
-        launchIO {
-            if (progress != null) {
-                saveEpisodeProgress(currentExtEpisode, anime, progress.position, progress.duration)
+        if (privateSession) return
+        val session = contentSession ?: return
+        val completed = progress?.let {
+            (it.duration > 0 && it.position >= it.duration * threshold).takeIf { it }
+        }
+        val handled = if (progress != null) {
+            session.checkpoint(
+                Position.Milliseconds(progress.position, progress.duration.takeIf { it > 0 }),
+                completed,
+                resultOccurredAtUtcMs,
+                deliberate = progress.position < initialPosition,
+            )
+        } else {
+            session.checkpoint(
+                Position.Milliseconds(initialPosition, initialDuration.takeIf { it > 0 }),
+                occurredAtUtcMs = resultOccurredAtUtcMs,
+            )
+        }
+        if (!handled) {
+            if (progress !=
+                null
+            ) {
+                saveEpisodeProgress(currentExtEpisode, anime, progress.position, progress.duration, session)
             }
             saveEpisodeHistory(currentExtEpisode)
+        } else if (session.permitsEffects(Field.COMPLETION, true) && completed == true) {
+            updateTrackEpisodeSeen(currentExtEpisode.episodeNumber, anime)
+            deleteEpisodeIfNeeded(currentExtEpisode, anime, session)
         }
     }
 
     // List of all the required Injectable classes
     private val upsertHistory: UpsertAnimeHistory = Injekt.get()
-    private val updateEpisode: UpdateEpisode = Injekt.get()
     private val getAnime: GetAnime = Injekt.get()
     private val sourceManager: AnimeSourceManager = Injekt.get()
     private val getEpisodesByAnimeId: GetEpisodesByAnimeId = Injekt.get()
@@ -368,7 +462,6 @@ class ExternalIntents {
     private val playerPreferences: PlayerPreferences = Injekt.get()
     private val downloadPreferences: DownloadPreferences = Injekt.get()
     private val trackPreferences: TrackPreferences = Injekt.get()
-    private val basePreferences: BasePreferences by injectLazy()
 
     /**
      * Saves this episode's last seen history if incognito mode isn't on.
@@ -376,7 +469,7 @@ class ExternalIntents {
      * @param currentEpisode the episode to update.
      */
     private suspend fun saveEpisodeHistory(currentEpisode: Episode) {
-        if (basePreferences.incognitoMode().get()) return
+        if (privateSession) return
         upsertHistory.await(
             AnimeHistoryUpdate(currentEpisode.id, Date()),
         )
@@ -396,28 +489,28 @@ class ExternalIntents {
         anime: Anime,
         lastSecondSeen: Long,
         totalSeconds: Long,
+        session: ContentSession,
     ) {
-        if (basePreferences.incognitoMode().get()) return
+        if (privateSession) return
         val currEp = currentEpisode ?: return
 
         if (totalSeconds > 0L) {
             val progress = playerPreferences.progressPreference().get()
             val seen = if (!currEp.seen) lastSecondSeen >= totalSeconds * progress else true
-            updateEpisode.await(
+            Injekt.get<EpisodeRepository>().updateEpisode(
                 EpisodeUpdate(
                     id = currEp.id,
-                    seen = seen,
-                    bookmark = currEp.bookmark,
-                    fillermark = currEp.fillermark,
+                    seen = true.takeIf { seen },
                     lastSecondSeen = lastSecondSeen,
                     totalSeconds = totalSeconds,
                 ),
             )
-            if (trackPreferences.autoUpdateTrack().get() && currEp.seen) {
+            if (!session.permitsEffects(Field.COMPLETION, true)) return
+            if (trackPreferences.autoUpdateTrack().get() && seen) {
                 updateTrackEpisodeSeen(currEp.episodeNumber.toDouble(), anime)
             }
-            if (seen) {
-                deleteEpisodeIfNeeded(currentEpisode, anime)
+            if (seen && session.permitsEffects(Field.COMPLETION, true)) {
+                deleteEpisodeIfNeeded(currentEpisode, anime, session)
             }
         }
     }
@@ -429,7 +522,8 @@ class ExternalIntents {
      * @param episode the episode, which is going to be marked as seen.
      * @param anime the anime of the episode.
      */
-    private suspend fun deleteEpisodeIfNeeded(episode: Episode, anime: Anime) {
+    private suspend fun deleteEpisodeIfNeeded(episode: Episode, anime: Anime, session: ContentSession) {
+        if (!session.permitsEffects(Field.COMPLETION, true)) return
         // Determine which episode should be deleted and enqueue
         val sortFunction: (Episode, Episode) -> Int = when (anime.sorting) {
             Anime.EPISODE_SORTING_SOURCE -> { c1, c2 -> c2.sourceOrder.compareTo(c1.sourceOrder) }
@@ -441,7 +535,9 @@ class ExternalIntents {
         val episodes = getEpisodesByAnimeId.await(anime.id)
             .sortedWith { e1, e2 -> sortFunction(e1, e2) }
 
-        val currentEpisodePosition = episodes.indexOf(episode)
+        if (!session.permitsEffects(Field.COMPLETION, true)) return
+        val currentEpisodePosition = currentExternalEpisodeIndex(episodes, episode)
+        if (currentEpisodePosition == -1) return
         val removeAfterSeenSlots = downloadPreferences.removeAfterReadSlots().get()
         val episodeToDelete = episodes.getOrNull(currentEpisodePosition - removeAfterSeenSlots)
 
@@ -492,8 +588,14 @@ class ExternalIntents {
          * @param animeId the id of the anime.
          * @param episodeId the id of the episode.
          */
-        suspend fun newIntent(context: Context, animeId: Long, episodeId: Long, video: Video?): Intent? {
-            return externalIntents.getExternalIntent(context, animeId, episodeId, video)
+        suspend fun newIntent(
+            context: Context,
+            animeId: Long,
+            episodeId: Long,
+            video: Video?,
+            continuation: String? = null,
+        ): Intent? {
+            return externalIntents.getExternalIntent(context, animeId, episodeId, video, continuation)
         }
     }
 }

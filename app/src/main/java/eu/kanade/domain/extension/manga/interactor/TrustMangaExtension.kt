@@ -8,18 +8,22 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
-import mihon.domain.extensionrepo.manga.repository.MangaExtensionRepoRepository
+import mihon.domain.extensionstore.manga.repository.MangaExtensionStoreRepository
+import mihon.domain.extensionstore.model.ExtensionStore
 import tachiyomi.core.common.preference.getAndSet
 
 class TrustMangaExtension(
-    private val mangaExtensionRepoRepository: MangaExtensionRepoRepository,
+    private val mangaExtensionStoreRepository: MangaExtensionStoreRepository,
     private val preferences: SourcePreferences,
 ) {
 
     suspend fun isTrusted(pkgInfo: PackageInfo, fingerprints: List<String>): Boolean {
-        val trustedFingerprints = mangaExtensionRepoRepository.getAll().map { it.signingKeyFingerprint }.toHashSet()
+        val trustedFingerprints = mangaExtensionStoreRepository.getAll()
+            .filterNot { ExtensionStore.isPlaceholderSigningKey(it.signingKey) }
+            .mapTo(HashSet()) { ExtensionStore.normalizeSigningKey(it.signingKey) }
         val key = "${pkgInfo.packageName}:${PackageInfoCompat.getLongVersionCode(pkgInfo)}:${fingerprints.last()}"
-        return trustedFingerprints.any { fingerprints.contains(it) } || key in preferences.trustedExtensions().get()
+        return fingerprints.any { ExtensionStore.normalizeSigningKey(it) in trustedFingerprints } ||
+            key in preferences.trustedExtensions().get()
     }
 
     fun trust(pkgName: String, versionCode: Long, signatureHash: String) {
@@ -32,8 +36,8 @@ class TrustMangaExtension(
     }
 
     fun changes(): Flow<Unit> = merge(
-        mangaExtensionRepoRepository.subscribeAll()
-            .map { repos -> repos.mapTo(HashSet()) { it.signingKeyFingerprint } }
+        mangaExtensionStoreRepository.subscribeAll()
+            .map { stores -> stores.mapTo(HashSet()) { ExtensionStore.normalizeSigningKey(it.signingKey) } }
             .distinctUntilChanged()
             .drop(1),
         preferences.trustedExtensions().changes().distinctUntilChanged().drop(1),

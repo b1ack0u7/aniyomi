@@ -5,6 +5,7 @@ import android.app.Activity
 import android.app.Application
 import android.app.SearchManager
 import android.app.assist.AssistContent
+import android.content.ContentResolver
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
@@ -55,6 +56,7 @@ import androidx.core.util.Consumer
 import androidx.interpolator.view.animation.FastOutSlowInInterpolator
 import androidx.interpolator.view.animation.LinearOutSlowInInterpolator
 import androidx.lifecycle.lifecycleScope
+import aniyomi.domain.sync.causal.Stack
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.Navigator
 import cafe.adriel.voyager.navigator.NavigatorDisposeBehavior
@@ -67,15 +69,17 @@ import eu.kanade.presentation.components.DownloadedOnlyBannerBackgroundColor
 import eu.kanade.presentation.components.IncognitoModeBannerBackgroundColor
 import eu.kanade.presentation.components.IndexingBannerBackgroundColor
 import eu.kanade.presentation.more.DatabaseInitializationScreen
-import eu.kanade.presentation.more.settings.screen.browse.AnimeExtensionReposScreen
-import eu.kanade.presentation.more.settings.screen.browse.MangaExtensionReposScreen
-import eu.kanade.presentation.more.settings.screen.data.RestoreBackupScreen
+import eu.kanade.presentation.more.settings.screen.browse.AnimeExtensionStoresScreen
+import eu.kanade.presentation.more.settings.screen.browse.MangaExtensionStoresScreen
+import eu.kanade.presentation.more.settings.screen.data.BACKUP_MIME_TYPE
+import eu.kanade.presentation.more.settings.screen.data.reviewBackupFile
 import eu.kanade.presentation.util.AssistContentScreen
 import eu.kanade.presentation.util.DefaultNavigatorScreenTransition
 import eu.kanade.tachiyomi.BuildConfig
 import eu.kanade.tachiyomi.animesource.model.Hoster
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.core.common.Constants
+import eu.kanade.tachiyomi.data.backup.restore.ReviewedBackupRestoreJob
 import eu.kanade.tachiyomi.data.cache.ChapterCache
 import eu.kanade.tachiyomi.data.download.DownloadQueueMigration
 import eu.kanade.tachiyomi.data.download.anime.AnimeDownloadCache
@@ -90,6 +94,7 @@ import eu.kanade.tachiyomi.ui.browse.anime.source.browse.BrowseAnimeSourceScreen
 import eu.kanade.tachiyomi.ui.browse.anime.source.globalsearch.GlobalAnimeSearchScreen
 import eu.kanade.tachiyomi.ui.browse.manga.source.browse.BrowseMangaSourceScreen
 import eu.kanade.tachiyomi.ui.browse.manga.source.globalsearch.GlobalMangaSearchScreen
+import eu.kanade.tachiyomi.ui.category.CategoryReferenceReviewScreen
 import eu.kanade.tachiyomi.ui.deeplink.DeepLinkScreenType
 import eu.kanade.tachiyomi.ui.deeplink.anime.DeepLinkAnimeScreen
 import eu.kanade.tachiyomi.ui.deeplink.manga.DeepLinkMangaScreen
@@ -106,6 +111,8 @@ import eu.kanade.tachiyomi.util.system.openInBrowser
 import eu.kanade.tachiyomi.util.system.toast
 import eu.kanade.tachiyomi.util.system.updaterEnabled
 import eu.kanade.tachiyomi.util.view.setComposeContent
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.collectLatest
@@ -115,13 +122,17 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import logcat.LogPriority
 import mihon.core.database.DatabaseInitializer
 import mihon.core.migration.Migrator
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.util.lang.launchIO
+import tachiyomi.core.common.util.lang.withIOContext
 import tachiyomi.core.common.util.lang.withUIContext
 import tachiyomi.core.common.util.system.logcat
+import tachiyomi.domain.entries.anime.interactor.GetAnime
+import tachiyomi.domain.entries.manga.interactor.GetManga
 import tachiyomi.domain.library.service.LibraryPreferences
 import tachiyomi.domain.release.interactor.GetApplicationRelease
 import tachiyomi.domain.source.anime.service.AnimeSourceManager
@@ -143,6 +154,8 @@ class MainActivity : BaseActivity() {
 
     private val getAnimeIncognitoState: GetAnimeIncognitoState by injectLazy()
     private val getMangaIncognitoState: GetMangaIncognitoState by injectLazy()
+    private val getAnime: GetAnime by injectLazy()
+    private val getManga: GetManga by injectLazy()
 
     // To be checked by splash screen. If true then splash screen will be removed.
     var ready = false
@@ -150,6 +163,7 @@ class MainActivity : BaseActivity() {
     private var navigator: Navigator? = null
     private val databaseInitializer: DatabaseInitializer by injectLazy()
     private val externalPlayerResults by viewModels<ExternalPlayerResultViewModel>()
+    private var externalResultLauncher: ActivityResultLauncher<Intent>? = null
     private var didMigration by mutableStateOf<Boolean?>(null)
 
     init {
@@ -163,11 +177,16 @@ class MainActivity : BaseActivity() {
         val splashScreen = if (isLaunch) installSplashScreen() else null
 
         super.onCreate(savedInstanceState)
+        registerExternalPlayerResult()
 
         // Do not let the launcher create a new activity http://stackoverflow.com/questions/16283079
         if (!isTaskRoot) {
             finish()
             return
+        }
+
+        if (isLaunch) {
+            preferences.incognitoMode().set(false)
         }
 
         lifecycleScope.launch {
@@ -224,20 +243,25 @@ class MainActivity : BaseActivity() {
                     if (isLaunch) {
                         // Set start screen
                         handleIntentAction(intent, navigator)
-
-                        // Reset Incognito Mode on relaunch
-                        preferences.incognitoMode().set(false)
                     }
                 }
                 LaunchedEffect(navigator.lastItem) {
-                    (navigator.lastItem as? BrowseMangaSourceScreen)?.sourceId
-                        .let(getMangaIncognitoState::subscribe)
+                    val sourceId = when (val screen = navigator.lastItem) {
+                        is BrowseMangaSourceScreen -> screen.sourceId
+                        is MangaScreen -> withIOContext { getManga.await(screen.mangaId)?.source }
+                        else -> null
+                    }
+                    getMangaIncognitoState.subscribe(sourceId)
                         .collectLatest { incognito = it }
                 }
 
                 LaunchedEffect(navigator.lastItem) {
-                    (navigator.lastItem as? BrowseAnimeSourceScreen)?.sourceId
-                        .let(getAnimeIncognitoState::subscribe)
+                    val sourceId = when (val screen = navigator.lastItem) {
+                        is BrowseAnimeSourceScreen -> screen.sourceId
+                        is AnimeScreen -> withIOContext { getAnime.await(screen.animeId)?.source }
+                        else -> null
+                    }
+                    getAnimeIncognitoState.subscribe(sourceId)
                         .collectLatest { incognitoAnime = it }
                 }
 
@@ -276,22 +300,31 @@ class MainActivity : BaseActivity() {
                     }
                 }
 
-                // Pop source-related screens when incognito mode is turned off
+                // Pop transient source-related screens when global incognito turns off,
+                // keeping favorited titles and still-incognito extension screens open.
                 LaunchedEffect(Unit) {
                     preferences.incognitoMode().changes()
                         .drop(1)
                         .filter { !it }
                         .onEach {
-                            val currentScreen = navigator.lastItem
-                            if ((
-                                    currentScreen is BrowseMangaSourceScreen ||
-                                        (currentScreen is MangaScreen && currentScreen.fromSource)
-                                    ) ||
-                                (
-                                    currentScreen is BrowseAnimeSourceScreen ||
-                                        (currentScreen is AnimeScreen && currentScreen.fromSource)
-                                    )
-                            ) {
+                            val shouldPop = when (val currentScreen = navigator.lastItem) {
+                                is BrowseMangaSourceScreen -> !getMangaIncognitoState.await(currentScreen.sourceId)
+                                is BrowseAnimeSourceScreen -> !getAnimeIncognitoState.await(currentScreen.sourceId)
+                                is MangaScreen -> if (currentScreen.fromSource) {
+                                    val manga = withIOContext { getManga.await(currentScreen.mangaId) }
+                                    manga == null || (!manga.favorite && !getMangaIncognitoState.await(manga.source))
+                                } else {
+                                    false
+                                }
+                                is AnimeScreen -> if (currentScreen.fromSource) {
+                                    val anime = withIOContext { getAnime.await(currentScreen.animeId) }
+                                    anime == null || (!anime.favorite && !getAnimeIncognitoState.await(anime.source))
+                                } else {
+                                    false
+                                }
+                                else -> false
+                            }
+                            if (shouldPop) {
                                 navigator.popUntilRoot()
                             }
                         }
@@ -340,7 +373,7 @@ class MainActivity : BaseActivity() {
             }
         }
 
-        externalPlayerResults.start(
+        externalPlayerResults.startWithSession(
             awaitReady = databaseInitializer::awaitReady,
             initialize = { animeId, episodeId, legacyIds ->
                 val target = if (legacyIds) DownloadQueueMigration().anime(animeId, episodeId) else null
@@ -348,28 +381,51 @@ class MainActivity : BaseActivity() {
                     false
                 } else {
                     Injekt.get<AnimeSourceManager>().isInitialized.first { it }
-                    ExternalIntents.externalIntents.initAnime(target?.parentId ?: animeId, target?.itemId ?: episodeId)
+                    ExternalIntents.externalIntents.initAnime(
+                        target?.parentId ?: animeId,
+                        target?.itemId ?: episodeId,
+                        privateSession = false,
+                        allowProvider = ExternalIntents.externalIntents.pendingResumeToken != null,
+                    )
                 }
             },
             consume = { ExternalIntents.externalIntents.onActivityResult(it) },
+            prepare = { token, occurredAt, playbackBasis ->
+                ExternalIntents.externalIntents.pendingResumeToken = token
+                ExternalIntents.externalIntents.resultOccurredAtUtcMs = occurredAt
+                ExternalIntents.externalIntents.pendingPlaybackBasis = playbackBasis
+            },
         )
-        externalPlayerResult = registerForActivityResult(
+    }
+
+    private fun registerExternalPlayerResult() {
+        externalPlayerBegin = externalPlayerResults::beginLaunch
+        externalPlayerCancel = externalPlayerResults::cancelLaunch
+        externalPlayerLaunch = externalPlayerResults::registerLaunch
+        externalResultLauncher = activityResultRegistry.register(
+            EXTERNAL_PLAYER_RESULT_KEY,
             ActivityResultContracts.StartActivityForResult(),
         ) { result: ActivityResult ->
             if (result.resultCode == Activity.RESULT_OK) {
-                val external = ExternalIntents.externalIntents
-                val animeId = external.animeId ?: savedInstanceState?.takeIf { it.containsKey(SAVED_STATE_ANIME_KEY) }
-                    ?.getLong(SAVED_STATE_ANIME_KEY)
-                val episodeId =
-                    external.episodeId ?: savedInstanceState?.takeIf { it.containsKey(SAVED_STATE_EPISODE_KEY) }
-                        ?.getLong(SAVED_STATE_EPISODE_KEY)
-                if (animeId != null && episodeId != null) {
-                    val legacyIds = external.animeId == null &&
-                        savedInstanceState?.getBoolean(SAVED_STATE_EXTERNAL_IDS_CURRENT) != true
-                    externalPlayerResults.enqueue(animeId, episodeId, result.data, legacyIds)
-                }
+                externalPlayerResults.enqueueLaunched(result.data)
+            } else {
+                externalPlayerResults.cancelLaunch()
             }
         }
+        externalPlayerResult = externalResultLauncher
+    }
+
+    override fun onDestroy() {
+        val launcher = externalResultLauncher
+        if (externalPlayerResult === launcher) {
+            externalPlayerResult = null
+            externalPlayerBegin = null
+            externalPlayerCancel = null
+            externalPlayerLaunch = null
+        }
+        launcher?.unregister()
+        externalResultLauncher = null
+        super.onDestroy()
     }
 
     override fun onProvideAssistContent(outContent: AssistContent) {
@@ -423,6 +479,10 @@ class MainActivity : BaseActivity() {
         LaunchedEffect(Unit) {
             try {
                 AnimeExtensionApi().checkForUpdates(context)
+            } catch (e: Exception) {
+                logcat(LogPriority.ERROR, e)
+            }
+            try {
                 MangaExtensionApi().checkForUpdates(context)
             } catch (e: Exception) {
                 logcat(LogPriority.ERROR, e)
@@ -497,8 +557,14 @@ class MainActivity : BaseActivity() {
         }
 
         val tabToOpen = when (intent.action) {
-            Constants.SHORTCUT_ANIMELIB -> HomeScreen.Tab.AnimeLib()
-            Constants.SHORTCUT_LIBRARY -> HomeScreen.Tab.Library()
+            Constants.SHORTCUT_ANIMELIB -> {
+                navigator.popUntilRoot()
+                HomeScreen.Tab.AnimeLib()
+            }
+            Constants.SHORTCUT_LIBRARY -> {
+                navigator.popUntilRoot()
+                HomeScreen.Tab.Library()
+            }
             Constants.SHORTCUT_MANGA -> {
                 val idToOpen = intent.extras?.getLong(Constants.MANGA_EXTRA) ?: return false
                 navigator.popUntilRoot()
@@ -521,6 +587,15 @@ class MainActivity : BaseActivity() {
             Constants.SHORTCUT_ANIME_DOWNLOADS -> {
                 navigator.popUntilRoot()
                 HomeScreen.Tab.More(toDownloads = true)
+            }
+            SHORTCUT_CATEGORY_REFERENCE_REVIEW -> {
+                val stack = intent.getStringExtra(EXTRA_CATEGORY_REFERENCE_STACK)
+                    ?.let { name -> Stack.entries.firstOrNull { it.name == name } }
+                if (stack != null) {
+                    navigator.popUntilRoot()
+                    navigator.push(CategoryReferenceReviewScreen(stack))
+                }
+                null
             }
             Intent.ACTION_SEARCH, Intent.ACTION_SEND, "com.google.android.gms.actions.SEARCH_ACTION" -> {
                 // If the intent match the "standard" Android search intent
@@ -569,22 +644,32 @@ class MainActivity : BaseActivity() {
                 null
             }
             Intent.ACTION_VIEW -> {
-                // Handling opening of backup files
-                if (intent.data.toString().endsWith(".tachibk")) {
-                    navigator.popUntilRoot()
-                    navigator.push(RestoreBackupScreen(intent.data.toString()))
-                }
-                // Deep link to add anime extension repo
-                else if (intent.scheme == "aniyomi" && intent.data?.host == "add-repo") {
-                    intent.data?.getQueryParameter("url")?.let { repoUrl ->
+                val data = intent.data
+                if (data != null &&
+                    (data.scheme == ContentResolver.SCHEME_CONTENT || data.scheme == ContentResolver.SCHEME_FILE) &&
+                    (intent.type == BACKUP_MIME_TYPE || data.path?.endsWith(".tachibk", ignoreCase = true) == true)
+                ) {
+                    if (ReviewedBackupRestoreJob.isAnyRestoreRunning(this)) {
+                        toast(MR.strings.restore_in_progress)
+                    } else {
                         navigator.popUntilRoot()
-                        navigator.push(AnimeExtensionReposScreen(repoUrl))
+                        navigator.reviewBackupFile(data)
                     }
-                } // Deep link to add extension repo
-                else if (intent.scheme == "tachiyomi" && intent.data?.host == "add-repo") {
-                    intent.data?.getQueryParameter("url")?.let { repoUrl ->
+                } else if (
+                    intent.scheme == "aniyomi" &&
+                    (intent.data?.host == "add-repo" || intent.data?.host == "extension-store")
+                ) {
+                    intent.data?.getQueryParameter("url")?.let { storeUrl ->
                         navigator.popUntilRoot()
-                        navigator.push(MangaExtensionReposScreen(repoUrl))
+                        navigator.push(AnimeExtensionStoresScreen(storeUrl))
+                    }
+                } else if (
+                    (intent.scheme == "tachiyomi" && intent.data?.host == "add-repo") ||
+                    (intent.scheme == "mihon" && intent.data?.host == "extension-store")
+                ) {
+                    intent.data?.getQueryParameter("url")?.let { storeUrl ->
+                        navigator.popUntilRoot()
+                        navigator.push(MangaExtensionStoresScreen(storeUrl))
                     }
                 }
                 null
@@ -604,6 +689,7 @@ class MainActivity : BaseActivity() {
         super.onSaveInstanceState(outState)
         outState.putBoolean(SAVED_STATE_EXTERNAL_IDS_CURRENT, true)
 
+        if (ExternalIntents.externalIntents.privateSession) return
         ExternalIntents.externalIntents.animeId?.let {
             outState.putLong(SAVED_STATE_ANIME_KEY, it)
         }
@@ -618,11 +704,19 @@ class MainActivity : BaseActivity() {
         const val INTENT_SEARCH_QUERY = "query"
         const val INTENT_SEARCH_FILTER = "filter"
         const val INTENT_SEARCH_TYPE = "type"
+        const val SHORTCUT_CATEGORY_REFERENCE_REVIEW = "eu.kanade.tachiyomi.SHOW_CATEGORY_REFERENCE_REVIEW"
+        const val EXTRA_CATEGORY_REFERENCE_STACK = "stack"
 
         const val SAVED_STATE_ANIME_KEY = "saved_state_anime_key"
         const val SAVED_STATE_EPISODE_KEY = "saved_state_episode_key"
         private const val SAVED_STATE_EXTERNAL_IDS_CURRENT = "saved_state_external_ids_current"
 
+        // Reserve the previous generated key and keep its callback active while stopped.
+        private const val EXTERNAL_PLAYER_RESULT_KEY = "activity_rq#0"
+
+        private var externalPlayerBegin: (() -> Boolean)? = null
+        private var externalPlayerCancel: (() -> Unit)? = null
+        private var externalPlayerLaunch: ((Long, Long, Boolean, String?, String?) -> Boolean)? = null
         private var externalPlayerResult: ActivityResultLauncher<Intent>? = null
 
         suspend fun startPlayerActivity(
@@ -634,27 +728,67 @@ class MainActivity : BaseActivity() {
             hosterIndex: Int = -1,
             videoIndex: Int = -1,
             hosterList: List<Hoster>? = null,
+            continuation: String? = null,
+            isCurrent: () -> Boolean = { true },
+            sourceId: Long? = null,
         ) {
+            if (!isCurrent()) return
             if (extPlayer) {
-                val intent = try {
-                    ExternalIntents.newIntent(context, animeId, episodeId, video)
+                if (!withUIContext { externalPlayerBegin?.invoke() == true }) return
+                var launched = false
+                try {
+                    val intent = ExternalIntents.newIntent(context, animeId, episodeId, video, continuation) ?: return
+                    withUIContext {
+                        if (!isCurrent()) return@withUIContext
+                        val launcher = externalPlayerResult ?: return@withUIContext
+                        if (continuation != null) {
+                            val position = ExternalIntents.externalIntents.validateContinuation(
+                                continuation,
+                                animeId,
+                                episodeId,
+                                isCurrent,
+                            )
+                            intent.putExtra("position", position.positionMs.toInt())
+                        }
+                        val registered = externalPlayerLaunch?.invoke(
+                            animeId,
+                            episodeId,
+                            ExternalIntents.externalIntents.privateSession,
+                            ExternalIntents.externalIntents.resumeToken(),
+                            ExternalIntents.externalIntents.playbackBasis(),
+                        ) == true
+                        if (!registered) return@withUIContext
+                        launcher.launch(intent)
+                        launched = true
+                    }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
-                    logcat(LogPriority.ERROR, e)
+                    if (!ExternalIntents.externalIntents.privateSession) logcat(LogPriority.ERROR, e)
                     withUIContext { Injekt.get<Application>().toast(e.message) }
-                    null
-                } ?: return
-                externalPlayerResult?.launch(intent) ?: return
+                } finally {
+                    if (!launched) {
+                        withContext(NonCancellable) {
+                            withUIContext { externalPlayerCancel?.invoke() }
+                        }
+                    }
+                }
             } else {
-                context.startActivity(
-                    PlayerActivity.newIntent(
-                        context,
-                        animeId,
-                        episodeId,
-                        hosterList,
-                        hosterIndex,
-                        videoIndex,
-                    ),
-                )
+                if (!isCurrent()) return
+                withUIContext {
+                    context.startActivity(
+                        PlayerActivity.newIntent(
+                            context,
+                            animeId,
+                            episodeId,
+                            hosterList,
+                            hosterIndex,
+                            videoIndex,
+                            continuation,
+                            sourceId = sourceId,
+                        ),
+                    )
+                }
             }
         }
     }

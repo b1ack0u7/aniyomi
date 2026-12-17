@@ -94,6 +94,7 @@ fun PlayerSheets(
     takeScreenshot: (String, Boolean) -> InputStream?,
     onDismissScreenshot: () -> Unit,
 
+    isIncognito: Boolean = false,
     onOpenPanel: (Panels) -> Unit,
     onDismissRequest: () -> Unit,
     dismissSheet: Boolean,
@@ -169,6 +170,7 @@ fun PlayerSheets(
                 onDismissRequest = onDismissRequest,
                 onEnterFiltersPanel = { onOpenPanel(Panels.VideoFilters) },
                 customButtons = buttons,
+                isIncognito = isIncognito,
             )
         }
 

@@ -47,23 +47,21 @@ import eu.kanade.domain.track.manga.interactor.RefreshMangaTracks
 import eu.kanade.domain.track.manga.interactor.SyncChapterProgressWithTrack
 import eu.kanade.domain.track.manga.interactor.TrackChapter
 import eu.kanade.tachiyomi.ui.player.utils.TrackSelect
-import mihon.data.repository.anime.AnimeExtensionRepoRepositoryImpl
-import mihon.data.repository.manga.MangaExtensionRepoRepositoryImpl
-import mihon.domain.extensionrepo.anime.interactor.CreateAnimeExtensionRepo
-import mihon.domain.extensionrepo.anime.interactor.DeleteAnimeExtensionRepo
-import mihon.domain.extensionrepo.anime.interactor.GetAnimeExtensionRepo
-import mihon.domain.extensionrepo.anime.interactor.GetAnimeExtensionRepoCount
-import mihon.domain.extensionrepo.anime.interactor.ReplaceAnimeExtensionRepo
-import mihon.domain.extensionrepo.anime.interactor.UpdateAnimeExtensionRepo
-import mihon.domain.extensionrepo.anime.repository.AnimeExtensionRepoRepository
-import mihon.domain.extensionrepo.manga.interactor.CreateMangaExtensionRepo
-import mihon.domain.extensionrepo.manga.interactor.DeleteMangaExtensionRepo
-import mihon.domain.extensionrepo.manga.interactor.GetMangaExtensionRepo
-import mihon.domain.extensionrepo.manga.interactor.GetMangaExtensionRepoCount
-import mihon.domain.extensionrepo.manga.interactor.ReplaceMangaExtensionRepo
-import mihon.domain.extensionrepo.manga.interactor.UpdateMangaExtensionRepo
-import mihon.domain.extensionrepo.manga.repository.MangaExtensionRepoRepository
-import mihon.domain.extensionrepo.service.ExtensionRepoService
+import mihon.data.repository.anime.AnimeExtensionStoreRepositoryImpl
+import mihon.data.repository.manga.MangaExtensionStoreRepositoryImpl
+import mihon.domain.extensionstore.anime.interactor.CreateAnimeExtensionStore
+import mihon.domain.extensionstore.anime.interactor.DeleteAnimeExtensionStore
+import mihon.domain.extensionstore.anime.interactor.GetAnimeExtensionStore
+import mihon.domain.extensionstore.anime.interactor.GetAnimeExtensionStoreCount
+import mihon.domain.extensionstore.anime.interactor.UpdateAnimeExtensionStore
+import mihon.domain.extensionstore.anime.repository.AnimeExtensionStoreRepository
+import mihon.domain.extensionstore.manga.interactor.CreateMangaExtensionStore
+import mihon.domain.extensionstore.manga.interactor.DeleteMangaExtensionStore
+import mihon.domain.extensionstore.manga.interactor.GetMangaExtensionStore
+import mihon.domain.extensionstore.manga.interactor.GetMangaExtensionStoreCount
+import mihon.domain.extensionstore.manga.interactor.UpdateMangaExtensionStore
+import mihon.domain.extensionstore.manga.repository.MangaExtensionStoreRepository
+import mihon.domain.extensionstore.service.ExtensionStoreService
 import mihon.domain.items.chapter.interactor.FilterChaptersForDownload
 import mihon.domain.items.episode.interactor.FilterEpisodesForDownload
 import mihon.domain.upcoming.anime.interactor.GetUpcomingAnime
@@ -129,7 +127,6 @@ import tachiyomi.domain.entries.anime.interactor.GetLibraryAnime
 import tachiyomi.domain.entries.anime.interactor.NetworkToLocalAnime
 import tachiyomi.domain.entries.anime.interactor.ResetAnimeViewerFlags
 import tachiyomi.domain.entries.anime.interactor.SetAnimeEpisodeFlags
-import tachiyomi.domain.entries.anime.interactor.SetAnimeSeasonFlags
 import tachiyomi.domain.entries.anime.repository.AnimeRepository
 import tachiyomi.domain.entries.manga.interactor.GetDuplicateLibraryManga
 import tachiyomi.domain.entries.manga.interactor.GetLibraryManga
@@ -168,7 +165,6 @@ import tachiyomi.domain.items.episode.interactor.ShouldUpdateDbEpisode
 import tachiyomi.domain.items.episode.interactor.UpdateEpisode
 import tachiyomi.domain.items.episode.repository.EpisodeRepository
 import tachiyomi.domain.items.season.interactor.GetAnimeSeasonsByParentId
-import tachiyomi.domain.items.season.interactor.SetAnimeDefaultSeasonFlags
 import tachiyomi.domain.items.season.interactor.ShouldUpdateDbSeason
 import tachiyomi.domain.release.interactor.GetApplicationRelease
 import tachiyomi.domain.release.service.ReleaseService
@@ -210,11 +206,11 @@ class DomainModule : InjektModule {
         addFactory { SetAnimeDisplayMode(get()) }
         addFactory { SetSortModeForAnimeCategory(get(), get()) }
         addFactory { CreateAnimeCategoryWithName(get(), get()) }
-        addFactory { RenameAnimeCategory(get()) }
-        addFactory { ReorderAnimeCategory(get()) }
+        addFactory { RenameAnimeCategory(get(), requireUnbound = true) }
+        addFactory { ReorderAnimeCategory(get(), requireUnbound = true) }
         addFactory { UpdateAnimeCategory(get()) }
-        addFactory { HideAnimeCategory(get()) }
-        addFactory { DeleteAnimeCategory(get(), get(), get()) }
+        addFactory { HideAnimeCategory(get(), requireUnbound = true) }
+        addFactory { DeleteAnimeCategory(get(), get(), get(), requireUnbound = true) }
 
         addSingletonFactory<MangaCategoryRepository> { MangaCategoryRepositoryImpl(get()) }
         addFactory { GetMangaCategories(get()) }
@@ -223,11 +219,11 @@ class DomainModule : InjektModule {
         addFactory { SetMangaDisplayMode(get()) }
         addFactory { SetSortModeForMangaCategory(get(), get()) }
         addFactory { CreateMangaCategoryWithName(get(), get()) }
-        addFactory { RenameMangaCategory(get()) }
-        addFactory { ReorderMangaCategory(get()) }
+        addFactory { RenameMangaCategory(get(), requireUnbound = true) }
+        addFactory { ReorderMangaCategory(get(), requireUnbound = true) }
         addFactory { UpdateMangaCategory(get()) }
-        addFactory { HideMangaCategory(get()) }
-        addFactory { DeleteMangaCategory(get(), get(), get()) }
+        addFactory { HideMangaCategory(get(), requireUnbound = true) }
+        addFactory { DeleteMangaCategory(get(), get(), get(), requireUnbound = true) }
 
         addSingletonFactory<AnimeRepository> { AnimeRepositoryImpl(get()) }
         addFactory { GetDuplicateLibraryAnime(get()) }
@@ -241,10 +237,8 @@ class DomainModule : InjektModule {
         addFactory { GetUpcomingAnime(get()) }
         addFactory { ResetAnimeViewerFlags(get()) }
         addFactory { SetAnimeEpisodeFlags(get()) }
-        addFactory { SetAnimeSeasonFlags(get()) }
         addFactory { AnimeFetchInterval(get()) }
         addFactory { SetAnimeDefaultEpisodeFlags(get(), get(), get()) }
-        addFactory { SetAnimeDefaultSeasonFlags(get(), get(), get()) }
         addFactory { SetAnimeViewerFlags(get()) }
         addFactory { NetworkToLocalAnime(get(), get()) }
         addFactory { UpdateAnime(get(), get()) }
@@ -375,25 +369,23 @@ class DomainModule : InjektModule {
         addFactory { TrustAnimeExtension(get(), get()) }
         addFactory { TrustMangaExtension(get(), get()) }
 
-        addFactory { ExtensionRepoService(get(), get()) }
+        addFactory { ExtensionStoreService(get()) }
 
-        addSingletonFactory<AnimeExtensionRepoRepository> { AnimeExtensionRepoRepositoryImpl(get()) }
-        addFactory { GetAnimeExtensionRepo(get()) }
-        addFactory { GetAnimeExtensionRepoCount(get()) }
-        addFactory { CreateAnimeExtensionRepo(get(), get()) }
-        addFactory { DeleteAnimeExtensionRepo(get()) }
-        addFactory { ReplaceAnimeExtensionRepo(get()) }
-        addFactory { UpdateAnimeExtensionRepo(get(), get()) }
+        addSingletonFactory<AnimeExtensionStoreRepository> { AnimeExtensionStoreRepositoryImpl(get(), get()) }
+        addFactory { GetAnimeExtensionStore(get()) }
+        addFactory { GetAnimeExtensionStoreCount(get()) }
+        addFactory { CreateAnimeExtensionStore(get(), get()) }
+        addFactory { DeleteAnimeExtensionStore(get()) }
+        addFactory { UpdateAnimeExtensionStore(get()) }
         addFactory { ToggleAnimeIncognito(get()) }
         addFactory { GetAnimeIncognitoState(get(), get(), get()) }
 
-        addSingletonFactory<MangaExtensionRepoRepository> { MangaExtensionRepoRepositoryImpl(get()) }
-        addFactory { GetMangaExtensionRepo(get()) }
-        addFactory { GetMangaExtensionRepoCount(get()) }
-        addFactory { CreateMangaExtensionRepo(get(), get()) }
-        addFactory { DeleteMangaExtensionRepo(get()) }
-        addFactory { ReplaceMangaExtensionRepo(get()) }
-        addFactory { UpdateMangaExtensionRepo(get(), get()) }
+        addSingletonFactory<MangaExtensionStoreRepository> { MangaExtensionStoreRepositoryImpl(get(), get()) }
+        addFactory { GetMangaExtensionStore(get()) }
+        addFactory { GetMangaExtensionStoreCount(get()) }
+        addFactory { CreateMangaExtensionStore(get(), get()) }
+        addFactory { DeleteMangaExtensionStore(get()) }
+        addFactory { UpdateMangaExtensionStore(get()) }
         addFactory { ToggleMangaIncognito(get()) }
         addFactory { GetMangaIncognitoState(get(), get(), get()) }
 

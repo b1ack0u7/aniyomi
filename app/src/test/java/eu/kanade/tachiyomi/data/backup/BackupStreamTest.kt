@@ -12,7 +12,7 @@ import eu.kanade.tachiyomi.data.backup.models.BackupChapter
 import eu.kanade.tachiyomi.data.backup.models.BackupCustomButtons
 import eu.kanade.tachiyomi.data.backup.models.BackupEpisode
 import eu.kanade.tachiyomi.data.backup.models.BackupExtension
-import eu.kanade.tachiyomi.data.backup.models.BackupExtensionRepos
+import eu.kanade.tachiyomi.data.backup.models.BackupExtensionStore
 import eu.kanade.tachiyomi.data.backup.models.BackupManga
 import eu.kanade.tachiyomi.data.backup.models.BackupPreference
 import eu.kanade.tachiyomi.data.backup.models.BackupSource
@@ -345,8 +345,12 @@ class BackupStreamTest {
             BackupSourcePreferences("source_1", listOf(BackupPreference("lang", StringPreferenceValue("en")))),
         ),
         backupExtensions = listOf(BackupExtension("example.extension", byteArrayOf(1, 2, 3))),
-        backupAnimeExtensionRepo = listOf(BackupExtensionRepos("https://anime.example", "Anime", null, "", "key")),
-        backupMangaExtensionRepo = listOf(BackupExtensionRepos("https://manga.example", "Manga", "M", "", "key")),
+        backupAnimeExtensionRepo = listOf(
+            BackupExtensionStore("https://anime.example/repo.json", "Anime", "Anime", "", "key", isLegacy = true),
+        ),
+        backupMangaExtensionRepo = listOf(
+            BackupExtensionStore("https://manga.example/index.pb", "Manga", "M", "", "key", isLegacy = false),
+        ),
         backupCustomButton = listOf(BackupCustomButtons("Skip", true, 0, "seek 90", "seek 180", "")),
     )
 }

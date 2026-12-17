@@ -2,22 +2,26 @@ package eu.kanade.tachiyomi.data.backup.restore
 
 import android.content.Context
 import android.net.Uri
+import aniyomi.domain.sync.causal.BackupIncorporationGate
+import aniyomi.domain.sync.causal.ContentPrivacyBoundary
+import aniyomi.domain.sync.causal.Stack
+import eu.kanade.domain.sync.LocalCategoryReferences
 import eu.kanade.tachiyomi.data.backup.BackupDecoder
 import eu.kanade.tachiyomi.data.backup.BackupEntryType
 import eu.kanade.tachiyomi.data.backup.BackupNotifier
 import eu.kanade.tachiyomi.data.backup.models.BackupCategory
 import eu.kanade.tachiyomi.data.backup.models.BackupCustomButtons
 import eu.kanade.tachiyomi.data.backup.models.BackupExtension
-import eu.kanade.tachiyomi.data.backup.models.BackupExtensionRepos
+import eu.kanade.tachiyomi.data.backup.models.BackupExtensionStore
 import eu.kanade.tachiyomi.data.backup.models.BackupPreference
 import eu.kanade.tachiyomi.data.backup.models.BackupSourcePreferences
 import eu.kanade.tachiyomi.data.backup.restore.restorers.AnimeCategoriesRestorer
-import eu.kanade.tachiyomi.data.backup.restore.restorers.AnimeExtensionRepoRestorer
+import eu.kanade.tachiyomi.data.backup.restore.restorers.AnimeExtensionStoreRestorer
 import eu.kanade.tachiyomi.data.backup.restore.restorers.AnimeRestorer
 import eu.kanade.tachiyomi.data.backup.restore.restorers.CustomButtonRestorer
 import eu.kanade.tachiyomi.data.backup.restore.restorers.ExtensionsRestorer
 import eu.kanade.tachiyomi.data.backup.restore.restorers.MangaCategoriesRestorer
-import eu.kanade.tachiyomi.data.backup.restore.restorers.MangaExtensionRepoRestorer
+import eu.kanade.tachiyomi.data.backup.restore.restorers.MangaExtensionStoreRestorer
 import eu.kanade.tachiyomi.data.backup.restore.restorers.MangaRestorer
 import eu.kanade.tachiyomi.data.backup.restore.restorers.PreferenceRestorer
 import eu.kanade.tachiyomi.util.system.createFileInCacheDir
@@ -48,16 +52,20 @@ class BackupRestorer(
     private val animeCategoriesRestorer: AnimeCategoriesRestorer = AnimeCategoriesRestorer(),
     private val mangaCategoriesRestorer: MangaCategoriesRestorer = MangaCategoriesRestorer(),
     private val preferenceRestorer: PreferenceRestorer = PreferenceRestorer(context),
-    private val animeExtensionRepoRestorer: AnimeExtensionRepoRestorer = AnimeExtensionRepoRestorer(),
-    private val mangaExtensionRepoRestorer: MangaExtensionRepoRestorer = MangaExtensionRepoRestorer(),
+    private val animeExtensionStoreRestorer: AnimeExtensionStoreRestorer = AnimeExtensionStoreRestorer(),
+    private val mangaExtensionStoreRestorer: MangaExtensionStoreRestorer = MangaExtensionStoreRestorer(),
     private val customButtonRestorer: CustomButtonRestorer = CustomButtonRestorer(),
     private val animeRestorer: AnimeRestorer = AnimeRestorer(),
     private val mangaRestorer: MangaRestorer = MangaRestorer(),
     private val extensionsRestorer: ExtensionsRestorer = ExtensionsRestorer(context),
     private val backupDecoder: BackupDecoder = BackupDecoder(context),
     private val parser: ProtoBuf = Injekt.get(),
+    private val referenceInspector: suspend (Stack) -> LocalCategoryReferences.InspectionStatus = {
+        LocalCategoryReferences.inspectReadOnly(it, false).status
+    },
 ) {
 
+    private val incorporationGate = BackupIncorporationGate()
     private var restoreAmount = 0
     private val restoreProgress = AtomicInteger()
     private val errors = CopyOnWriteArrayList<Pair<Date, String>>()
@@ -69,6 +77,12 @@ class BackupRestorer(
     private var mangaSourceMapping: Map<Long, String> = emptyMap()
 
     suspend fun restore(uri: Uri, options: RestoreOptions) {
+        incorporationGate.requireLegacy()
+        if (options.libraryEntries) {
+            mangaRestorer.requireLegacyState()
+            animeRestorer.requireLegacyState()
+        }
+        ContentPrivacyBoundary.invalidate()
         val startTime = System.currentTimeMillis()
 
         restoreFromFile(uri, options)
@@ -77,17 +91,34 @@ class BackupRestorer(
 
         val logFile = writeErrorLog()
 
+        val localReferences = linkedMapOf<Stack, LocalCategoryReferences.InspectionStatus>()
+        Stack.entries.forEach { stack ->
+            val status = try {
+                referenceInspector(stack)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                LocalCategoryReferences.InspectionStatus.UNAVAILABLE
+            }
+            if (status != LocalCategoryReferences.InspectionStatus.VALID) localReferences[stack] = status
+        }
         notifier.showRestoreComplete(
             time,
             errors.size,
             logFile.parent,
             logFile.name,
             isSync,
+            localReferences,
         )
     }
 
     private suspend fun restoreFromFile(uri: Uri, options: RestoreOptions) {
         val summary = backupDecoder.decodeMetadata(uri)
+        incorporationGate.requireLegacy()
+        if (options.libraryEntries) {
+            mangaRestorer.requireLegacyState()
+            animeRestorer.requireLegacyState()
+        }
         val backup = summary.metadata
 
         // Store source mapping for error messages
@@ -142,6 +173,7 @@ class BackupRestorer(
             }
 
             coroutineScope {
+                incorporationGate.requireLegacy()
                 if (options.categories) {
                     restoreCategories(
                         backupAnimeCategories = backup.backupAnimeCategories,
@@ -182,6 +214,7 @@ class BackupRestorer(
         backupMangaCategories: List<BackupCategory>,
     ) = launch {
         ensureActive()
+        incorporationGate.requireLegacy()
         animeCategoriesRestorer(backupAnimeCategories)
         mangaCategoriesRestorer(backupMangaCategories)
 
@@ -204,12 +237,17 @@ class BackupRestorer(
         val plan = orderAnimeRestore(entries)
         for (index in plan.ordered) {
             ensureActive()
+            incorporationGate.requireLegacy()
             try {
                 val parent = index.parentId?.let(byId::get)
                 val parentId = parent?.let { restoredIds[it.offset] }
                 check(parent == null || parentId != null) { "Anime parent could not be restored" }
                 val entry = store.readAnime(index)
-                restoredIds[index.offset] = animeRestorer.restore(entry, backupAnimeCategories, parentId) { warning ->
+                restoredIds[index.offset] = animeRestorer.restore(
+                    entry,
+                    backupAnimeCategories,
+                    parentId,
+                ) { warning ->
                     val sourceName = animeSourceMapping[index.source] ?: index.source.toString()
                     errors.add(Date() to "${index.title} [$sourceName]: $warning")
                 }
@@ -236,6 +274,7 @@ class BackupRestorer(
     ) = launch {
         store.mangaEntries.forEach { index ->
             ensureActive()
+            incorporationGate.requireLegacy()
             val entry = store.readManga(index)
             try {
                 mangaRestorer.restore(entry, backupMangaCategories) { warning ->
@@ -260,6 +299,7 @@ class BackupRestorer(
         animeCategories: List<BackupCategory>?,
     ) = launch {
         ensureActive()
+        incorporationGate.requireLegacy()
         errors.addAll(
             preferenceRestorer.restoreApp(preferences, mangaCategories, animeCategories).map { Date() to it },
         )
@@ -275,6 +315,7 @@ class BackupRestorer(
 
     private fun CoroutineScope.restoreSourcePreferences(preferences: List<BackupSourcePreferences>) = launch {
         ensureActive()
+        incorporationGate.requireLegacy()
         errors.addAll(preferenceRestorer.restoreSource(preferences).map { Date() to it })
 
         restoreProgress.incrementAndGet()
@@ -287,17 +328,18 @@ class BackupRestorer(
     }
 
     private fun CoroutineScope.restoreExtensionRepos(
-        backupAnimeExtensionRepo: List<BackupExtensionRepos>,
-        backupMangaExtensionRepo: List<BackupExtensionRepos>,
+        backupAnimeExtensionRepo: List<BackupExtensionStore>,
+        backupMangaExtensionRepo: List<BackupExtensionStore>,
     ) = launch {
         backupAnimeExtensionRepo
             .forEach {
                 ensureActive()
+                incorporationGate.requireLegacy()
 
                 try {
-                    animeExtensionRepoRestorer(it)
+                    animeExtensionStoreRestorer(it)
                 } catch (e: Exception) {
-                    errors.add(Date() to "Error Adding Anime Repo: ${it.name} : ${e.message}")
+                    errors.add(Date() to "Error Adding Anime Store: ${it.name} : ${e.message}")
                 }
 
                 restoreProgress.incrementAndGet()
@@ -312,11 +354,12 @@ class BackupRestorer(
         backupMangaExtensionRepo
             .forEach {
                 ensureActive()
+                incorporationGate.requireLegacy()
 
                 try {
-                    mangaExtensionRepoRestorer(it)
+                    mangaExtensionStoreRestorer(it)
                 } catch (e: Exception) {
-                    errors.add(Date() to "Error Adding Manga Repo: ${it.name} : ${e.message}")
+                    errors.add(Date() to "Error Adding Manga Store: ${it.name} : ${e.message}")
                 }
 
                 restoreProgress.incrementAndGet()
@@ -331,6 +374,7 @@ class BackupRestorer(
 
     private fun CoroutineScope.restoreCustomButtons(customButtons: List<BackupCustomButtons>) = launch {
         ensureActive()
+        incorporationGate.requireLegacy()
         customButtonRestorer(customButtons)
 
         restoreProgress.incrementAndGet()
@@ -344,6 +388,7 @@ class BackupRestorer(
 
     private fun CoroutineScope.restoreExtensions(extensions: List<BackupExtension>) = launch {
         ensureActive()
+        incorporationGate.requireLegacy()
         extensionsRestorer.restoreExtensions(extensions)
 
         restoreProgress.incrementAndGet()

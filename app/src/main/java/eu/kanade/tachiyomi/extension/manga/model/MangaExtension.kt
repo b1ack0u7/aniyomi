@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.extension.manga.model
 
 import android.graphics.drawable.Drawable
+import eu.kanade.tachiyomi.extension.sync.CloudExtensionCandidate
 import eu.kanade.tachiyomi.source.MangaSource
 import tachiyomi.domain.source.manga.model.StubMangaSource
 
@@ -26,9 +27,11 @@ sealed class MangaExtension {
         val sources: List<MangaSource>,
         val icon: Drawable?,
         val hasUpdate: Boolean = false,
+        val updateFromSync: Boolean = false,
         val isObsolete: Boolean = false,
         val isShared: Boolean,
         val repoUrl: String? = null,
+        val storeWebsite: String? = null,
         val signatureHashes: Set<String> = emptySet(),
         val loadError: String? = null,
     ) : MangaExtension()
@@ -46,6 +49,8 @@ sealed class MangaExtension {
         val iconUrl: String,
         val repoUrl: String,
         val repoSigningKey: String = "",
+        val cloudCandidate: CloudExtensionCandidate? = null,
+        val expectedCloudSha256: String? = null,
     ) : MangaExtension() {
 
         data class MangaSource(

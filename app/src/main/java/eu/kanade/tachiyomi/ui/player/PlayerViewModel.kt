@@ -41,11 +41,23 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.CreationExtras
+import aniyomi.domain.sync.causal.ContentPrivacyBoundary
+import aniyomi.domain.sync.causal.ContentSession
+import aniyomi.domain.sync.causal.ContentSessions
+import aniyomi.domain.sync.causal.Field
+import aniyomi.domain.sync.causal.Position
+import aniyomi.domain.sync.causal.Stack
 import dev.icerock.moko.resources.StringResource
 import eu.kanade.domain.base.BasePreferences
 import eu.kanade.domain.entries.anime.interactor.SetAnimeViewerFlags
+import eu.kanade.domain.items.currentCompletedEpisode
 import eu.kanade.domain.items.episode.model.toDbEpisode
 import eu.kanade.domain.source.anime.interactor.GetAnimeIncognitoState
+import eu.kanade.domain.sync.ContentContinuation
+import eu.kanade.domain.sync.LocalContentWriteQueue
+import eu.kanade.domain.sync.PrivateProgressLaunches
+import eu.kanade.domain.sync.PrivateProgressSession
+import eu.kanade.domain.sync.projectEpisode
 import eu.kanade.domain.track.anime.interactor.TrackEpisode
 import eu.kanade.domain.track.service.TrackPreferences
 import eu.kanade.domain.ui.UiPreferences
@@ -71,13 +83,19 @@ import eu.kanade.tachiyomi.data.saver.Location
 import eu.kanade.tachiyomi.data.track.TrackerManager
 import eu.kanade.tachiyomi.data.track.anilist.Anilist
 import eu.kanade.tachiyomi.data.track.myanimelist.MyAnimeList
+import eu.kanade.tachiyomi.ui.base.delegate.SessionOverlayPreferenceStore
+import eu.kanade.tachiyomi.ui.player.controls.PlayerSessionPreferences
 import eu.kanade.tachiyomi.ui.player.controls.components.IndexedSegment
 import eu.kanade.tachiyomi.ui.player.controls.components.sheets.HosterState
 import eu.kanade.tachiyomi.ui.player.controls.components.sheets.getChangedAt
 import eu.kanade.tachiyomi.ui.player.loader.EpisodeLoader
 import eu.kanade.tachiyomi.ui.player.loader.HosterLoader
+import eu.kanade.tachiyomi.ui.player.settings.AdvancedPlayerPreferences
+import eu.kanade.tachiyomi.ui.player.settings.AudioPreferences
+import eu.kanade.tachiyomi.ui.player.settings.DecoderPreferences
 import eu.kanade.tachiyomi.ui.player.settings.GesturePreferences
 import eu.kanade.tachiyomi.ui.player.settings.PlayerPreferences
+import eu.kanade.tachiyomi.ui.player.settings.SubtitlePreferences
 import eu.kanade.tachiyomi.ui.player.utils.AniSkipApi
 import eu.kanade.tachiyomi.ui.player.utils.ChapterUtils.Companion.getStringRes
 import eu.kanade.tachiyomi.ui.player.utils.TrackSelect
@@ -94,12 +112,16 @@ import eu.kanade.tachiyomi.util.system.toast
 import `is`.xyz.mpv.MPVLib
 import `is`.xyz.mpv.Utils
 import kotlinx.collections.immutable.toImmutableList
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
@@ -108,6 +130,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import logcat.LogPriority
 import tachiyomi.core.common.i18n.stringResource
@@ -128,6 +152,7 @@ import tachiyomi.domain.history.anime.model.AnimeHistoryUpdate
 import tachiyomi.domain.items.episode.interactor.GetEpisodesByAnimeId
 import tachiyomi.domain.items.episode.interactor.UpdateEpisode
 import tachiyomi.domain.items.episode.model.EpisodeUpdate
+import tachiyomi.domain.items.episode.repository.EpisodeRepository
 import tachiyomi.domain.items.episode.service.getEpisodeSort
 import tachiyomi.domain.library.service.LibraryPreferences
 import tachiyomi.domain.source.anime.service.AnimeSourceManager
@@ -140,6 +165,7 @@ import uy.kohesive.injekt.api.get
 import java.io.File
 import java.io.InputStream
 import java.util.Date
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration.Companion.seconds
@@ -156,7 +182,7 @@ class PlayerViewModelProviderFactory(
 }
 
 class PlayerViewModel @JvmOverloads constructor(
-    private val activity: PlayerActivity,
+    @Volatile private var activity: PlayerActivity,
     private val savedState: SavedStateHandle,
     private val sourceManager: AnimeSourceManager = Injekt.get(),
     private val downloadManager: AnimeDownloadManager = Injekt.get(),
@@ -180,7 +206,37 @@ class PlayerViewModel @JvmOverloads constructor(
     private val getIncognitoState: GetAnimeIncognitoState = Injekt.get(),
     private val libraryPreferences: LibraryPreferences = Injekt.get(),
     uiPreferences: UiPreferences = Injekt.get(),
+    private val mpvPropertyString: (String) -> String? = { MPVLib.getPropertyString(it) },
+    private val mpvPropertyInt: (String) -> Int = { MPVLib.getPropertyInt(it) },
+    private val mpvSetPropertyDouble: (String, Double) -> Unit = { prop, value ->
+        MPVLib.setPropertyDouble(prop, value)
+    },
 ) : ViewModel() {
+
+    private data class RecreationResume(val episodeId: Long, val positionMs: Long)
+    private var recreationResume: RecreationResume? = null
+    private var continuationResume: RecreationResume? = null
+
+    internal fun continuationEpisodeId(initialId: Long, observation: String?): Long? = ContentContinuation.activeItem(
+        initialId,
+        observation,
+        savedState[ContentContinuation.PLAYER_APPLIED],
+        savedState["episode_id"],
+    ) { savedState.get<String>("content_session_$it") != null }
+
+    fun attachActivity(current: PlayerActivity) {
+        if (activity === current) return
+        val episode = currentEpisode.value
+        val position = if (currentVideo.value != null && !isLoadingEpisode.value) {
+            (pos.value * 1000).toLong().coerceAtLeast(0)
+        } else {
+            episode?.last_second_seen
+        }
+        recreationResume = episode?.id?.let { id -> position?.let { RecreationResume(id, it) } }
+        preparePlaybackRequest(episode?.id)
+        cancelStallWatchdog()
+        activity = current
+    }
 
     private val _currentPlaylist = MutableStateFlow<List<Episode>>(emptyList())
     val currentPlaylist = _currentPlaylist.asStateFlow()
@@ -206,7 +262,7 @@ class PlayerViewModel @JvmOverloads constructor(
     private val _isLoadingEpisode = MutableStateFlow(false)
     val isLoadingEpisode = _isLoadingEpisode.asStateFlow()
 
-    private val _currentDecoder = MutableStateFlow(getDecoderFromValue(MPVLib.getPropertyString("hwdec")))
+    private val _currentDecoder = MutableStateFlow(getDecoderFromValue(mpvPropertyString("hwdec")))
     val currentDecoder = _currentDecoder.asStateFlow()
 
     val mediaTitle = MutableStateFlow("")
@@ -214,6 +270,12 @@ class PlayerViewModel @JvmOverloads constructor(
 
     val isLoading = MutableStateFlow(true)
     val playbackSpeed = MutableStateFlow(playerPreferences.playerSpeed().get())
+
+    private val _autoPlayEnabled = MutableStateFlow(playerPreferences.autoplayEnabled().get())
+    val autoPlayEnabled = _autoPlayEnabled.asStateFlow()
+
+    private val _videoAspect = MutableStateFlow(playerPreferences.aspectState().get())
+    val videoAspect = _videoAspect.asStateFlow()
 
     private val _subtitleTracks = MutableStateFlow<List<VideoTrack>>(emptyList())
     val subtitleTracks = _subtitleTracks.asStateFlow()
@@ -293,8 +355,8 @@ class PlayerViewModel @JvmOverloads constructor(
         }.getOrElse { 0f },
     )
     val currentVolume = MutableStateFlow(activity.audioManager.getStreamVolume(AudioManager.STREAM_MUSIC))
-    val currentMPVVolume = MutableStateFlow(MPVLib.getPropertyInt("volume"))
-    var volumeBoostCap: Int = MPVLib.getPropertyInt("volume-max")
+    val currentMPVVolume = MutableStateFlow(mpvPropertyInt("volume"))
+    var volumeBoostCap: Int = mpvPropertyInt("volume-max")
 
     // Pair(startingPosition, seekAmount)
     val gestureSeekAmount = MutableStateFlow<Pair<Int, Int>?>(null)
@@ -343,7 +405,7 @@ class PlayerViewModel @JvmOverloads constructor(
                 activity.setupCustomButtons(buttons)
                 _customButtons.update { _ -> CustomButtonFetchState.Success(buttons.toImmutableList()) }
             } catch (e: Exception) {
-                logcat(LogPriority.ERROR, e)
+                if (permitsContentLogging) logcat(LogPriority.ERROR, e)
                 _customButtons.update { _ -> CustomButtonFetchState.Error(e.message ?: "Unable to fetch buttons") }
             }
         }
@@ -568,7 +630,7 @@ class PlayerViewModel @JvmOverloads constructor(
     }
 
     fun updatePlayBackPos(pos: Float) {
-        onSecondReached(pos.toInt(), duration.value.toInt())
+        if (pendingSeek?.started != true) onSecondReached(pos.toInt(), duration.value.toInt())
         _pos.update { pos }
     }
 
@@ -603,7 +665,7 @@ class PlayerViewModel @JvmOverloads constructor(
                         }
                     } catch (e: Exception) {
                         if (e is CancellationException) throw e
-                        logcat(LogPriority.ERROR, e) { "Failed to fetch thumbnails tiles" }
+                        if (permitsContentLogging) logcat(LogPriority.ERROR, e) { "Failed to fetch thumbnails tiles" }
                     }
                 }
             }
@@ -615,11 +677,22 @@ class PlayerViewModel @JvmOverloads constructor(
         _thumbnailImage.update { _ -> thumbnail.asImageBitmap() }
     }
 
+    private var seekPreviewAttempt: Long? = null
+
     fun updateIsSeeking(value: Boolean) {
+        if (value && !isSeeking.value) seekPreviewAttempt = activeAttempt
         _isSeeking.update { _ -> value }
         if (!value) {
+            seekPreviewAttempt = null
             _thumbnailImage.update { _ -> null }
         }
+    }
+
+    fun finishSeek(precise: Boolean) {
+        val target = seekPosition.value.toInt()
+        val sameAttempt = seekPreviewAttempt == activeAttempt
+        updateIsSeeking(false)
+        if (sameAttempt && fileLoaded && !isLoadingEpisode.value) seekTo(target, precise)
     }
 
     fun updateReadAhead(value: Long) {
@@ -633,6 +706,7 @@ class PlayerViewModel @JvmOverloads constructor(
     fun onPlaybackPauseChanged(paused: Boolean, eofReached: Boolean) {
         playbackPauseState.observe(paused, eofReached)
         _paused.update { paused }
+        if (paused) flushWatchingProgress()
     }
 
     fun pauseUnpause() {
@@ -646,6 +720,7 @@ class PlayerViewModel @JvmOverloads constructor(
     fun pause() {
         playbackPauseState.request(true)
         applyPausedState(true)
+        flushWatchingProgress()
     }
 
     fun unpause() {
@@ -741,12 +816,19 @@ class PlayerViewModel @JvmOverloads constructor(
     }
 
     fun seekBy(offset: Int, precise: Boolean = false) {
+        if (offset != 0) markPendingSeek()
         MPVLib.command(arrayOf("seek", offset.toString(), if (precise) "relative+exact" else "relative"))
     }
 
     fun seekTo(position: Int, precise: Boolean = true) {
-        if (position !in 0..(activity.player.duration ?: 0)) return
+        val durationSeconds = duration.value.toInt()
+        if (durationSeconds <= 0 || position !in 0..durationSeconds) return
+        if (position != pos.value.toInt()) markPendingSeek()
         MPVLib.command(arrayOf("seek", position.toString(), if (precise) "absolute" else "absolute+keyframes"))
+    }
+
+    private fun markPendingSeek() {
+        if (pendingSeek?.started != true) pendingSeek = PendingSeek(episodeId, pos.value.toInt())
     }
 
     fun changeBrightnessTo(
@@ -805,8 +887,11 @@ class PlayerViewModel @JvmOverloads constructor(
         } else {
             AYMR.strings.disable_auto_play
         }
+        _autoPlayEnabled.value = value
         playerUpdate.update { PlayerUpdates.ShowTextResource(textRes) }
-        playerPreferences.autoplayEnabled().set(value)
+        if (!incognitoMode) {
+            playerPreferences.autoplayEnabled().set(value)
+        }
     }
 
     fun changeVideoAspect(aspect: VideoAspect) {
@@ -819,7 +904,7 @@ class PlayerViewModel @JvmOverloads constructor(
 
             VideoAspect.Fit -> {
                 pan = 0.0
-                MPVLib.setPropertyDouble("panscan", 0.0)
+                mpvSetPropertyDouble("panscan", 0.0)
             }
 
             VideoAspect.Stretch -> {
@@ -827,10 +912,13 @@ class PlayerViewModel @JvmOverloads constructor(
                 pan = 0.0
             }
         }
-        MPVLib.setPropertyDouble("panscan", pan)
-        MPVLib.setPropertyDouble("video-aspect-override", ratio)
-        if (playerPreferences.aspectState().get() != aspect) {
-            playerPreferences.aspectState().set(aspect)
+        mpvSetPropertyDouble("panscan", pan)
+        mpvSetPropertyDouble("video-aspect-override", ratio)
+        if (_videoAspect.value != aspect) {
+            _videoAspect.value = aspect
+            if (!incognitoMode) {
+                playerPreferences.aspectState().set(aspect)
+            }
             playerUpdate.update { PlayerUpdates.AspectRatio }
         }
     }
@@ -841,12 +929,16 @@ class PlayerViewModel @JvmOverloads constructor(
             ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE,
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
             -> {
-                playerPreferences.defaultPlayerOrientationType().set(PlayerOrientation.SensorPortrait)
+                if (!incognitoMode) {
+                    playerPreferences.defaultPlayerOrientationType().set(PlayerOrientation.SensorPortrait)
+                }
                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
             }
 
             else -> {
-                playerPreferences.defaultPlayerOrientationType().set(PlayerOrientation.SensorLandscape)
+                if (!incognitoMode) {
+                    playerPreferences.defaultPlayerOrientationType().set(PlayerOrientation.SensorLandscape)
+                }
                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             }
         }
@@ -1094,21 +1186,17 @@ class PlayerViewModel @JvmOverloads constructor(
     }
 
     override fun onCleared() {
+        flushWatchingProgress(close = true)
         if (currentEpisode.value != null) {
-            saveWatchingProgress(currentEpisode.value!!)
-            episodeToDownload?.let {
+            episodeToDownload?.takeUnless { incognitoMode }?.let {
                 downloadManager.addDownloadsToStartOfQueue(listOf(it))
             }
         }
-    }
-
-    fun stopHttpServer() {
-        val server = (currentSource.value as? AnimeHttpSource)?.server
-            ?: return
-
-        if (server.isRunning()) {
-            server.stop()
+        contentWrites.close {
+            contentSessionStore.closeAll()
         }
+        privateProgressRequest = null
+        privateCycles.clear()
     }
 
     // ====== OLD ======
@@ -1116,7 +1204,188 @@ class PlayerViewModel @JvmOverloads constructor(
     private val eventChannel = Channel<Event>()
     val eventFlow = eventChannel.receiveAsFlow()
 
-    private val incognitoMode: Boolean by lazy { getIncognitoState.await(currentAnime.value?.source) }
+    @Volatile
+    private var privateProgressRequest: PrivateProgressLaunches.Request? = null
+    private val privateCycles = ConcurrentHashMap<Long, PrivateProgressSession.Cycle>()
+    private val privateProgressWriteMutex = Mutex()
+    private val privateProgressExpiredState = MutableStateFlow(false)
+    val privateProgressExpired = privateProgressExpiredState.asStateFlow()
+    val privateProgressLaunch: PrivateProgressLaunches.Request? get() = privateProgressRequest
+
+    fun attachPrivateProgress(request: PrivateProgressLaunches.Request) {
+        check(privateProgressRequest == null && currentAnime.value == null)
+        check(request.session.stack == Stack.ANIME && request.isCurrent)
+        privateProgressRequest = request
+        privateOrigin = true
+        savedState["content_session_private"] = true
+        savedState.keys().filter {
+            it in setOf("episode_id", "episode_position", "quality_index") ||
+                it.startsWith("content_session_") &&
+                it != "content_session_private"
+        }.forEach { savedState.remove<Any>(it) }
+        episodePosition = null
+        viewModelScope.launchIO {
+            kotlinx.coroutines.flow.merge(
+                request.session.updates,
+                ContentSessions.providerChanges,
+                getIncognitoState.subscribe(request.session.sourceId),
+            ).collect {
+                if (!ContentPrivacyBoundary.isChanging && !privateProgressIsCurrent()) {
+                    privateProgressExpiredState.value = true
+                }
+            }
+        }
+    }
+
+    fun privateProgressIsCurrent(): Boolean {
+        val request = privateProgressRequest ?: return true
+        if (request.isExpired) return false
+        if (!request.session.isCurrent) return false
+        val active = currentEpisode.value?.id ?: request.itemId
+        val cycle = privateCycles[active] ?: return request.isCurrent
+        return request.session.isCurrent(cycle)
+    }
+
+    val privateProgressItemId: Long? get() = currentEpisode.value?.id ?: privateProgressRequest?.itemId
+
+    private suspend fun validatePrivateEpisode(episode: Episode): Boolean {
+        val row = episode.toDomainEpisode()
+        return validatePrivateItem(row?.let { PrivateProgressSession.Item(it.id, it.animeId, it.url) })
+    }
+
+    private suspend fun validatePrivateItem(
+        item: PrivateProgressSession.Item?,
+        request: PrivateProgressLaunches.Request? = privateProgressRequest,
+        stillSelected: () -> Boolean = { true },
+    ): Boolean {
+        if (privateProgressRequest !== request || !stillSelected()) return false
+        if (request == null) return true
+        val valid = item != null && request.validateSelected(item)
+        val current = privateProgressRequest === request && stillSelected()
+        if (!valid && current) privateProgressExpiredState.value = true
+        return valid && current
+    }
+
+    private fun videoLoad(video: Video, positionMs: Long?): PlayerVideoLoad {
+        val owner = activity
+        val request = privateProgressRequest
+        val attempt = activeAttempt
+        val selection = manualSelection
+        val hoster = hosterRequest
+        val row = currentEpisode.value?.toDomainEpisode()
+        val item = row?.let { PrivateProgressSession.Item(it.id, it.animeId, it.url) }
+        fun current(): Boolean {
+            val selected = currentEpisode.value?.toDomainEpisode()
+            return activity === owner &&
+                privateProgressRequest === request &&
+                activeAttempt == attempt &&
+                manualSelection == selection &&
+                hosterRequest == hoster &&
+                currentVideo.value == video &&
+                item != null &&
+                selected != null &&
+                item == PrivateProgressSession.Item(selected.id, selected.animeId, selected.url)
+        }
+        return PlayerVideoLoad(video, positionMs, item?.id, ::current) {
+            validatePrivateItem(item, request, ::current)
+        }
+    }
+
+    private fun projectPrivateEpisode(episode: tachiyomi.domain.items.episode.model.Episode):
+        tachiyomi.domain.items.episode.model.Episode {
+        val request = privateProgressRequest ?: return episode
+        check(request.session.isCurrent) { "Private progress context expired" }
+        val projected = request.session.projectEpisode(episode)
+        privateCycles.getOrPut(episode.id) {
+            request.session.cycle(PrivateProgressSession.Item(episode.id, episode.animeId, episode.url))
+        }
+        return projected
+    }
+
+    private var privateOrigin: Boolean? = savedState["content_session_private"]
+    private val incognitoMode: Boolean
+        get() = privateOrigin ?: getIncognitoState.await(currentAnime.value?.source)
+    val isIncognito: Boolean
+        get() = incognitoMode
+
+    @Volatile
+    private var incognitoSessionPreferences: PlayerSessionPreferences? = null
+
+    internal fun activeSessionPreferences(): PlayerSessionPreferences {
+        if (!incognitoMode) {
+            return PlayerSessionPreferences(
+                player = playerPreferences,
+                gesture = gesturePreferences,
+                audio = Injekt.get(),
+                subtitle = Injekt.get(),
+                advanced = Injekt.get(),
+                decoder = Injekt.get(),
+            )
+        }
+        return incognitoSessionPreferences ?: synchronized(this) {
+            incognitoSessionPreferences ?: run {
+                val overlay = SessionOverlayPreferenceStore(Injekt.get())
+                PlayerSessionPreferences(
+                    player = PlayerPreferences(overlay),
+                    gesture = GesturePreferences(overlay),
+                    audio = AudioPreferences(overlay),
+                    subtitle = SubtitlePreferences(overlay),
+                    advanced = AdvancedPlayerPreferences(overlay),
+                    decoder = DecoderPreferences(overlay),
+                ).also { incognitoSessionPreferences = it }
+            }
+        }
+    }
+    internal val permitsContentLogging: Boolean
+        get() = privateOrigin == false
+    private val contentWrites = LocalContentWriteQueue()
+    private val contentSessionStore = PlayerContentSessionStore(
+        writes = contentWrites,
+        openSession = { id, resumeToken ->
+            ContentSessions.open(
+                Stack.ANIME,
+                currentAnime.value!!.id,
+                id,
+                incognitoMode,
+                resumeToken = resumeToken,
+            )
+        },
+        readResumeToken = { id -> savedState["content_session_$id"] },
+        writeResumeToken = { id, token ->
+            token?.let { savedState["content_session_$id"] = it }
+        },
+        clearResumeToken = { id -> savedState.remove<String>("content_session_$id") },
+    )
+    private val progressCheckpointer = PlayerProgressCheckpointer()
+    private data class ProgressWriteKey(val episodeId: Long)
+    private data class PendingSeek(val episodeId: Long, val originSeconds: Int, val started: Boolean = false)
+
+    private var pendingSeek: PendingSeek? = null
+
+    private suspend fun contentSession(episodeId: Long): ContentSession = contentSessionStore.getOrOpen(episodeId)
+
+    private suspend fun openContentSession(episodeId: Long): ContentSession =
+        contentSessionStore.openSerialized(episodeId)
+
+    internal fun attachNativeOrigin(privateMode: Boolean) {
+        if (privateOrigin != null && privateOrigin != privateMode) {
+            progressCheckpointer.reset()
+            contentSessionStore.resetImmediate()
+        }
+        privateOrigin = privateMode
+        savedState["content_session_private"] = privateMode
+    }
+
+    private fun captureContentOrigin() {
+        if (privateOrigin == null) privateOrigin = getIncognitoState.await(currentAnime.value?.source)
+        savedState["content_session_private"] = privateOrigin
+        if (incognitoMode) {
+            savedState.remove<Long>("episode_position")
+            savedState.remove<Long>("episode_id")
+            episodePosition = null
+            savedState.remove<Any>("quality_index")
+        }
+    }
     private val downloadAheadAmount = downloadPreferences.autoDownloadWhileWatching().get()
 
     internal val relativeTime = uiPreferences.relativeTime().get()
@@ -1127,7 +1396,11 @@ class PlayerViewModel @JvmOverloads constructor(
      */
     private var episodePosition = savedState.get<Long>("episode_position")
         set(value) {
-            savedState["episode_position"] = value
+            if (!incognitoMode) {
+                savedState["episode_position"] = value
+            } else {
+                savedState.remove<Long>("episode_position")
+            }
             field = value
         }
 
@@ -1136,7 +1409,11 @@ class PlayerViewModel @JvmOverloads constructor(
      */
     private var qualityIndex = savedState.get<Pair<Int, Int>>("quality_index") ?: Pair(-1, -1)
         set(value) {
-            savedState["quality_index"] = value
+            if (!incognitoMode) {
+                savedState["quality_index"] = value
+            } else {
+                savedState.remove<Any>("quality_index")
+            }
             field = value
         }
 
@@ -1145,7 +1422,11 @@ class PlayerViewModel @JvmOverloads constructor(
      */
     private var episodeId = savedState.get<Long>("episode_id") ?: -1L
         set(value) {
-            savedState["episode_id"] = value
+            if (!incognitoMode) {
+                savedState["episode_id"] = value
+            } else {
+                savedState.remove<Long>("episode_id")
+            }
             field = value
         }
 
@@ -1225,10 +1506,7 @@ class PlayerViewModel @JvmOverloads constructor(
      * to persist the current progress of the active episode.
      */
     fun onSaveInstanceStateNonConfigurationChange() {
-        val currentEpisode = currentEpisode.value ?: return
-        viewModelScope.launchNonCancellable {
-            saveEpisodeProgress(currentEpisode)
-        }
+        flushWatchingProgress()
     }
 
     // ====== Initialize anime, episode, hoster, and video list ======
@@ -1263,15 +1541,58 @@ class PlayerViewModel @JvmOverloads constructor(
         hostList: String,
         hostIndex: Int,
         vidIndex: Int,
+        continuation: String? = null,
     ): Pair<InitResult, Result<Boolean>> {
         val defaultResult = InitResult(currentHosterList, qualityIndex, null)
-        if (!needsInit(animeId, initialEpisodeId)) return Pair(defaultResult, Result.success(true))
+        if (!needsInit(animeId, initialEpisodeId)) {
+            val anime = currentAnime.value
+            val current = anime != null && activity.permitsNativeTarget(anime.id, anime.source, anime.url)
+            return Pair(defaultResult, if (current) Result.success(true) else Result.failure(IllegalStateException()))
+        }
 
         return try {
             val anime = getAnime.await(animeId)
             if (anime != null) {
+                check(activity.permitsNativeTarget(anime.id, anime.source, anime.url))
+                privateProgressRequest?.let { request ->
+                    check(
+                        request.isCurrent &&
+                            request.titleId == animeId &&
+                            request.session.observeTitle(anime.id, anime.source, anime.url),
+                    )
+                    check(getIncognitoState.await(anime.source))
+                }
                 _currentAnime.update { _ -> anime }
                 animeTitle.update { _ -> anime.title }
+                captureContentOrigin()
+                if (continuation != null) {
+                    check(!incognitoMode)
+                    val continuationSession = openContentSession(initialEpisodeId)
+                    val current = { !incognitoMode && activity.permitsNativeTarget(anime.id, anime.source, anime.url) }
+                    val position = if (savedState.get<String>(ContentContinuation.PLAYER_APPLIED) == continuation) {
+                        ContentContinuation.restore(
+                            continuation,
+                            Stack.ANIME,
+                            animeId,
+                            initialEpisodeId,
+                            continuationSession,
+                            current,
+                        )
+                    } else {
+                        ContentContinuation.validate(
+                            continuation,
+                            Stack.ANIME,
+                            animeId,
+                            initialEpisodeId,
+                            false,
+                            continuationSession,
+                            current = current,
+                        )
+                    } as Position.Milliseconds
+                    continuationResume = RecreationResume(initialEpisodeId, position.positionMs)
+                    savedState[ContentContinuation.PLAYER_APPLIED] = continuation
+                }
+                openContentSession(initialEpisodeId)
                 sourceManager.isInitialized.first { it }
                 episodeId = initialEpisodeId
 
@@ -1287,20 +1608,18 @@ class PlayerViewModel @JvmOverloads constructor(
                 _currentSource.update { _ -> source }
                 episodeToDownload = cancelQueuedDownloads(episode)
 
+                currentCoroutineContext().ensureActive()
                 updateEpisode(episode)
 
                 _hasPreviousEpisode.update { _ -> getCurrentEpisodeIndex() != 0 }
                 _hasNextEpisode.update { _ -> getCurrentEpisodeIndex() != currentPlaylist.value.size - 1 }
 
                 // Write to mpv table
+                val categories = getAnimeCategories.await(anime.id).joinToString { it.name }
+                currentCoroutineContext().ensureActive()
                 MPVLib.setPropertyString("user-data/current-anime/anime-title", anime.title)
                 MPVLib.setPropertyInt("user-data/current-anime/intro-length", getAnimeSkipIntroLength())
-                MPVLib.setPropertyString(
-                    "user-data/current-anime/category",
-                    getAnimeCategories.await(anime.id).joinToString {
-                        it.name
-                    },
-                )
+                MPVLib.setPropertyString("user-data/current-anime/category", categories)
 
                 val currentEp = currentEpisode.value
                     ?: throw ExceptionWithStringResource("No episode loaded", AYMR.strings.no_episode_loaded)
@@ -1356,7 +1675,7 @@ class PlayerViewModel @JvmOverloads constructor(
                     this
                 }
             }
-            .map { it.toDbEpisode() }
+            .map { projectPrivateEpisode(it).toDbEpisode() }
     }
 
     private var hasTrackers: Boolean = false
@@ -1495,6 +1814,12 @@ class PlayerViewModel @JvmOverloads constructor(
         selectionEpoch: Long? = null,
         request: Long? = null,
     ): Boolean {
+        val guardedEpisode = currentEpisode.value
+        if (privateProgressRequest != null &&
+            (guardedEpisode == null || !validatePrivateEpisode(guardedEpisode))
+        ) {
+            return false
+        }
         val load = withUIContext {
             if (selectionEpoch != null && selectionEpoch != manualSelection) return@withUIContext null
             if (request != null && request != hosterRequest) return@withUIContext null
@@ -1534,6 +1859,7 @@ class PlayerViewModel @JvmOverloads constructor(
                 video
             }
         }
+        if (guardedEpisode != null && !validatePrivateEpisode(guardedEpisode)) return false
         if (attempt != activeAttempt || load.third != manualSelection) return false
         if (request != null && request != hosterRequest) return false
 
@@ -1568,13 +1894,21 @@ class PlayerViewModel @JvmOverloads constructor(
         return withUIContext {
             if (attempt != activeAttempt || load.third != manualSelection) return@withUIContext false
             if (request != null && request != hosterRequest) return@withUIContext false
+            if (!privateProgressIsCurrent()) {
+                privateProgressExpiredState.value = true
+                return@withUIContext false
+            }
             val current = _hosterState.value.getOrNull(hosterIndex) as? HosterState.Ready
                 ?: return@withUIContext false
             _hosterState.updateAt(hosterIndex, current.getChangedAt(videoIndex, resolved, Video.State.READY))
             _currentVideo.value = resolved
             qualityIndex = hosterIndex to videoIndex
             viewModelScope.launchIO { loadThumbnails(resolved, source) }
-            activity.setVideo(resolved)
+            val resume = recreationResume?.takeIf { it.episodeId == currentEpisode.value?.id }
+                ?: continuationResume?.takeIf { it.episodeId == currentEpisode.value?.id }
+            recreationResume = null
+            continuationResume = null
+            activity.setVideo(videoLoad(resolved, resume?.positionMs))
             true
         }
     }
@@ -1685,14 +2019,23 @@ class PlayerViewModel @JvmOverloads constructor(
         _stallInfo.value = StallInfo(0, null, message = message)
     }
 
-    fun preparePlaybackRequest() {
+    fun preparePlaybackRequest(episodeId: Long?) {
+        updateIsSeeking(false)
+        pendingSeek = null
         recoveryStopped = true
         manualSelection += 1
         cancelHosterVideoLinksJob()
-        playbackPauseState.reset()
+        if (recreationResume?.takeIf { it.episodeId == episodeId } != null) {
+            playbackPauseState.beginLoad()
+        } else {
+            recreationResume = null
+            playbackPauseState.reset()
+        }
     }
 
     fun onPlaybackFileStarting() {
+        updateIsSeeking(false)
+        pendingSeek = null
         fileLoaded = false
         readingCurrentFile = true
         waitState.reset(SystemClock.elapsedRealtime())
@@ -1703,7 +2046,16 @@ class PlayerViewModel @JvmOverloads constructor(
     }
 
     fun onPlaybackSeek() {
+        pendingSeek = pendingSeek?.takeIf { it.episodeId == episodeId }?.copy(started = true)
         waitState.reset(SystemClock.elapsedRealtime())
+    }
+
+    fun onPlaybackRestart(position: () -> Int?) {
+        val seek = pendingSeek?.takeIf { it.started && it.episodeId == episodeId } ?: return
+        pendingSeek = null
+        val arrived = position() ?: return
+        onSecondReached(arrived, duration.value.toInt(), deliberate = arrived != seek.originSeconds)
+        _pos.value = arrived.toFloat()
     }
 
     fun startStallWatchdog() {
@@ -1790,6 +2142,12 @@ class PlayerViewModel @JvmOverloads constructor(
         stallWatchdogJob?.cancel()
         stallWatchdogJob = null
         _stallInfo.update { it?.takeIf { info -> info.message != null } }
+    }
+
+    fun cancelPlaybackCallbacks() {
+        trackLoadingJob?.cancel()
+        cancelStallWatchdog()
+        cancelHosterVideoLinksJob()
     }
 
     internal fun onVideoPlaybackFailed(
@@ -1902,7 +2260,7 @@ class PlayerViewModel @JvmOverloads constructor(
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                logcat(LogPriority.ERROR, e) { "Failed to fetch thumbnails" }
+                if (permitsContentLogging) logcat(LogPriority.ERROR, e) { "Failed to fetch thumbnails" }
             }
         }
     }
@@ -1926,8 +2284,27 @@ class PlayerViewModel @JvmOverloads constructor(
         val source = sourceManager.getOrStub(anime.source)
 
         val chosenEpisode = currentPlaylist.value.firstOrNull { ep -> ep.id == episodeId } ?: return null
+        if (!validatePrivateEpisode(chosenEpisode)) return null
+        flushWatchingProgress()
+        privateProgressRequest?.let { request ->
+            check(
+                request.session.isCurrent && privateCycles[chosenEpisode.id!!]?.let(request.session::isCurrent) == true,
+            )
+            val projected = projectPrivateEpisode(requireNotNull(chosenEpisode.toDomainEpisode()))
+            chosenEpisode.last_second_seen = projected.lastSecondSeen
+            chosenEpisode.seen = projected.seen
+        }
 
+        openContentSession(chosenEpisode.id!!)
         _currentEpisode.update { _ -> chosenEpisode }
+        val currentIndex = currentPlaylist.value.indexOf(chosenEpisode)
+        contentSessionStore.evictOutside(
+            buildSet {
+                chosenEpisode.id?.let(::add)
+                currentPlaylist.value.getOrNull(currentIndex - 1)?.id?.let(::add)
+                currentPlaylist.value.getOrNull(currentIndex + 1)?.id?.let(::add)
+            },
+        )
         beginRecoveryEpisode(anime.id, chosenEpisode.id!!)
         episodeToDownload = cancelQueuedDownloads(chosenEpisode)
         updateEpisode(chosenEpisode)
@@ -1945,9 +2322,10 @@ class PlayerViewModel @JvmOverloads constructor(
 
                 this@PlayerViewModel.episodeId = currentEpisode.id!!
             } catch (e: Exception) {
-                logcat(LogPriority.ERROR, e) { e.message ?: "Error getting links" }
+                if (permitsContentLogging) logcat(LogPriority.ERROR, e) { e.message ?: "Error getting links" }
             }
 
+            if (!validatePrivateEpisode(chosenEpisode)) return@withIOContext null
             EpisodeLoadResult(
                 hosterList = currentHosterList,
                 episodeTitle = anime.title + " - " + chosenEpisode.name,
@@ -1960,12 +2338,15 @@ class PlayerViewModel @JvmOverloads constructor(
      * Called every time a second is reached in the player. Used to mark the flag of episode being
      * seen, update tracking services, enqueue downloaded episode deletion and download next episode.
      */
-    private fun onSecondReached(position: Int, duration: Int) {
+    private fun onSecondReached(position: Int, duration: Int, deliberate: Boolean = false) {
         if (isLoadingEpisode.value) return
         val currentEp = currentEpisode.value ?: return
+        val currentEpId = currentEp.id ?: return
         if (episodeId == -1L) return
         if (duration == 0) return
 
+        val previousSeconds = currentEp.last_second_seen
+        val previousTotalSeconds = currentEp.total_seconds
         val seconds = position * 1000L
         val totalSeconds = duration * 1000L
         // Save last second seen and mark as seen if needed
@@ -1975,14 +2356,23 @@ class PlayerViewModel @JvmOverloads constructor(
         episodePosition = seconds
 
         val progress = playerPreferences.progressPreference().get()
-        val shouldTrack = !incognitoMode || hasTrackers
-        if (seconds >= totalSeconds * progress && shouldTrack) {
-            viewModelScope.launchNonCancellable {
-                updateEpisodeProgressOnComplete(currentEp)
-            }
+        val completed = !currentEp.seen && seconds >= totalSeconds * progress
+        if (completed) currentEp.seen = true
+        val historyObservation = contentSessionStore.cached(currentEpId)?.historyObservation() ?: -1
+        progressCheckpointer.onProgress(
+            episode = currentEp,
+            episodeId = currentEpId,
+            positionMs = seconds.coerceAtLeast(0),
+            durationMs = totalSeconds,
+            seen = currentEp.seen,
+            completed = completed,
+            positionChanged = seconds != previousSeconds,
+            durationChanged = totalSeconds != previousTotalSeconds,
+            deliberate = deliberate,
+            historyObservation = historyObservation,
+        ).forEach { checkpoint ->
+            saveWatchingProgress(checkpoint)
         }
-
-        saveWatchingProgress(currentEp)
 
         val inDownloadRange = seconds.toDouble() / totalSeconds > 0.35
         if (inDownloadRange) {
@@ -1990,10 +2380,11 @@ class PlayerViewModel @JvmOverloads constructor(
         }
     }
 
-    private suspend fun updateEpisodeProgressOnComplete(currentEp: Episode) {
+    private suspend fun updateEpisodeProgressOnComplete(currentEp: Episode, permitsEffects: () -> Boolean) {
+        if (incognitoMode || !permitsEffects()) return
         currentEp.seen = true
-        updateTrackEpisodeSeen(currentEp)
-        deleteEpisodeIfNeeded(currentEp)
+        updateTrackEpisodeSeen(currentEp, permitsEffects)
+        deleteEpisodeIfNeeded(currentEp, permitsEffects)
 
         val markDuplicateAsSeen = libraryPreferences.markDuplicateSeenEpisodeAsSeen().get()
             .contains(LibraryPreferences.MARK_DUPLICATE_EPISODE_SEEN_EXISTING)
@@ -2011,10 +2402,15 @@ class PlayerViewModel @JvmOverloads constructor(
                     null
                 }
             }
-        updateEpisode.awaitAll(duplicateUnseenEpisodes)
+        duplicateUnseenEpisodes.forEach { update ->
+            val session = contentSession(update.id)
+            if (!permitsEffects()) return
+            if (!session.completion(true, manual = false)) updateEpisode.await(update)
+        }
     }
 
     private fun downloadNextEpisodes() {
+        if (incognitoMode) return
         if (downloadAheadAmount == 0) return
         val anime = currentAnime.value ?: return
 
@@ -2043,6 +2439,7 @@ class PlayerViewModel @JvmOverloads constructor(
      * being streamed.
      */
     private fun cancelQueuedDownloads(episode: Episode): AnimeDownload? {
+        if (incognitoMode) return null
         return downloadManager.getQueuedDownloadOrNull(episode.id ?: return null)?.also {
             downloadManager.cancelQueuedDownloads(listOf(it))
         }
@@ -2053,7 +2450,8 @@ class PlayerViewModel @JvmOverloads constructor(
      * If both conditions are satisfied enqueues episode for delete
      * @param chosenEpisode current episode, which is going to be marked as seen.
      */
-    private fun deleteEpisodeIfNeeded(chosenEpisode: Episode) {
+    private suspend fun deleteEpisodeIfNeeded(chosenEpisode: Episode, permitsEffects: () -> Boolean) {
+        if (incognitoMode || !permitsEffects()) return
         // Determine which episode should be deleted and enqueue
         val currentEpisodePosition = currentPlaylist.value.indexOf(chosenEpisode)
         val removeAfterSeenSlots = downloadPreferences.removeAfterReadSlots().get()
@@ -2065,50 +2463,121 @@ class PlayerViewModel @JvmOverloads constructor(
 
         // Check if deleting option is enabled and episode exists
         if (removeAfterSeenSlots != -1 && episodeToDelete != null) {
-            enqueueDeleteSeenEpisodes(episodeToDelete)
+            enqueueDeleteSeenEpisodes(episodeToDelete, permitsEffects)
         }
     }
 
     fun saveCurrentEpisodeWatchingProgress() {
-        currentEpisode.value?.let { saveWatchingProgress(it) }
+        flushWatchingProgress()
     }
 
-    /**
-     * Called when episode is changed in player or when activity is paused.
-     */
-    private fun saveWatchingProgress(episode: Episode) {
-        viewModelScope.launchNonCancellable {
-            saveEpisodeProgress(episode)
-            saveEpisodeHistory(episode)
+    private fun flushWatchingProgress(close: Boolean = false) {
+        progressCheckpointer.flush()?.let { checkpoint ->
+            saveWatchingProgress(checkpoint, close = close)
         }
     }
 
     /**
-     * Saves this [episode] progress (last second seen and whether it's seen).
-     * If incognito mode isn't on or has at least 1 tracker
+     * Persists a captured progress checkpoint on the ordered write queue.
      */
-    private suspend fun saveEpisodeProgress(episode: Episode) {
-        if (!incognitoMode || hasTrackers) {
-            updateEpisode.await(
+    private fun saveWatchingProgress(
+        checkpoint: PlayerProgressCheckpointer.Checkpoint,
+        close: Boolean = false,
+    ) {
+        val itemId = checkpoint.episodeId
+        val coalesceKey = if (!checkpoint.deliberate && !checkpoint.completed && checkpoint.historyActivity) {
+            ProgressWriteKey(itemId)
+        } else {
+            null
+        }
+        privateProgressRequest?.let { request ->
+            val cycle = privateCycles[itemId] ?: return
+            val token = request.session.checkpointToken(cycle)
+            contentSessionStore.launchWrite(episodeId = itemId, coalesceKey = coalesceKey) {
+                privateProgressWriteMutex.withLock {
+                    val valid = request.validateSelected(cycle.item) && request.session.isCurrent(cycle)
+                    if (valid && token != null) {
+                        request.session.checkpoint(
+                            token,
+                            checkpoint.positionMs,
+                            checkpoint.seen,
+                            deliberate = checkpoint.deliberate,
+                        )
+                    } else if (!close) {
+                        privateProgressExpiredState.value = true
+                    }
+                }
+            }
+            return
+        }
+        if (contentSessionStore.cached(itemId) == null) return
+        val position = Position.Milliseconds(
+            checkpoint.positionMs,
+            checkpoint.durationMs.takeIf { it > 0 },
+        )
+        contentSessionStore.launchWrite(episodeId = itemId, coalesceKey = coalesceKey) {
+            val session = contentSessionStore.cached(itemId) ?: contentSession(itemId)
+            val handled = session.checkpoint(
+                position,
+                checkpoint.seen.takeIf { it },
+                checkpoint.occurredAtUtcMs,
+                deliberate = checkpoint.deliberate,
+                historyActivity = checkpoint.historyActivity,
+                historyObservation = checkpoint.historyObservation,
+            )
+            if (handled) {
+                contentSessionStore.propagateContinuationBasis(session)
+            } else {
+                try {
+                    saveEpisodeProgress(
+                        episodeId = itemId,
+                        seen = checkpoint.seen,
+                        lastSecondSeen = checkpoint.positionMs,
+                        totalSeconds = checkpoint.durationMs,
+                    )
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    if (checkpoint.completed) checkpoint.episode.seen = false
+                    logcat(LogPriority.ERROR, e)
+                    return@launchWrite
+                }
+                saveEpisodeHistory(itemId, checkpoint.occurredAtUtcMs)
+            }
+            contentSessionStore.save(itemId, session)
+            if (checkpoint.completed && session.permitsEffects(Field.COMPLETION, true)) {
+                updateEpisodeProgressOnComplete(checkpoint.episode) { session.permitsEffects(Field.COMPLETION, true) }
+            }
+        }
+    }
+
+    /**
+     * Saves episode progress (last second seen and whether it's seen).
+     * Public legacy fallback when there is no controlled sync scope.
+     */
+    private suspend fun saveEpisodeProgress(
+        episodeId: Long,
+        seen: Boolean,
+        lastSecondSeen: Long,
+        totalSeconds: Long,
+    ) {
+        if (!incognitoMode) {
+            Injekt.get<EpisodeRepository>().updateEpisode(
                 EpisodeUpdate(
-                    id = episode.id!!,
-                    seen = episode.seen,
-                    bookmark = episode.bookmark,
-                    fillermark = episode.fillermark,
-                    lastSecondSeen = episode.last_second_seen,
-                    totalSeconds = episode.total_seconds,
+                    id = episodeId,
+                    seen = true.takeIf { seen },
+                    lastSecondSeen = lastSecondSeen,
+                    totalSeconds = totalSeconds,
                 ),
             )
         }
     }
 
     /**
-     * Saves this [episode] last seen history if incognito mode isn't on.
+     * Saves episode last seen history if incognito mode isn't on.
      */
-    private suspend fun saveEpisodeHistory(episode: Episode) {
+    private suspend fun saveEpisodeHistory(episodeId: Long, occurredAtUtcMs: Long) {
         if (!incognitoMode) {
-            val episodeId = episode.id!!
-            val seenAt = Date()
+            val seenAt = Date(occurredAtUtcMs)
             upsertHistory.await(
                 AnimeHistoryUpdate(episodeId, seenAt),
             )
@@ -2119,13 +2588,29 @@ class PlayerViewModel @JvmOverloads constructor(
      * Bookmarks the currently active episode.
      */
     fun bookmarkEpisode(episodeId: Long?, bookmarked: Boolean) {
-        viewModelScope.launchNonCancellable {
-            updateEpisode.await(
-                EpisodeUpdate(
-                    id = episodeId!!,
-                    bookmark = bookmarked,
-                ),
-            )
+        val target = episodeId ?: return
+        val request = privateProgressRequest
+        val token = request?.let { privateCycles[target]?.let(it.session::checkpointToken) }
+        if (request != null && token == null) return
+        contentSessionStore.launchWrite(episodeId = target) {
+            if (request != null && !privateProgressIsCurrent()) return@launchWrite
+            currentPlaylist.value.firstOrNull { it.id == target }?.bookmark = bookmarked
+            if (request != null) {
+                val captured = requireNotNull(token)
+                if (!request.validateSelected(captured.cycle.item)) {
+                    if (privateProgressRequest === request) privateProgressExpiredState.value = true
+                } else if (!request.session.mark(captured, bookmark = bookmarked)) {
+                    request.session.marks(target)?.bookmark?.let { current ->
+                        if (privateProgressRequest === request) {
+                            currentPlaylist.value.firstOrNull { it.id == target }?.bookmark = current
+                        }
+                    }
+                }
+                return@launchWrite
+            }
+            if (!contentSession(target).bookmark(bookmarked)) {
+                updateEpisode.await(EpisodeUpdate(id = target, bookmark = bookmarked))
+            }
         }
     }
 
@@ -2133,13 +2618,29 @@ class PlayerViewModel @JvmOverloads constructor(
      * Fillermarks the currently active episode.
      */
     fun fillermarkEpisode(episodeId: Long?, fillermarked: Boolean) {
-        viewModelScope.launchNonCancellable {
-            updateEpisode.await(
-                EpisodeUpdate(
-                    id = episodeId!!,
-                    fillermark = fillermarked,
-                ),
-            )
+        val target = episodeId ?: return
+        val request = privateProgressRequest
+        val token = request?.let { privateCycles[target]?.let(it.session::checkpointToken) }
+        if (request != null && token == null) return
+        contentSessionStore.launchWrite(episodeId = target) {
+            if (request != null && !privateProgressIsCurrent()) return@launchWrite
+            currentPlaylist.value.firstOrNull { it.id == target }?.fillermark = fillermarked
+            if (request != null) {
+                val captured = requireNotNull(token)
+                if (!request.validateSelected(captured.cycle.item)) {
+                    if (privateProgressRequest === request) privateProgressExpiredState.value = true
+                } else if (!request.session.mark(captured, filler = fillermarked)) {
+                    request.session.marks(target)?.filler?.let { current ->
+                        if (privateProgressRequest === request) {
+                            currentPlaylist.value.firstOrNull { it.id == target }?.fillermark = current
+                        }
+                    }
+                }
+                return@launchWrite
+            }
+            if (!contentSession(target).filler(fillermarked)) {
+                updateEpisode.await(EpisodeUpdate(id = target, fillermark = fillermarked))
+            }
         }
     }
 
@@ -2221,7 +2722,7 @@ class PlayerViewModel @JvmOverloads constructor(
                 eventChannel.send(Event.ShareImage(uri, seconds))
             }
         } catch (e: Throwable) {
-            logcat(LogPriority.ERROR, e)
+            if (permitsContentLogging) logcat(LogPriority.ERROR, e)
         }
     }
 
@@ -2260,15 +2761,17 @@ class PlayerViewModel @JvmOverloads constructor(
         class Error(val error: Throwable) : SaveImageResult()
     }
 
-    private fun updateTrackEpisodeSeen(episode: Episode) {
-        if (basePreferences.incognitoMode().get() || !hasTrackers) return
+    private fun updateTrackEpisodeSeen(episode: Episode, permitsEffects: () -> Boolean) {
+        if (incognitoMode || !hasTrackers || !permitsEffects()) return
         if (!trackPreferences.autoUpdateTrack().get()) return
 
         val anime = currentAnime.value ?: return
         val context = Injekt.get<Application>()
 
+        val episodeNumber = episode.episode_number.toDouble()
+        if (!permitsEffects()) return
         viewModelScope.launchNonCancellable {
-            trackEpisode.await(context, anime.id, episode.episode_number.toDouble())
+            trackEpisode.await(context, anime.id, episodeNumber)
         }
     }
 
@@ -2276,11 +2779,16 @@ class PlayerViewModel @JvmOverloads constructor(
      * Enqueues this [episode] to be deleted when [deletePendingEpisodes] is called. The download
      * manager handles persisting it across process deaths.
      */
-    private fun enqueueDeleteSeenEpisodes(episode: Episode) {
+    private suspend fun enqueueDeleteSeenEpisodes(episode: Episode, permitsEffects: () -> Boolean) {
+        if (incognitoMode) return
         if (!episode.seen) return
         val anime = currentAnime.value ?: return
+        val completedEpisode = episode.toDomainEpisode() ?: return
+        val current = currentCompletedEpisode(completedEpisode, permitsEffects) {
+            Injekt.get<EpisodeRepository>().getEpisodeById(it)
+        } ?: return
         viewModelScope.launchNonCancellable {
-            downloadManager.enqueueEpisodesToDelete(listOf(episode.toDomainEpisode()!!), anime)
+            downloadManager.enqueueEpisodesToDelete(listOf(current), anime)
         }
     }
 
@@ -2289,6 +2797,7 @@ class PlayerViewModel @JvmOverloads constructor(
      * are ignored.
      */
     fun deletePendingEpisodes() {
+        if (incognitoMode) return
         viewModelScope.launchNonCancellable {
             downloadManager.deletePendingEpisodes()
         }
@@ -2317,10 +2826,31 @@ class PlayerViewModel @JvmOverloads constructor(
         if (!anime.favorite) return
         // Skip unnecessary database operation
         if (skipIntroLength == getAnimeSkipIntroLength().toLong()) return
+        if (incognitoMode) {
+            val disableFlag = if (skipIntroLength == 0L) Anime.ANIME_INTRO_DISABLE_MASK else 0L
+            val updatedFlags = (
+                anime.viewerFlags and Anime.ANIME_INTRO_MASK.inv() or
+                    (skipIntroLength and Anime.ANIME_INTRO_MASK)
+                ) and Anime.ANIME_INTRO_DISABLE_MASK.inv() or disableFlag
+            _currentAnime.update { current ->
+                current?.takeIf { it.id == anime.id }?.copy(viewerFlags = updatedFlags) ?: current
+            }
+            return
+        }
         viewModelScope.launchIO {
             setAnimeViewerFlags.awaitSetSkipIntroLength(anime.id, skipIntroLength)
             _currentAnime.update { _ -> getAnime.await(anime.id) }
         }
+    }
+
+    internal fun seedSessionForTest(
+        anime: Anime,
+        episode: Episode? = null,
+        incognito: Boolean,
+    ) {
+        privateOrigin = incognito
+        _currentAnime.value = anime
+        _currentEpisode.value = episode
     }
 
     /**
@@ -2344,12 +2874,13 @@ class PlayerViewModel @JvmOverloads constructor(
      * just works if tracking is enabled.
      */
     suspend fun aniSkipResponse(playerDuration: Int?): List<TimeStamp>? {
+        if (incognitoMode) return null
         val animeId = currentAnime.value?.id ?: return null
         val trackerManager = Injekt.get<TrackerManager>()
         var malId: Long?
         val episodeNumber = currentEpisode.value?.episode_number?.toInt() ?: return null
         if (getTracks.await(animeId).isEmpty()) {
-            logcat { "AniSkip: No tracks found for anime $animeId" }
+            if (permitsContentLogging) logcat { "AniSkip: No tracks found for anime $animeId" }
             return null
         }
 
@@ -2489,4 +3020,151 @@ fun CustomButton.executeLongPress() {
 
 fun Float.normalize(inMin: Float, inMax: Float, outMin: Float, outMax: Float): Float {
     return (this - inMin) * (outMax - outMin) / (inMax - inMin) + outMin
+}
+
+internal class PlayerContentSessionStore(
+    private val writes: LocalContentWriteQueue,
+    private val openSession: suspend (episodeId: Long, resumeToken: String?) -> ContentSession,
+    private val readResumeToken: (Long) -> String?,
+    private val writeResumeToken: (Long, String?) -> Unit,
+    private val clearResumeToken: (Long) -> Unit = { writeResumeToken(it, null) },
+) {
+    private val sessions = ConcurrentHashMap<Long, ContentSession>()
+    private val inFlightWrites = ConcurrentHashMap<Long, Int>()
+    private val mutex = Mutex()
+    private var latestContinuationBasis: Set<String>? = null
+
+    @Volatile
+    private var protectedEpisodeIds: Set<Long>? = null
+
+    fun cached(episodeId: Long): ContentSession? = sessions[episodeId]
+
+    fun launchWrite(
+        episodeId: Long,
+        coalesceKey: Any? = null,
+        block: suspend CoroutineScope.() -> Unit,
+    ): Job {
+        markWriteStarted(episodeId)
+        var registered = false
+        return try {
+            val job = writes.launch(coalesceKey = coalesceKey, block = block)
+            job.invokeOnCompletion { markWriteFinished(episodeId) }
+            registered = true
+            job
+        } finally {
+            if (!registered) markWriteFinished(episodeId)
+        }
+    }
+
+    fun evictOutside(keepIds: Set<Long>): Job {
+        val protected = keepIds.toSet()
+        protectedEpisodeIds = protected
+        return writes.launch {
+            evictIdleLocked(protected)
+        }
+    }
+
+    private fun markWriteStarted(episodeId: Long) {
+        inFlightWrites.merge(episodeId, 1, Int::plus)
+    }
+
+    private fun markWriteFinished(episodeId: Long) {
+        val remaining = inFlightWrites.compute(episodeId) { _, count ->
+            val next = (count ?: 0) - 1
+            if (next > 0) next else null
+        }
+        if (remaining == null) {
+            val keepIds = protectedEpisodeIds
+            if (keepIds != null && episodeId !in keepIds && sessions.containsKey(episodeId)) {
+                evictOutside(keepIds)
+            }
+        }
+    }
+
+    private fun hasInFlightWrite(episodeId: Long): Boolean = (inFlightWrites[episodeId] ?: 0) > 0
+
+    private suspend fun evictIdleLocked(fallbackKeepIds: Set<Long>) = mutex.withLock {
+        val keepIds = protectedEpisodeIds ?: fallbackKeepIds
+        for ((id, session) in sessions.entries.toList()) {
+            if (id in keepIds || session.isPrivate || hasInFlightWrite(id)) continue
+            if (sessions.remove(id, session)) {
+                session.close()
+                clearResumeToken(id)
+            }
+        }
+    }
+
+    suspend fun getOrOpen(episodeId: Long): ContentSession = mutex.withLock {
+        val existing = sessions[episodeId]
+        if (existing != null) {
+            latestContinuationBasis?.let(existing::adoptContinuationBasis)
+            return@withLock existing
+        }
+        val resumeToken = readResumeToken(episodeId)
+        openSession(episodeId, resumeToken).also { session ->
+            if (resumeToken != null) {
+                latestContinuationBasis?.let(session::adoptContinuationBasis)
+            } else if (latestContinuationBasis == null) {
+                session.currentContinuationBasis().takeIf { it.isNotEmpty() }?.let {
+                    latestContinuationBasis = it
+                }
+            }
+            save(episodeId, session)
+            sessions[episodeId] = session
+        }
+    }
+
+    suspend fun openSerialized(episodeId: Long): ContentSession {
+        val result = CompletableDeferred<ContentSession>()
+        val job = launchWrite(episodeId) {
+            try {
+                result.complete(getOrOpen(episodeId))
+            } catch (e: Throwable) {
+                result.completeExceptionally(e)
+                if (e is CancellationException) throw e
+            }
+        }
+        job.invokeOnCompletion { cause ->
+            if (!result.isCompleted) {
+                result.completeExceptionally(cause ?: CancellationException("Content write queue closed"))
+            }
+        }
+        return result.await()
+    }
+
+    suspend fun propagateContinuationBasis(source: ContentSession) {
+        val latest = source.currentContinuationBasis()
+        if (latest.isEmpty()) return
+        mutex.withLock {
+            latestContinuationBasis = latest
+            sessions.forEach { (id, sibling) ->
+                if (sibling !== source) {
+                    sibling.adoptContinuationBasis(latest)
+                    save(id, sibling)
+                }
+            }
+        }
+    }
+
+    fun save(episodeId: Long, session: ContentSession) {
+        if (!session.isPrivate) {
+            writeResumeToken(episodeId, session.resumeToken())
+        }
+    }
+
+    fun resetImmediate() {
+        protectedEpisodeIds = null
+        sessions.values.forEach { it.close() }
+        sessions.clear()
+        latestContinuationBasis = null
+    }
+
+    suspend fun closeAll() {
+        mutex.withLock {
+            protectedEpisodeIds = null
+            sessions.values.forEach { it.close() }
+            sessions.clear()
+            latestContinuationBasis = null
+        }
+    }
 }

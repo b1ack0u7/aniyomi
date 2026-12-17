@@ -1,85 +1,114 @@
 package eu.kanade.tachiyomi.extension.manga.api
 
 import android.content.Context
-import eu.kanade.tachiyomi.extension.ExtensionUpdateNotifier
-import eu.kanade.tachiyomi.extension.ExtensionUpdatePolicy
-import eu.kanade.tachiyomi.extension.api.ExtensionContentWarning
-import eu.kanade.tachiyomi.extension.api.ExtensionStoreApi
-import eu.kanade.tachiyomi.extension.api.ExtensionStoreExtensionDto
-import eu.kanade.tachiyomi.extension.api.ExtensionStoreSourceDto
+import eu.kanade.tachiyomi.extension.ExtensionFetchResult
+import eu.kanade.tachiyomi.extension.StoreListings
 import eu.kanade.tachiyomi.extension.manga.MangaExtensionManager
 import eu.kanade.tachiyomi.extension.manga.model.MangaExtension
 import eu.kanade.tachiyomi.extension.manga.util.MangaExtensionLoader
+import eu.kanade.tachiyomi.extension.sync.ExtensionUpdatesRegistry
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.network.awaitSuccess
 import eu.kanade.tachiyomi.network.parseAs
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import logcat.LogPriority
-import mihon.domain.extensionrepo.manga.interactor.GetMangaExtensionRepo
-import mihon.domain.extensionrepo.manga.interactor.UpdateMangaExtensionRepo
-import mihon.domain.extensionrepo.model.ExtensionRepo
-import mihon.domain.extensionrepo.service.ExtensionRepoService
+import mihon.domain.extensionstore.manga.interactor.GetMangaExtensionStore
+import mihon.domain.extensionstore.manga.interactor.UpdateMangaExtensionStore
+import mihon.domain.extensionstore.model.ExtensionStore
+import mihon.domain.extensionstore.service.ExtensionStoreContentWarningDto
+import mihon.domain.extensionstore.service.ExtensionStoreExtensionDto
+import mihon.domain.extensionstore.service.ExtensionStoreService
+import mihon.domain.extensionstore.service.ExtensionStoreSourceDto
 import tachiyomi.core.common.preference.Preference
 import tachiyomi.core.common.preference.PreferenceStore
 import tachiyomi.core.common.util.lang.withIOContext
 import tachiyomi.core.common.util.system.logcat
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.get
 import uy.kohesive.injekt.injectLazy
 import java.time.Instant
 import kotlin.time.Duration.Companion.days
 
-internal class MangaExtensionApi {
+internal class MangaExtensionApi(
+    private val networkServiceProvider: () -> NetworkHelper = { Injekt.get() },
+    private val preferenceStoreProvider: () -> PreferenceStore = { Injekt.get() },
+    private val getExtensionStoreProvider: () -> GetMangaExtensionStore = { Injekt.get() },
+    private val updateExtensionStoreProvider: () -> UpdateMangaExtensionStore = { Injekt.get() },
+    private val extensionStoreServiceProvider: () -> ExtensionStoreService = { Injekt.get() },
+    private val jsonProvider: () -> Json = { Injekt.get() },
+) {
 
-    private val networkService: NetworkHelper by injectLazy()
-    private val preferenceStore: PreferenceStore by injectLazy()
-    private val getExtensionRepo: GetMangaExtensionRepo by injectLazy()
-    private val updateExtensionRepo: UpdateMangaExtensionRepo by injectLazy()
+    private val networkService: NetworkHelper by lazy(networkServiceProvider)
+    private val preferenceStore: PreferenceStore by lazy(preferenceStoreProvider)
+    private val getExtensionStore: GetMangaExtensionStore by lazy(getExtensionStoreProvider)
+    private val updateExtensionStore: UpdateMangaExtensionStore by lazy(updateExtensionStoreProvider)
+    private val extensionStoreService: ExtensionStoreService by lazy(extensionStoreServiceProvider)
     private val extensionManager: MangaExtensionManager by injectLazy()
-    private val extensionRepoService: ExtensionRepoService by injectLazy()
-    private val json: Json by injectLazy()
-
-    private val storeApi = ExtensionStoreApi()
+    private val json: Json by lazy(jsonProvider)
 
     private val lastExtCheck: Preference<Long> by lazy {
-        preferenceStore.getLong("last_ext_check", 0)
+        preferenceStore.getLong(Preference.appStateKey("last_ext_check"), 0)
     }
 
-    suspend fun findExtensions(): List<MangaExtension.Available> {
+    suspend fun findExtensions(): ExtensionFetchResult<MangaExtension.Available> {
         return withIOContext {
-            getExtensionRepo.getAll()
-                .map { async { getExtensions(it) } }
-                .awaitAll()
-                .flatten()
-        }
-    }
+            val stores = getExtensionStore.getAll()
+            val results = stores.map { store ->
+                async {
+                    try {
+                        store to Result.success(getExtensions(store))
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        logcat(LogPriority.ERROR, e) { "Failed to get extensions from ${store.indexUrl}" }
+                        store to Result.failure<List<MangaExtension.Available>>(e)
+                    }
+                }
+            }.awaitAll()
 
-    private suspend fun getExtensions(extRepo: ExtensionRepo): List<MangaExtension.Available> {
-        val repoBaseUrl = extRepo.baseUrl
-        return try {
-            val indexUrl = extensionRepoService.fetchIndexUrl(repoBaseUrl)
-            if (indexUrl != null) {
-                storeApi.findExtensions(indexUrl).toAvailableExtensions(repoBaseUrl, extRepo.signingKeyFingerprint)
-            } else {
-                getLegacyExtensions(repoBaseUrl, extRepo.signingKeyFingerprint)
+            val succeeded = linkedMapOf<String, StoreListings<MangaExtension.Available>>()
+            val failed = mutableListOf<ExtensionStore>()
+            for ((store, result) in results) {
+                result.fold(
+                    onSuccess = { extensions ->
+                        succeeded[store.indexUrl] = StoreListings(store = store, extensions = extensions)
+                    },
+                    onFailure = {
+                        failed.add(store)
+                    },
+                )
             }
-        } catch (e: Throwable) {
-            logcat(LogPriority.ERROR, e) { "Failed to get extensions from $repoBaseUrl" }
-            emptyList()
+            ExtensionFetchResult(
+                configuredStores = stores,
+                succeeded = succeeded,
+                failed = failed,
+            )
         }
     }
 
-    private suspend fun getLegacyExtensions(repoBaseUrl: String, signingKey: String): List<MangaExtension.Available> {
+    internal suspend fun getExtensions(store: ExtensionStore): List<MangaExtension.Available> {
+        return if (!store.isLegacy) {
+            extensionStoreService.fetchMangaExtensions(store).toAvailableExtensions(store)
+        } else {
+            getLegacyExtensions(store)
+        }
+    }
+
+    private suspend fun getLegacyExtensions(store: ExtensionStore): List<MangaExtension.Available> {
+        val storeBaseUrl = store.indexUrl.removeSuffix("/repo.json").trimEnd('/')
         val response = networkService.client
-            .newCall(GET("$repoBaseUrl/index.min.json"))
+            .newCall(GET("$storeBaseUrl/index.min.json"))
             .awaitSuccess()
 
         return with(json) {
             response
                 .parseAs<List<ExtensionJsonObject>>()
-                .toExtensions(repoBaseUrl, signingKey)
+                .toExtensions(storeBaseUrl, store.indexUrl, store.signingKey)
         }
     }
 
@@ -94,45 +123,25 @@ internal class MangaExtensionApi {
             return null
         }
 
-        // Update extension repo details
-        updateExtensionRepo.awaitAll()
-
-        val extensions = if (fromAvailableExtensionList) {
-            extensionManager.availableExtensionsFlow.value
-        } else {
-            findExtensions().also { lastExtCheck.set(Instant.now().toEpochMilli()) }
+        // Update extension store metadata
+        val swaps = updateExtensionStore.awaitAll()
+        if (swaps.isNotEmpty()) {
+            extensionManager.onStoresMigrated(swaps)
         }
 
-        val installedExtensions = extensionManager.getInstalledExtensions()
-
-        val extensionsWithUpdate = mutableListOf<MangaExtension.Installed>()
-        for (installedExt in installedExtensions) {
-            val pkgName = installedExt.pkgName
-            val availableExt = ExtensionUpdatePolicy.select(
-                extensions.filter { it.pkgName == pkgName },
-                installedExt.signatureHashes,
-                MangaExtension.Available::repoSigningKey,
-                MangaExtension.Available::versionCode,
-                MangaExtension.Available::libVersion,
-            ) ?: continue
-            val hasUpdatedVer = availableExt.versionCode > installedExt.versionCode
-            val hasUpdatedLib = availableExt.libVersion > installedExt.libVersion
-            val hasUpdate = hasUpdatedVer || hasUpdatedLib
-            if (hasUpdate) {
-                extensionsWithUpdate.add(installedExt)
-            }
+        if (!fromAvailableExtensionList) {
+            extensionManager.findAvailableExtensions()
+            lastExtCheck.set(Instant.now().toEpochMilli())
         }
+        val extensionsWithUpdate = extensionManager.getInstalledExtensions().filter { it.hasUpdate }
 
-        if (extensionsWithUpdate.isNotEmpty()) {
-            ExtensionUpdateNotifier(context).promptUpdates(extensionsWithUpdate.map { it.name })
-        }
+        ExtensionUpdatesRegistry.notifyIfChanged(context)
 
         return extensionsWithUpdate
     }
 
     private fun List<ExtensionStoreExtensionDto>.toAvailableExtensions(
-        repoUrl: String,
-        signingKey: String,
+        store: ExtensionStore,
     ): List<MangaExtension.Available> {
         return this
             .filter { it.packageName.isNotBlank() && it.resources.apkUrl.isNotBlank() }
@@ -140,24 +149,25 @@ internal class MangaExtensionApi {
             .map {
                 val langs = it.sources.map(ExtensionStoreSourceDto::language).toSet()
                 MangaExtension.Available(
-                    name = it.name,
+                    name = it.name.substringAfter("Tachiyomi: "),
                     pkgName = it.packageName,
                     versionName = it.versionName,
                     versionCode = it.versionCode,
                     libVersion = it.extractLibVersion(),
                     lang = langs.singleOrNull() ?: "all",
-                    isNsfw = it.contentWarning >= ExtensionContentWarning.MIXED,
+                    isNsfw = it.contentWarning >= ExtensionStoreContentWarningDto.MIXED,
                     sources = it.sources.map(storeSourceMapper),
                     apkUrl = it.resources.apkUrl,
                     iconUrl = it.resources.iconUrl,
-                    repoUrl = repoUrl,
-                    repoSigningKey = signingKey,
+                    repoUrl = store.indexUrl,
+                    repoSigningKey = store.signingKey,
                 )
             }
     }
 
     private fun List<ExtensionJsonObject>.toExtensions(
-        repoUrl: String,
+        storeBaseUrl: String,
+        storeIndexUrl: String,
         signingKey: String,
     ): List<MangaExtension.Available> {
         return this
@@ -172,9 +182,9 @@ internal class MangaExtensionApi {
                     lang = it.lang,
                     isNsfw = it.nsfw == 1,
                     sources = it.sources?.map(extensionSourceMapper).orEmpty(),
-                    apkUrl = "$repoUrl/apk/${it.apk}",
-                    iconUrl = "$repoUrl/icon/${it.pkg}.png",
-                    repoUrl = repoUrl,
+                    apkUrl = "$storeBaseUrl/apk/${it.apk}",
+                    iconUrl = "$storeBaseUrl/icon/${it.pkg}.png",
+                    repoUrl = storeIndexUrl,
                     repoSigningKey = signingKey,
                 )
             }
@@ -185,7 +195,7 @@ internal class MangaExtensionApi {
     }
 
     private fun ExtensionJsonObject.extractLibVersion(): Double {
-        return version.substringBeforeLast('.').toDouble()
+        return version.substringBeforeLast('.').toDoubleOrNull() ?: 0.0
     }
 
     private fun ExtensionStoreExtensionDto.extractLibVersion(): Double {

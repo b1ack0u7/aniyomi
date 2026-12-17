@@ -2,9 +2,11 @@ package eu.kanade.tachiyomi.extension.anime
 
 import android.content.Context
 import android.graphics.drawable.Drawable
+import android.os.Build
+import aniyomi.domain.sync.causal.Stack
 import eu.kanade.domain.extension.anime.interactor.TrustAnimeExtension
 import eu.kanade.domain.source.service.SourcePreferences
-import eu.kanade.tachiyomi.extension.ExtensionUpdateNotifier
+import eu.kanade.tachiyomi.extension.ExtensionStoreCatalogState
 import eu.kanade.tachiyomi.extension.ExtensionUpdatePolicy
 import eu.kanade.tachiyomi.extension.InstallStep
 import eu.kanade.tachiyomi.extension.anime.api.AnimeExtensionApi
@@ -13,6 +15,11 @@ import eu.kanade.tachiyomi.extension.anime.model.AnimeLoadResult
 import eu.kanade.tachiyomi.extension.anime.util.AnimeExtensionInstallReceiver
 import eu.kanade.tachiyomi.extension.anime.util.AnimeExtensionInstaller
 import eu.kanade.tachiyomi.extension.anime.util.AnimeExtensionLoader
+import eu.kanade.tachiyomi.extension.hasSignedExtensionUpdate
+import eu.kanade.tachiyomi.extension.sync.CloudExtensionCandidate
+import eu.kanade.tachiyomi.extension.sync.ExtensionInstallQueue
+import eu.kanade.tachiyomi.extension.sync.ExtensionSyncRegistry
+import eu.kanade.tachiyomi.extension.sync.ExtensionUpdatesRegistry
 import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -35,12 +42,15 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import logcat.LogPriority
+import mihon.domain.extensionstore.anime.interactor.GetAnimeExtensionStore
+import mihon.domain.extensionstore.model.ExtensionStore
 import tachiyomi.core.common.util.lang.withUIContext
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.source.anime.model.StubAnimeSource
 import tachiyomi.i18n.MR
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
+import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
@@ -58,6 +68,7 @@ class AnimeExtensionManager(
     private val context: Context,
     private val preferences: SourcePreferences = Injekt.get(),
     private val trustExtension: TrustAnimeExtension = Injekt.get(),
+    private val getExtensionStore: GetAnimeExtensionStore = Injekt.get(),
 ) {
 
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -79,6 +90,11 @@ class AnimeExtensionManager(
 
     private val installedExtensionsMapFlow = MutableStateFlow(emptyMap<String, AnimeExtension.Installed>())
     val installedExtensionsFlow = installedExtensionsMapFlow.mapExtensions(scope)
+    private data class SourceOwnership(val owners: Map<Long, Set<String>> = emptyMap(), val generation: Long = 0)
+
+    private val sourceOwnership = MutableStateFlow(SourceOwnership())
+    internal val sourceOwnershipGeneration: Long get() = sourceOwnership.value.generation
+    internal val sourceOwnershipChanges: Flow<Long> = sourceOwnership.map { it.generation }
 
     private val availableExtensionsMapFlow = MutableStateFlow(emptyMap<String, AnimeExtension.Available>())
     val availableExtensionsFlow = availableExtensionsMapFlow.mapExtensions(scope)
@@ -87,11 +103,32 @@ class AnimeExtensionManager(
     val untrustedExtensionsFlow = untrustedExtensionsMapFlow.mapExtensions(scope)
 
     private val loadMutex = Mutex()
-    private var hasFetchedAvailableExtensions = false
-    private var availableCandidates: List<AnimeExtension.Available> = emptyList()
+    private val fetchMutex = Mutex()
+    private val catalogState = ExtensionStoreCatalogState<AnimeExtension.Available>(
+        pkgNameOf = AnimeExtension.Available::pkgName,
+        signingKeyOf = AnimeExtension.Available::repoSigningKey,
+        versionCodeOf = AnimeExtension.Available::versionCode,
+        libVersionOf = AnimeExtension.Available::libVersion,
+        repoUrlOf = AnimeExtension.Available::repoUrl,
+        withRepoUrl = { ext, url -> ext.copy(repoUrl = url) },
+    )
 
     init {
         AnimeExtensionInstallReceiver(AnimeInstallationListener()).register(context)
+        ExtensionInstallQueue.initialize(context)
+        scope.launch {
+            ExtensionSyncRegistry.candidates.collect {
+                loadMutex.withLock { updateAvailableExtensions() }
+            }
+        }
+        scope.launch {
+            getExtensionStore.subscribeAll().collect { stores ->
+                loadMutex.withLock {
+                    catalogState.onStoresChanged(stores)
+                    updateAvailableExtensions()
+                }
+            }
+        }
         scope.launch {
             merge(
                 flowOf(Unit),
@@ -129,6 +166,23 @@ class AnimeExtensionManager(
         }
     }
 
+    internal fun sourceOwnersForSeasonDefaults(sourceId: Long): Set<String> =
+        sourceOwnership.value.owners[sourceId].orEmpty()
+
+    @Synchronized
+    private fun publishInstalledExtensions(installed: Map<String, AnimeExtension.Installed>) {
+        val owners = buildMap<Long, MutableSet<String>> {
+            installed.values.forEach { extension ->
+                extension.sources.forEach { source -> getOrPut(source.id, ::mutableSetOf).add(extension.pkgName) }
+            }
+        }
+        val previous = sourceOwnership.value
+        if (owners != previous.owners) {
+            sourceOwnership.value = SourceOwnership(owners, previous.generation + 1)
+        }
+        installedExtensionsMapFlow.value = installed
+    }
+
     fun getAppIconForSource(sourceId: Long): Drawable? {
         val pkgName = installedExtensionsMapFlow.value.values
             .find { ext ->
@@ -143,10 +197,16 @@ class AnimeExtensionManager(
         }
     }
 
+    @Volatile
     private var availableAnimeExtensionsSourcesData: Map<Long, StubAnimeSource> = emptyMap()
 
     private fun setupAvailableAnimeExtensionsSourcesDataMap(extensions: List<AnimeExtension.Available>) {
-        if (extensions.isEmpty()) return
+        if (extensions.isEmpty()) {
+            if (catalogState.configuredStores.isEmpty()) {
+                availableAnimeExtensionsSourcesData = emptyMap()
+            }
+            return
+        }
         availableAnimeExtensionsSourcesData = extensions
             .flatMap { ext -> ext.sources.map { it.toStubSource() } }
             .associateBy { it.id }
@@ -160,13 +220,15 @@ class AnimeExtensionManager(
     private suspend fun loadExtensions() = loadMutex.withLock {
         try {
             val extensions = AnimeExtensionLoader.loadExtensions(context, installedExtensionsMapFlow.value)
-            installedExtensionsMapFlow.value = extensions
-                .filterIsInstance<AnimeLoadResult.Success>()
-                .associate { it.extension.pkgName to it.extension }
+            publishInstalledExtensions(
+                extensions.filterIsInstance<AnimeLoadResult.Success>()
+                    .associate { it.extension.pkgName to it.extension },
+            )
             untrustedExtensionsMapFlow.value = extensions
                 .filterIsInstance<AnimeLoadResult.Untrusted>()
                 .associate { it.extension.pkgName to it.extension }
-            updateAvailableExtensions(availableCandidates)
+            updateAvailableExtensions()
+            ExtensionSyncRegistry.requestRefresh?.invoke()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
@@ -176,43 +238,110 @@ class AnimeExtensionManager(
         }
     }
 
-    private fun updateAvailableExtensions(extensions: List<AnimeExtension.Available>) {
-        availableCandidates = extensions
-        if (!hasFetchedAvailableExtensions) return
-        availableExtensionsMapFlow.value = extensions.groupBy { it.pkgName }.mapNotNull { (pkg, candidates) ->
+    private fun updateAvailableExtensions() {
+        val extensions = catalogState.availableCandidates
+        val shared = ExtensionSyncRegistry.candidates.value.filter { candidate ->
+            Stack.ANIME in candidate.stacks &&
+                candidate.minSdk <= Build.VERSION.SDK_INT &&
+                (candidate.abis.isEmpty() || candidate.abis.any { it in Build.SUPPORTED_ABIS }) &&
+                candidate.libVersionFor(Stack.ANIME) >= AnimeExtensionLoader.LIB_VERSION_MIN &&
+                candidate.libVersionFor(Stack.ANIME) <= AnimeExtensionLoader.LIB_VERSION_MAX &&
+                (preferences.showNsfwSource().get() || !candidate.isNsfw)
+        }.map { candidate ->
+            AnimeExtension.Available(
+                name = candidate.name,
+                pkgName = candidate.packageName,
+                versionName = candidate.versionName,
+                versionCode = candidate.versionCode,
+                libVersion = candidate.libVersionFor(Stack.ANIME),
+                lang = candidate.lang,
+                isNsfw = candidate.isNsfw,
+                isTorrent = candidate.isTorrent,
+                sources = candidate.sources.map {
+                    AnimeExtension.Available.AnimeSource(it.id, it.lang, it.name, it.baseUrl)
+                },
+                apkUrl = "",
+                iconUrl = "",
+                repoUrl = "",
+                repoSigningKey = candidate.signatureHashes.sorted().firstOrNull().orEmpty(),
+                cloudCandidate = candidate,
+            )
+        }
+        val all = extensions + shared
+        availableExtensionsMapFlow.value = all.groupBy { it.pkgName }.mapNotNull { (pkg, candidates) ->
             val installed = installedExtensionsMapFlow.value[pkg]
+            val normalizedInstalledSigs = installed?.signatureHashes
+                ?.mapTo(HashSet()) { ExtensionStore.normalizeSigningKey(it) }
             ExtensionUpdatePolicy.select(
                 candidates,
-                installed?.signatureHashes,
-                AnimeExtension.Available::repoSigningKey,
+                normalizedInstalledSigs,
+                { ExtensionStore.normalizeSigningKey(it.repoSigningKey) },
                 AnimeExtension.Available::versionCode,
                 AnimeExtension.Available::libVersion,
+                artifactHash = { it.cloudCandidate?.sha256 },
             )
-                ?.let { pkg to it }
+                ?.let { selected ->
+                    val sharedHashes = candidates.mapNotNull { candidate ->
+                        candidate.cloudCandidate?.takeIf {
+                            it.versionCode == selected.versionCode &&
+                                it.signatureHashes.any { sig ->
+                                    ExtensionStore.signingKeysMatch(sig, selected.repoSigningKey)
+                                }
+                        }?.sha256
+                    }.distinct()
+                    val resolved = if (selected.cloudCandidate == null && sharedHashes.size == 1) {
+                        selected.copy(expectedCloudSha256 = sharedHashes.single())
+                    } else {
+                        selected
+                    }
+                    pkg to resolved
+                }
         }.toMap()
         updatedInstalledAnimeExtensionsStatuses(availableExtensionsMapFlow.value.values.toList())
+        setupAvailableAnimeExtensionsSourcesDataMap(availableExtensionsMapFlow.value.values.toList())
+    }
+
+    internal suspend fun onStoresMigrated(swaps: Map<String, String>) {
+        if (swaps.isEmpty()) return
+        loadMutex.withLock {
+            catalogState.onStoresMigrated(swaps)
+            updateAvailableExtensions()
+        }
     }
 
     /**
      * Finds the available anime extensions in the [api] and updates [availableExtensionsMapFlow].
      */
-    suspend fun findAvailableExtensions() {
-        val extensions: List<AnimeExtension.Available> = try {
+    suspend fun findAvailableExtensions() = fetchMutex.withLock {
+        val result = try {
             api.findExtensions()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e)
             withUIContext { context.toast(MR.strings.extension_api_error) }
-            emptyList()
+            return@withLock
         }
 
-        enableAdditionalSubLanguages(extensions)
+        if (result.configuredStores.isNotEmpty() && result.succeeded.isEmpty() && result.failed.isNotEmpty()) {
+            withUIContext { context.toast(MR.strings.extension_api_error) }
+        }
+
+        val currentStores = try {
+            getExtensionStore.getAll()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            result.configuredStores
+        }
 
         awaitInitialized()
-        loadMutex.withLock {
-            hasFetchedAvailableExtensions = true
-            updateAvailableExtensions(extensions)
+        val extensions = loadMutex.withLock {
+            catalogState.applyFetchResult(result, currentStores = currentStores)
+            updateAvailableExtensions()
+            catalogState.availableCandidates
         }
-        setupAvailableAnimeExtensionsSourcesDataMap(extensions)
+        enableAdditionalSubLanguages(extensions)
     }
 
     /**
@@ -258,29 +387,40 @@ class AnimeExtensionManager(
 
         for ((pkgName, extension) in installedExtensionsMap) {
             val availableExt = availableExtensions.find { it.pkgName == pkgName }
+            val repository = catalogState.findMatchingCandidate(pkgName, extension.signatureHashes)
+            val matchingStore = catalogState.findMatchingStore(repository, extension.signatureHashes)
+            val isObsolete = catalogState.computeIsObsolete(
+                previousIsObsolete = extension.isObsolete,
+                signatureHashes = extension.signatureHashes,
+                hasMatchingListing = repository != null,
+            )
+            val repoUrl = matchingStore?.indexUrl ?: repository?.repoUrl
+            val storeWebsite = matchingStore?.contact?.website?.takeIf { it.isNotBlank() }
 
-            if (availableExt == null && !extension.isObsolete) {
-                installedExtensionsMap[pkgName] = extension.copy(isObsolete = true, hasUpdate = false, repoUrl = null)
-                changed = true
-            } else if (availableExt != null) {
-                val hasUpdate = extension.updateExists(availableExt)
-                if (extension.hasUpdate != hasUpdate) {
-                    installedExtensionsMap[pkgName] = extension.copy(
-                        hasUpdate = hasUpdate,
-                        isObsolete = false,
-                        repoUrl = availableExt.repoUrl,
-                    )
-                } else {
-                    installedExtensionsMap[pkgName] = extension.copy(
-                        isObsolete = false,
-                        repoUrl = availableExt.repoUrl,
-                    )
-                }
+            val updated = if (availableExt == null) {
+                extension.copy(
+                    isObsolete = isObsolete,
+                    hasUpdate = false,
+                    updateFromSync = false,
+                    repoUrl = repoUrl,
+                    storeWebsite = storeWebsite,
+                )
+            } else {
+                extension.copy(
+                    hasUpdate = extension.updateExists(availableExt),
+                    updateFromSync = availableExt.cloudCandidate != null,
+                    isObsolete = isObsolete,
+                    repoUrl = repoUrl,
+                    storeWebsite = storeWebsite,
+                )
+            }
+            if (updated != extension) {
+                installedExtensionsMap[pkgName] = updated
                 changed = true
             }
         }
         if (changed) {
-            installedExtensionsMapFlow.value = installedExtensionsMap
+            publishInstalledExtensions(installedExtensionsMap)
         }
         updatePendingUpdatesCount()
     }
@@ -292,9 +432,20 @@ class AnimeExtensionManager(
      *
      * @param extension The anime extension to be installed.
      */
+    suspend fun installFromBackup(
+        file: File,
+        candidate: CloudExtensionCandidate,
+        eligible: () -> Boolean,
+        onRequested: () -> Unit = {},
+    ): InstallStep = installer.installFromBackup(file, candidate, eligible, onRequested)
+
     fun installExtension(extension: AnimeExtension.Available): Flow<InstallStep> {
         val requestedExtension = extension.copy(pkgName = extension.pkgName.substringBefore('-'))
-        return installer.downloadAndInstall(api.getApkUrl(requestedExtension), requestedExtension)
+        return if (requestedExtension.cloudCandidate != null) {
+            installer.installFromCloud(requestedExtension)
+        } else {
+            installer.downloadAndInstall(api.getApkUrl(requestedExtension), requestedExtension)
+        }
     }
 
     /**
@@ -310,7 +461,9 @@ class AnimeExtensionManager(
     }
 
     fun cancelInstallUpdateExtension(extension: AnimeExtension) {
-        installer.cancelInstall(extension.pkgName.substringBefore('-'))
+        val packageName = extension.pkgName.substringBefore('-')
+        ExtensionInstallQueue.cancel(packageName)
+        installer.cancelInstall(packageName)
     }
 
     /**
@@ -319,11 +472,13 @@ class AnimeExtensionManager(
      * @param downloadId The id of the download.
      */
     fun setInstalling(downloadId: Long) {
-        installer.updateInstallStep(downloadId, InstallStep.Installing)
+        if (!ExtensionInstallQueue.updateInstallStep(downloadId, InstallStep.Installing)) {
+            installer.updateInstallStep(downloadId, InstallStep.Installing)
+        }
     }
 
     fun updateInstallStep(downloadId: Long, step: InstallStep) {
-        installer.updateInstallStep(downloadId, step)
+        if (!ExtensionInstallQueue.updateInstallStep(downloadId, step)) installer.updateInstallStep(downloadId, step)
     }
 
     /**
@@ -354,7 +509,7 @@ class AnimeExtensionManager(
     private fun registerNewExtension(extension: AnimeExtension.Installed) {
         untrustedExtensionsMapFlow.value -= extension.pkgName
         iconMap.remove(extension.pkgName)
-        installedExtensionsMapFlow.value += extension
+        publishInstalledExtensions(installedExtensionsMapFlow.value + extension)
     }
 
     /**
@@ -366,7 +521,7 @@ class AnimeExtensionManager(
     private fun registerUpdatedExtension(extension: AnimeExtension.Installed) {
         untrustedExtensionsMapFlow.value -= extension.pkgName
         iconMap.remove(extension.pkgName)
-        installedExtensionsMapFlow.value += extension
+        publishInstalledExtensions(installedExtensionsMapFlow.value + extension)
     }
 
     /**
@@ -376,7 +531,7 @@ class AnimeExtensionManager(
      * @param pkgName The package name of the uninstalled application.
      */
     private fun unregisterExtension(pkgName: String) {
-        installedExtensionsMapFlow.value -= pkgName
+        publishInstalledExtensions(installedExtensionsMapFlow.value - pkgName)
         untrustedExtensionsMapFlow.value -= pkgName
     }
 
@@ -391,7 +546,8 @@ class AnimeExtensionManager(
                     registerNewExtension(extension.withUpdateCheck())
                     updatePendingUpdatesCount()
 
-                    updateAvailableExtensions(availableCandidates)
+                    updateAvailableExtensions()
+                    ExtensionSyncRegistry.requestRefresh?.invoke()
                 }
             }
         }
@@ -402,7 +558,8 @@ class AnimeExtensionManager(
                     registerUpdatedExtension(extension.withUpdateCheck())
                     updatePendingUpdatesCount()
 
-                    updateAvailableExtensions(availableCandidates)
+                    updateAvailableExtensions()
+                    ExtensionSyncRegistry.requestRefresh?.invoke()
                 }
             }
         }
@@ -410,11 +567,12 @@ class AnimeExtensionManager(
         override fun onExtensionUntrusted(extension: AnimeExtension.Untrusted) {
             scope.launch {
                 loadMutex.withLock {
-                    installedExtensionsMapFlow.value -= extension.pkgName
+                    publishInstalledExtensions(installedExtensionsMapFlow.value - extension.pkgName)
                     untrustedExtensionsMapFlow.value += extension
                     updatePendingUpdatesCount()
 
-                    updateAvailableExtensions(availableCandidates)
+                    updateAvailableExtensions()
+                    ExtensionSyncRegistry.requestRefresh?.invoke()
                 }
             }
         }
@@ -426,7 +584,8 @@ class AnimeExtensionManager(
                     unregisterExtension(pkgName)
                     updatePendingUpdatesCount()
 
-                    updateAvailableExtensions(availableCandidates)
+                    updateAvailableExtensions()
+                    ExtensionSyncRegistry.requestRefresh?.invoke()
                 }
             }
         }
@@ -450,15 +609,25 @@ class AnimeExtensionManager(
             ?: availableExtensionsMapFlow.value[pkgName]
             ?: return false
 
-        return (availableExt.versionCode > versionCode || availableExt.libVersion > libVersion)
+        return hasSignedExtensionUpdate(
+            installedVersionCode = versionCode,
+            installedSignatureHashes = signatureHashes,
+            availableVersionCode = availableExt.versionCode,
+            availableSigningKey = availableExt.repoSigningKey,
+        )
     }
 
     private fun updatePendingUpdatesCount() {
-        val pendingUpdateCount = installedExtensionsMapFlow.value.values.count { it.hasUpdate }
-        preferences.animeExtensionUpdatesCount().set(pendingUpdateCount)
-        if (pendingUpdateCount == 0) {
-            ExtensionUpdateNotifier(context).dismiss()
+        val pendingPackages = installedExtensionsMapFlow.value.values.filter { it.hasUpdate }.mapTo(mutableSetOf()) {
+            it.pkgName
         }
+        ExtensionUpdatesRegistry.update(
+            Stack.ANIME,
+            installedExtensionsMapFlow.value.values.filter { it.hasUpdate }.associate { it.pkgName to it.name },
+        )
+        val pendingUpdateCount = pendingPackages.size
+        preferences.animeExtensionUpdatesCount().set(pendingUpdateCount)
+        ExtensionUpdatesRegistry.notifyIfChanged(context)
     }
 
     private operator fun <T : AnimeExtension> Map<String, T>.plus(extension: T) = plus(extension.pkgName to extension)

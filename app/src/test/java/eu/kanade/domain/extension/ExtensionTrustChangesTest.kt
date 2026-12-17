@@ -11,29 +11,29 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
-import mihon.domain.extensionrepo.anime.repository.AnimeExtensionRepoRepository
-import mihon.domain.extensionrepo.manga.repository.MangaExtensionRepoRepository
-import mihon.domain.extensionrepo.model.ExtensionRepo
+import mihon.domain.extensionstore.anime.repository.AnimeExtensionStoreRepository
+import mihon.domain.extensionstore.manga.repository.MangaExtensionStoreRepository
+import mihon.domain.extensionstore.model.ExtensionStore
 import org.junit.jupiter.api.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ExtensionTrustChangesTest {
     @Test
-    fun `trust changes include repository keys and manual trust without index refresh noise`() = runTest {
+    fun `trust changes include store keys and manual trust without index refresh noise`() = runTest {
         for (anime in listOf(true, false)) {
             val trusted = MutableStateFlow(emptySet<String>())
-            val repos = MutableStateFlow(emptyList<ExtensionRepo>())
+            val stores = MutableStateFlow(emptyList<ExtensionStore>())
             val preferences = mockk<SourcePreferences> {
                 every { trustedExtensions().changes() } returns trusted
             }
             val changes = if (anime) {
-                val repository = mockk<AnimeExtensionRepoRepository> {
-                    every { subscribeAll() } returns repos
+                val repository = mockk<AnimeExtensionStoreRepository> {
+                    every { subscribeAll() } returns stores
                 }
                 TrustAnimeExtension(repository, preferences).changes()
             } else {
-                val repository = mockk<MangaExtensionRepoRepository> {
-                    every { subscribeAll() } returns repos
+                val repository = mockk<MangaExtensionStoreRepository> {
+                    every { subscribeAll() } returns stores
                 }
                 TrustMangaExtension(repository, preferences).changes()
             }
@@ -42,12 +42,21 @@ class ExtensionTrustChangesTest {
             runCurrent()
             events shouldBe 0
 
-            val repo = ExtensionRepo("https://repo.example", "Repo", null, "https://repo.example", "key")
-            repos.value = listOf(repo)
+            val store = ExtensionStore(
+                indexUrl = "https://repo.example/index.pb",
+                name = "Store",
+                badgeLabel = "Store",
+                signingKey = "key",
+                contact = ExtensionStore.Contact(website = "https://repo.example", discord = null),
+                isLegacy = false,
+                extensionListUrl = null,
+                iconUrl = null,
+            )
+            stores.value = listOf(store)
             runCurrent()
             events shouldBe 1
 
-            repos.value = listOf(repo.copy(name = "Refreshed metadata"))
+            stores.value = listOf(store.copy(name = "Refreshed metadata", signingKey = "KEY"))
             runCurrent()
             events shouldBe 1
 
@@ -59,7 +68,7 @@ class ExtensionTrustChangesTest {
             runCurrent()
             events shouldBe 3
 
-            repos.value = emptyList()
+            stores.value = emptyList()
             runCurrent()
             events shouldBe 4
             job.cancel()

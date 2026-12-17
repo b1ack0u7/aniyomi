@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.extension.anime.model
 
 import android.graphics.drawable.Drawable
 import eu.kanade.tachiyomi.animesource.AnimeSource
+import eu.kanade.tachiyomi.extension.sync.CloudExtensionCandidate
 import tachiyomi.domain.source.anime.model.StubAnimeSource
 
 sealed class AnimeExtension {
@@ -28,9 +29,11 @@ sealed class AnimeExtension {
         val sources: List<AnimeSource>,
         val icon: Drawable?,
         val hasUpdate: Boolean = false,
+        val updateFromSync: Boolean = false,
         val isObsolete: Boolean = false,
         val isShared: Boolean,
         val repoUrl: String? = null,
+        val storeWebsite: String? = null,
         val signatureHashes: Set<String> = emptySet(),
         val loadError: String? = null,
     ) : AnimeExtension()
@@ -45,10 +48,12 @@ sealed class AnimeExtension {
         override val isNsfw: Boolean,
         override val isTorrent: Boolean,
         val sources: List<AnimeSource>,
-        val apkName: String,
+        val apkUrl: String,
         val iconUrl: String,
         val repoUrl: String,
         val repoSigningKey: String = "",
+        val cloudCandidate: CloudExtensionCandidate? = null,
+        val expectedCloudSha256: String? = null,
     ) : AnimeExtension() {
 
         data class AnimeSource(

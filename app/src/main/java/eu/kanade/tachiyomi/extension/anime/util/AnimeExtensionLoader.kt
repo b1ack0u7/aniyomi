@@ -7,6 +7,7 @@ import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.core.content.pm.PackageInfoCompat
+import aniyomi.domain.sync.causal.Stack
 import dalvik.system.PathClassLoader
 import eu.kanade.domain.extension.anime.interactor.TrustAnimeExtension
 import eu.kanade.domain.source.service.SourcePreferences
@@ -16,6 +17,8 @@ import eu.kanade.tachiyomi.animesource.AnimeSourceFactory
 import eu.kanade.tachiyomi.extension.ExtensionUpdatePolicy
 import eu.kanade.tachiyomi.extension.anime.model.AnimeExtension
 import eu.kanade.tachiyomi.extension.anime.model.AnimeLoadResult
+import eu.kanade.tachiyomi.extension.sync.CloudExtensionCandidate
+import eu.kanade.tachiyomi.extension.sync.sha256
 import eu.kanade.tachiyomi.util.lang.Hash
 import eu.kanade.tachiyomi.util.storage.copyAndSetReadOnlyTo
 import eu.kanade.tachiyomi.util.system.ChildFirstPathClassLoader
@@ -27,6 +30,7 @@ import tachiyomi.core.common.util.lang.withIOContext
 import tachiyomi.core.common.util.system.logcat
 import uy.kohesive.injekt.injectLazy
 import java.io.File
+import java.util.zip.ZipFile
 
 /**
  * Class that handles the loading of the extensions installed in the system.
@@ -108,6 +112,46 @@ internal object AnimeExtensionLoader {
         }
     }
 
+    fun isValidCloudApk(
+        context: Context,
+        file: File,
+        candidate: CloudExtensionCandidate,
+        checkInstalledVersion: Boolean = true,
+    ): Boolean {
+        if (file.length() != candidate.size || sha256(file) != candidate.sha256) return false
+        val info = context.packageManager.getPackageArchiveInfo(file.absolutePath, PACKAGE_FLAGS) ?: return false
+        val actualLib = info.versionName?.substringBeforeLast('.')?.toDoubleOrNull() ?: return false
+        val actualAbis = ZipFile(file).use { archive ->
+            archive.entries().asSequence().map { it.name }
+                .filter { it.startsWith("lib/") && it.endsWith(".so") }
+                .map { it.substringAfter("lib/").substringBefore('/') }.toSet()
+        }
+        if (actualAbis != candidate.abis ||
+            (actualAbis.isNotEmpty() && actualAbis.none { it in Build.SUPPORTED_ABIS })
+        ) {
+            return false
+        }
+        val current = getAnimeExtensionPackageInfoFromPkgName(context, candidate.packageName)
+        val signatures = getSignatures(info).orEmpty().toSet()
+        return isPackageAnExtension(info) &&
+            info.packageName == candidate.packageName &&
+            PackageInfoCompat.getLongVersionCode(info) == candidate.versionCode &&
+            signatures.isNotEmpty() &&
+            signatures == candidate.signatureHashes &&
+            actualLib == candidate.libVersionFor(Stack.ANIME) &&
+            actualLib >= LIB_VERSION_MIN &&
+            actualLib <= LIB_VERSION_MAX &&
+            info.applicationInfo?.minSdkVersion?.let { it <= Build.VERSION.SDK_INT } == true &&
+            (
+                !checkInstalledVersion ||
+                    current == null ||
+                    (
+                        PackageInfoCompat.getLongVersionCode(current) < candidate.versionCode &&
+                            signatures.containsAll(getSignatures(current).orEmpty())
+                        )
+                )
+    }
+
     fun isValidDownloadedApk(context: Context, file: File, extension: AnimeExtension.Available): Boolean {
         val info = context.packageManager.getPackageArchiveInfo(file.absolutePath, PACKAGE_FLAGS) ?: return false
         return isPackageAnExtension(info) &&
@@ -118,6 +162,8 @@ internal object AnimeExtensionLoader {
                 expectedPackageName = extension.pkgName,
                 expectedVersionCode = extension.versionCode,
                 repositorySigningKey = extension.repoSigningKey,
+                actualSha256 = extension.expectedCloudSha256?.let { sha256(file) },
+                expectedSha256 = extension.expectedCloudSha256,
             )
     }
 
@@ -201,6 +247,16 @@ internal object AnimeExtensionLoader {
         }
         return loadExtensionCatching(context, extensionPackage)
     }
+
+    fun getExportableExtensionFile(context: Context, pkgName: String): File? {
+        val info = getAnimeExtensionPackageInfoFromPkgName(context, pkgName) ?: return null
+        if (!info.applicationInfo?.splitSourceDirs.isNullOrEmpty()) return null
+        return info.applicationInfo?.sourceDir?.let(::File)?.takeIf { it.isFile }
+    }
+
+    fun getEffectiveExtensionFile(context: Context, pkgName: String): File? =
+        getAnimeExtensionPackageInfoFromPkgName(context, pkgName)?.applicationInfo?.sourceDir
+            ?.let(::File)?.takeIf { it.isFile }
 
     fun getAnimeExtensionPackageInfoFromPkgName(context: Context, pkgName: String): PackageInfo? {
         return getAnimeExtensionInfoFromPkgName(context, pkgName)?.packageInfo

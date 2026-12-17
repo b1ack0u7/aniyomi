@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.net.Uri
 import android.util.Log
+import aniyomi.domain.sync.causal.Stack
+import eu.kanade.domain.sync.LocalCategoryReferences
 import eu.kanade.tachiyomi.data.backup.BackupDecoder
 import eu.kanade.tachiyomi.data.backup.BackupNotifier
 import eu.kanade.tachiyomi.data.backup.create.BackupCreateJob
@@ -60,6 +62,8 @@ class BackupPreferenceErrorReportTest {
     private val uri = mockk<Uri>()
     private val mangaCategories = mockk<GetMangaCategories>()
     private val animeCategories = mockk<GetAnimeCategories>()
+    private val referenceStatuses = mutableMapOf<Stack, LocalCategoryReferences.InspectionStatus>()
+    private val inspectedStacks = mutableListOf<Stack>()
     private val appValues = mutableMapOf<String, Any>("changed_type" to "local")
     private val sourceValues = mutableMapOf<String, Any>("changed_type" to "local")
     private lateinit var preferences: PreferenceRestorer
@@ -146,6 +150,28 @@ class BackupPreferenceErrorReportTest {
         verify(exactly = 0) { Log.e(any(), any()) }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = [false, true])
+    fun `local category review warning is separate from restore errors even without app settings`(
+        appSettings: Boolean,
+    ) = runBlocking<Unit> {
+        referenceStatuses[Stack.MANGA] = LocalCategoryReferences.InspectionStatus.PENDING
+        restore(backup(includeFailures = false), legacy = false, appSettings = appSettings, sourceSettings = false)
+
+        inspectedStacks shouldBe Stack.entries
+        File(directory, "aniyomi_restore_error.txt").exists() shouldBe false
+        verify(exactly = 1) {
+            notifier.showRestoreComplete(
+                any(),
+                0,
+                any(),
+                any(),
+                false,
+                mapOf(Stack.MANGA to LocalCategoryReferences.InspectionStatus.PENDING),
+            )
+        }
+    }
+
     private suspend fun restore(
         backup: Backup,
         legacy: Boolean,
@@ -173,14 +199,18 @@ class BackupPreferenceErrorReportTest {
             animeCategoriesRestorer = mockk(relaxed = true),
             mangaCategoriesRestorer = mockk(relaxed = true),
             preferenceRestorer = preferences,
-            animeExtensionRepoRestorer = mockk(),
-            mangaExtensionRepoRestorer = mockk(),
+            animeExtensionStoreRestorer = mockk(),
+            mangaExtensionStoreRestorer = mockk(),
             customButtonRestorer = mockk(),
             animeRestorer = mockk(),
             mangaRestorer = mockk(),
             extensionsRestorer = mockk(),
             backupDecoder = BackupDecoder(context, ProtoBuf),
             parser = ProtoBuf,
+            referenceInspector = { stack ->
+                inspectedStacks += stack
+                referenceStatuses[stack] ?: LocalCategoryReferences.InspectionStatus.VALID
+            },
         ).restore(
             uri,
             RestoreOptions(

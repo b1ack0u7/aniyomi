@@ -15,6 +15,9 @@ import eu.kanade.tachiyomi.data.backup.models.LongPreferenceValue
 import eu.kanade.tachiyomi.data.backup.models.PreferenceValue
 import eu.kanade.tachiyomi.data.backup.models.StringPreferenceValue
 import eu.kanade.tachiyomi.data.backup.models.StringSetPreferenceValue
+import eu.kanade.tachiyomi.data.backup.restore.ReviewedBackupSection
+import eu.kanade.tachiyomi.data.backup.restore.ReviewedUnitChanged
+import eu.kanade.tachiyomi.data.backup.restore.id
 import eu.kanade.tachiyomi.data.library.anime.AnimeLibraryUpdateJob
 import eu.kanade.tachiyomi.data.library.manga.MangaLibraryUpdateJob
 import eu.kanade.tachiyomi.source.sourcePreferences
@@ -330,6 +333,26 @@ class PreferenceRestorerTest {
         verify(exactly = 1) { Log.e("PreferenceRestorer", result.single()) }
     }
 
+    @Test
+    fun `reviewed preference changes are returned for review before overwrite`() = runBlocking<Unit> {
+        val id = ReviewedBackupSection.APP_SETTINGS.id("changed")
+        val observed = BackupPreference("changed", IntPreferenceValue(7))
+        values["changed"] = 9
+        val error = assertThrows<ReviewedUnitChanged> {
+            restorer.restoreApp(
+                listOf(BackupPreference("changed", IntPreferenceValue(42))),
+                null,
+                null,
+                beforeWrite = { current ->
+                    if (current != observed) throw ReviewedUnitChanged(setOf(id))
+                },
+            )
+        }
+        error.ids shouldBe setOf(id)
+        values["changed"] shouldBe 9
+        verify(exactly = 0) { Log.e(any(), any()) }
+    }
+
     @ParameterizedTest
     @EnumSource(ValueType::class)
     fun `source write failures are sanitized and source restoration continues`(type: ValueType) = runBlocking<Unit> {
@@ -479,6 +502,18 @@ class PreferenceRestorerTest {
         verify(exactly = 0) { sourcePreferences("later") }
         verify(exactly = 0) { Log.e(any(), any()) }
     }
+
+    @ParameterizedTest
+    @EnumSource(Stack::class)
+    fun `known category keys reject a backup value of another type and continue other settings`(stack: Stack) =
+        runBlocking<Unit> {
+            val wrongTypes = listOf(BackupPreference(stack.defaultKey, StringSetPreferenceValue(setOf("7")))) +
+                stack.setKeys.map { BackupPreference(it, IntPreferenceValue(7)) }
+            val errors = restore(wrongTypes + BackupPreference("later", StringPreferenceValue("kept")))
+
+            errors.size shouldBe 6
+            values shouldBe mapOf("later" to "kept")
+        }
 
     private fun <T> failingPreference(): Preference<T> = mockk {
         every { set(any()) } throws IllegalArgumentException("secret-value", RuntimeException("nested-secret"))

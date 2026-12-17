@@ -7,4 +7,5 @@ data class MangaExtensions(
     val installed: List<MangaExtension.Installed>,
     val available: List<MangaExtension.Available>,
     val untrusted: List<MangaExtension.Untrusted>,
+    val unavailableSources: Set<Long> = emptySet(),
 )

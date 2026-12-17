@@ -40,6 +40,7 @@ import uy.kohesive.injekt.injectLazy
 import kotlin.reflect.KProperty
 
 class AniyomiMPVView(context: Context, attributes: AttributeSet) : BaseMPVView(context, attributes) {
+    internal var temporaryPrivateProgress = false
 
     private val playerPreferences: PlayerPreferences by injectLazy()
     private val decoderPreferences: DecoderPreferences by injectLazy()
@@ -173,9 +174,11 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet) : BaseMPVView(c
         MPVLib.setOptionString("demuxer-max-bytes", "${cacheMegs * 1024 * 1024}")
         MPVLib.setOptionString("demuxer-max-back-bytes", "${cacheMegs * 1024 * 1024}")
         //
-        val screenshotDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
-        screenshotDir.mkdirs()
-        MPVLib.setOptionString("screenshot-directory", screenshotDir.path)
+        if (!temporaryPrivateProgress) {
+            val screenshotDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+            screenshotDir.mkdirs()
+            MPVLib.setOptionString("screenshot-directory", screenshotDir.path)
+        }
 
         VideoFilters.entries.forEach {
             MPVLib.setOptionString(it.mpvProperty, it.preference(decoderPreferences).get().toString())
@@ -187,6 +190,9 @@ class AniyomiMPVView(context: Context, attributes: AttributeSet) : BaseMPVView(c
 
         setupSubtitlesOptions()
         setupAudioOptions()
+        TemporaryMpvConfiguration.configure(temporaryPrivateProgress, {}) { name, value ->
+            MPVLib.setOptionString(name, value)
+        }
     }
 
     override fun observeProperties() {

@@ -9,10 +9,11 @@ import java.io.File
 
 class AndroidStorageFolderProvider(
     private val context: Context,
+    private val privateDirectory: File? = null,
 ) : FolderProvider {
 
     override fun directory(): File {
-        return File(
+        return privateDirectory ?: File(
             Environment.getExternalStorageDirectory().absolutePath + File.separator +
                 context.stringResource(MR.strings.app_name),
         )

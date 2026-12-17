@@ -1,14 +1,19 @@
 package eu.kanade.tachiyomi.data.backup
 
 import android.app.Notification
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.graphics.BitmapFactory
 import androidx.core.app.NotificationCompat
+import aniyomi.domain.sync.causal.Stack
 import com.hippo.unifile.UniFile
+import eu.kanade.domain.sync.LocalCategoryReferences
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.core.security.SecurityPreferences
 import eu.kanade.tachiyomi.data.notification.NotificationReceiver
 import eu.kanade.tachiyomi.data.notification.Notifications
+import eu.kanade.tachiyomi.ui.main.MainActivity
 import eu.kanade.tachiyomi.util.storage.getUriCompat
 import eu.kanade.tachiyomi.util.system.cancelNotification
 import eu.kanade.tachiyomi.util.system.notificationBuilder
@@ -16,6 +21,7 @@ import eu.kanade.tachiyomi.util.system.notify
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.storage.displayablePath
 import tachiyomi.i18n.MR
+import tachiyomi.i18n.aniyomi.AYMR
 import uy.kohesive.injekt.injectLazy
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -67,6 +73,50 @@ class BackupNotifier(private val context: Context) {
 
             show(Notifications.ID_BACKUP_COMPLETE)
         }
+    }
+
+    fun showCloudBackupError(message: String) {
+        context.notify(
+            ID_CLOUD_BACKUP_ERROR,
+            Notifications.CHANNEL_BACKUP_RESTORE_COMPLETE,
+        ) {
+            setLargeIcon(BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher))
+            setSmallIcon(R.drawable.ic_ani)
+            setContentTitle(context.stringResource(AYMR.strings.backup_schedule_cloud_failed_title))
+            setContentText(message)
+            setStyle(NotificationCompat.BigTextStyle().bigText(message))
+            setContentIntent(openMainActivityPendingIntent(ID_CLOUD_BACKUP_ERROR))
+            setAutoCancel(true)
+        }
+    }
+
+    fun showAutoBackupError(message: String) {
+        context.cancelNotification(Notifications.ID_BACKUP_PROGRESS)
+
+        context.notify(
+            Notifications.ID_BACKUP_COMPLETE,
+            Notifications.CHANNEL_BACKUP_RESTORE_COMPLETE,
+        ) {
+            setLargeIcon(BitmapFactory.decodeResource(context.resources, R.mipmap.ic_launcher))
+            setSmallIcon(R.drawable.ic_ani)
+            setContentTitle(context.stringResource(AYMR.strings.backup_schedule_local_failed_title))
+            setContentText(message)
+            setStyle(NotificationCompat.BigTextStyle().bigText(message))
+            setContentIntent(openMainActivityPendingIntent(Notifications.ID_BACKUP_COMPLETE))
+            setAutoCancel(true)
+        }
+    }
+
+    private fun openMainActivityPendingIntent(requestCode: Int): PendingIntent {
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        return PendingIntent.getActivity(
+            context,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
     }
 
     fun showBackupComplete(file: UniFile) {
@@ -143,6 +193,7 @@ class BackupNotifier(private val context: Context) {
         path: String?,
         file: String?,
         sync: Boolean,
+        localReferences: Map<Stack, LocalCategoryReferences.InspectionStatus> = emptyMap(),
     ) {
         val contentTitle = if (sync) {
             context.stringResource(MR.strings.library_sync_complete)
@@ -162,13 +213,39 @@ class BackupNotifier(private val context: Context) {
 
         with(completeNotificationBuilder) {
             setContentTitle(contentTitle)
-            setContentText(
-                context.resources.getQuantityString(
-                    R.plurals.restore_completed_message,
-                    errorCount,
-                    timeString,
-                    errorCount,
-                ),
+            val baseMessage = context.resources.getQuantityString(
+                R.plurals.restore_completed_message,
+                errorCount,
+                timeString,
+                errorCount,
+            )
+            val completionMessage = restoreCompletionText(
+                baseMessage,
+                localReferences,
+                { stack ->
+                    context.stringResource(
+                        if (stack ==
+                            Stack.MANGA
+                        ) {
+                            AYMR.strings.label_manga
+                        } else {
+                            AYMR.strings.label_anime
+                        },
+                    )
+                },
+                context.stringResource(AYMR.strings.sync_reference_review_pending),
+                context.stringResource(AYMR.strings.sync_reference_status_unavailable),
+                context.stringResource(AYMR.strings.sync_reference_restore_route),
+            )
+            setContentText(completionMessage)
+            setStyle(
+                if (completionMessage ==
+                    baseMessage
+                ) {
+                    null
+                } else {
+                    NotificationCompat.BigTextStyle().bigText(completionMessage)
+                },
             )
 
             clearActions()
@@ -186,6 +263,27 @@ class BackupNotifier(private val context: Context) {
             }
 
             show(Notifications.ID_RESTORE_COMPLETE)
+        }
+    }
+
+    companion object {
+        private const val ID_CLOUD_BACKUP_ERROR = -505
+
+        internal fun restoreCompletionText(
+            base: String,
+            localReferences: Map<Stack, LocalCategoryReferences.InspectionStatus>,
+            stackLabel: (Stack) -> String,
+            pending: String,
+            unavailable: String,
+            route: String,
+        ): String {
+            val notices = localReferences.filterValues { it != LocalCategoryReferences.InspectionStatus.VALID }
+            if (notices.isEmpty()) return base
+            val details = notices.map { (stack, status) ->
+                val message = if (status == LocalCategoryReferences.InspectionStatus.PENDING) pending else unavailable
+                "${stackLabel(stack)}: $message"
+            }
+            return (listOf(base) + details + route).joinToString("\n")
         }
     }
 }

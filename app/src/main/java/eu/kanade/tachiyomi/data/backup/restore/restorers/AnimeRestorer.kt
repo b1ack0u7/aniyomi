@@ -1,11 +1,13 @@
 package eu.kanade.tachiyomi.data.backup.restore.restorers
 
+import aniyomi.domain.sync.causal.ItemKey
 import eu.kanade.domain.entries.anime.interactor.UpdateAnime
 import eu.kanade.tachiyomi.data.backup.models.BackupAnime
 import eu.kanade.tachiyomi.data.backup.models.BackupAnimeHistory
 import eu.kanade.tachiyomi.data.backup.models.BackupAnimeTracking
 import eu.kanade.tachiyomi.data.backup.models.BackupCategory
 import eu.kanade.tachiyomi.data.backup.models.BackupEpisode
+import eu.kanade.tachiyomi.data.backup.restore.ReviewedBackupChoice
 import tachiyomi.data.AnimeUpdateStrategyColumnAdapter
 import tachiyomi.data.FetchTypeColumnAdapter
 import tachiyomi.data.handlers.anime.AnimeDatabaseHandler
@@ -43,6 +45,14 @@ class AnimeRestorer(
         currentFetchWindow = fetchInterval.getWindow(now)
     }
 
+    suspend fun requireLegacyState() {
+        handler.await {
+            check(syncQueries.legacyRestoreBlocked().executeAsOne() == 0L) {
+                "Persisted synchronization state requires a reviewed backup import"
+            }
+        }
+    }
+
     suspend fun getExistingMatcher(): (Long, String) -> Boolean {
         val urlsBySource = handler.awaitList { animeQueries.getAllAnimeSourceAndUrl() }
             .groupBy({ it.source }, { it.url })
@@ -55,24 +65,115 @@ class AnimeRestorer(
         backupCategories: List<BackupCategory>,
         parentId: Long?,
         onWarning: (String) -> Unit = {},
+    ): Long = restore(backupAnime, backupCategories, parentId, null, {}, null, onWarning)
+
+    internal suspend fun restoreReviewed(
+        backupAnime: BackupAnime,
+        backupCategories: List<BackupCategory>,
+        parentId: Long?,
+        choice: ReviewedBackupChoice,
+        guard: () -> Unit,
+        revalidate: suspend (Anime?, List<Episode>) -> Unit,
+        onWarning: (String) -> Unit,
+        preserveParent: Boolean = false,
+        syncWrite: (suspend (Long, Map<String, Long>) -> Unit)? = null,
+        preserveExistingProgressOnly: Boolean = false,
+    ): Long = restore(
+        backupAnime,
+        backupCategories,
+        parentId,
+        choice,
+        guard,
+        revalidate,
+        onWarning,
+        syncWrite,
+        preserveParent,
+        preserveExistingProgressOnly,
+    )
+
+    private suspend fun restore(
+        backupAnime: BackupAnime,
+        backupCategories: List<BackupCategory>,
+        parentId: Long?,
+        choice: ReviewedBackupChoice?,
+        guard: () -> Unit,
+        revalidate: (suspend (Anime?, List<Episode>) -> Unit)?,
+        onWarning: (String) -> Unit,
+        syncWrite: (suspend (Long, Map<String, Long>) -> Unit)? = null,
+        preserveParent: Boolean = false,
+        preserveExistingProgressOnly: Boolean = false,
     ): Long {
+        require(choice != ReviewedBackupChoice.SKIP)
+        val keepDevice = choice == ReviewedBackupChoice.KEEP_DEVICE
+        val reviewed = choice != null
         val (id, skippedHistory) = handler.await(inTransaction = true) {
+            guard()
+            check(syncWrite != null || syncQueries.legacyRestoreBlocked().executeAsOne() == 0L) {
+                "Persisted synchronization state requires a reviewed backup import"
+            }
             val dbAnime = findExistingAnime(backupAnime)
-            val anime = backupAnime.getAnimeImpl().copy(parentId = parentId)
-            val restoredAnime = if (dbAnime == null) {
-                restoreNewAnime(anime)
+            val existingEpisodes = if (revalidate == null) {
+                null
             } else {
-                restoreExistingAnime(anime, dbAnime)
+                dbAnime?.let { getEpisodesByAnimeId.await(it.id) }.orEmpty()
+            }
+            if (revalidate != null) {
+                revalidate(dbAnime, existingEpisodes.orEmpty())
+            }
+            guard()
+            if (reviewed && !keepDevice && parentId != null) verifyParent(parentId, dbAnime?.id)
+            val restoredParent = if (preserveParent) dbAnime?.parentId else parentId
+            val anime = backupAnime.getAnimeImpl().copy(parentId = restoredParent).let {
+                if (syncWrite == null || it.source == 0L) it else it.copy(favorite = dbAnime?.favorite ?: false)
+            }
+            val restoredAnime = when {
+                keepDevice -> checkNotNull(dbAnime)
+                dbAnime == null -> restoreNewAnime(anime)
+                else -> restoreExistingAnime(anime, dbAnime, reviewed)
             }
 
-            val skippedHistory = restoreAnimeDetails(
+            val (skippedHistory, ids) = restoreAnimeDetails(
                 anime = restoredAnime,
-                episodes = backupAnime.episodes,
+                episodes = when {
+                    preserveExistingProgressOnly ->
+                        backupAnime.episodes
+                            .filter { it.catalogAvailable }
+                            .map {
+                                it.copy(
+                                    seen = false,
+                                    bookmark = false,
+                                    lastSecondSeen = 0,
+                                    totalSeconds = 0,
+                                    fillermark = false,
+                                )
+                            }
+                    syncWrite == null || anime.source == 0L -> backupAnime.episodes
+                    else -> {
+                        backupAnime.episodes.map {
+                            it.copy(seen = false, bookmark = false, lastSecondSeen = 0, fillermark = false)
+                        } +
+                            backupAnime.history.mapNotNull { it.episode?.historyMetadata() }
+                                .filter { metadata -> backupAnime.episodes.none { it.url == metadata.url } }
+                                .distinctBy { it.url }
+                    }
+                },
                 categories = backupAnime.categories,
                 backupCategories = backupCategories,
-                history = backupAnime.history,
+                history = backupAnime.history
+                    .takeIf { !preserveExistingProgressOnly && (syncWrite == null || anime.source == 0L) }
+                    .orEmpty(),
                 tracks = backupAnime.tracking,
+                reviewed = reviewed,
+                keepDevice = keepDevice,
+                existingEpisodes = existingEpisodes,
+                collectIds = !preserveExistingProgressOnly && syncWrite != null && anime.source != 0L,
+                preserveExistingProgressOnly = preserveExistingProgressOnly,
             )
+            if (!preserveExistingProgressOnly && (syncWrite == null || anime.source == 0L)) {
+                restoreDetachedCatalogState(restoredAnime, backupAnime.episodes, backupAnime.history, keepDevice)
+            }
+            if (syncWrite != null) syncWrite(restoredAnime.id, ids)
+            guard()
             restoredAnime.id to skippedHistory
         }
         if (skippedHistory > 0) {
@@ -81,11 +182,37 @@ class AnimeRestorer(
         return id
     }
 
+    internal suspend fun findLocalId(source: Long, url: String): Long? {
+        return getAnimeByUrlAndSourceId.await(url, source)?.id
+    }
+
+    private suspend fun verifyParent(parentId: Long, childId: Long?) {
+        val visited = mutableSetOf<Long>()
+        var current: Long? = parentId
+        while (current != null) {
+            val id = current
+            check(id != childId && visited.add(id)) { "Cyclic anime season relationship" }
+            current = handler.awaitOneOrNull { animeQueries.getAnimeById(id) }?.parent_id
+        }
+    }
+
     private suspend fun findExistingAnime(backupAnime: BackupAnime): Anime? {
         return getAnimeByUrlAndSourceId.await(backupAnime.url, backupAnime.source)
     }
 
-    private suspend fun restoreExistingAnime(anime: Anime, dbAnime: Anime): Anime {
+    private suspend fun restoreExistingAnime(anime: Anime, dbAnime: Anime, reviewed: Boolean): Anime {
+        if (reviewed) {
+            return updateAnime(
+                anime.copy(
+                    id = dbAnime.id,
+                    initialized = dbAnime.initialized || anime.description != null,
+                    lastUpdate = dbAnime.lastUpdate,
+                    coverLastModified = dbAnime.coverLastModified,
+                    version = max(anime.version, dbAnime.version),
+                    backgroundLastModified = dbAnime.backgroundLastModified,
+                ),
+            )
+        }
         return if (anime.version > dbAnime.version) {
             updateAnime(dbAnime.copyFrom(anime).copy(id = dbAnime.id, parentId = anime.parentId))
         } else {
@@ -149,18 +276,69 @@ class AnimeRestorer(
     private suspend fun restoreNewAnime(
         anime: Anime,
     ): Anime {
-        return anime.copy(
-            initialized = anime.description != null,
-            id = insertAnime(anime),
-            version = anime.version,
-        )
+        val restored = anime.copy(initialized = anime.description != null)
+        return restored.copy(id = insertAnime(restored))
     }
 
-    private suspend fun restoreEpisodes(anime: Anime, backupEpisodes: List<BackupEpisode>) {
-        val dbEpisodesByUrl = getEpisodesByAnimeId.await(anime.id)
+    private suspend fun restoreDetachedCatalogState(
+        anime: Anime,
+        children: List<BackupEpisode>,
+        history: List<BackupAnimeHistory>,
+        keepDevice: Boolean,
+    ) = handler.await(inTransaction = true) {
+        val editionHash = ItemKey("fingerprint", anime.url).urlHash
+        val metadata = children + history.mapNotNull { it.episode }
+        val active = metadata.filter { it.catalogAvailable }.mapTo(HashSet()) { it.url }
+        metadata.filter { !it.catalogAvailable && it.url !in active }.distinctBy { it.url }.forEach { child ->
+            if (episodeQueries.getEpisodeByUrlAndAnimeId(child.url, anime.id).executeAsOneOrNull() != null) {
+                return@forEach
+            }
+            val itemHash = ItemKey("fingerprint", child.url).urlHash
+            val saved = catalogPersonalStateQueries.get("", "", anime.source, editionHash, itemHash)
+                .executeAsOneOrNull()
+            if (keepDevice && saved != null) return@forEach
+            val matchingHistory = history.filter { it.url == child.url }
+            val blocked = anime_historyQueries.legacyRestoreHistoryBlocked(anime.source, editionHash, itemHash)
+                .executeAsOne()
+            val historyAt = if (blocked) {
+                null
+            } else {
+                (matchingHistory.map { it.lastRead } + listOfNotNull(saved?.history_at))
+                    .filter { it > 0 }.maxOrNull()
+            }
+            catalogPersonalStateQueries.remember(
+                "",
+                "",
+                anime.source,
+                editionHash,
+                itemHash,
+                anime.url,
+                child.url,
+                child.name,
+                child.seen || saved?.completed == true,
+                child.bookmark || saved?.bookmark == true,
+                max(child.lastSecondSeen, saved?.position ?: 0),
+                child.fillermark || saved?.filler == true,
+                historyAt,
+                0,
+            )
+        }
+    }
+
+    private suspend fun restoreEpisodes(
+        anime: Anime,
+        backupEpisodes: List<BackupEpisode>,
+        reviewed: Boolean,
+        keepDevice: Boolean,
+        existingEpisodes: List<Episode>?,
+        collectIds: Boolean,
+        preserveExistingProgressOnly: Boolean = false,
+    ): Map<String, Long> {
+        val dbEpisodesByUrl = (existingEpisodes ?: getEpisodesByAnimeId.await(anime.id))
             .associateBy { it.url }
 
-        val (existingEpisodes, newEpisodes) = backupEpisodes
+        val (updatedEpisodes, newEpisodes) = backupEpisodes
+            .filter { it.catalogAvailable || it.url in dbEpisodesByUrl }
             .map { it.toEpisodeImpl() }
             .groupingBy { it.url }
             .reduce { _, kept, other ->
@@ -186,37 +364,92 @@ class AnimeRestorer(
                     ?: // New episode
                     return@mapNotNull episode
 
-                if (episode.forComparison() == dbEpisode.forComparison()) {
+                if (keepDevice) return@mapNotNull null
+
+                val effective = if (preserveExistingProgressOnly) {
+                    episode.copy(
+                        seen = dbEpisode.seen,
+                        bookmark = dbEpisode.bookmark,
+                        fillermark = dbEpisode.fillermark,
+                        lastSecondSeen = dbEpisode.lastSecondSeen,
+                        totalSeconds = dbEpisode.totalSeconds,
+                    )
+                } else {
+                    episode
+                }
+
+                if (effective.forComparison(reviewed) == dbEpisode.forComparison(reviewed)) {
                     // Same state; skip
                     return@mapNotNull null
                 }
 
                 // Update to an existing episode
-                episode
-                    .copyFrom(dbEpisode)
-                    .copy(
-                        id = dbEpisode.id,
-                        scanlator = dbEpisode.scanlator?.takeUnless { it.isBlank() } ?: episode.scanlator,
-                        summary = dbEpisode.summary?.takeUnless { it.isBlank() } ?: episode.summary,
-                        previewUrl = dbEpisode.previewUrl?.takeUnless { it.isBlank() } ?: episode.previewUrl,
-                        seen = episode.seen || dbEpisode.seen,
-                        bookmark = episode.bookmark || dbEpisode.bookmark,
-                        fillermark = episode.fillermark || dbEpisode.fillermark,
-                        lastSecondSeen = max(episode.lastSecondSeen, dbEpisode.lastSecondSeen),
-                        totalSeconds = max(episode.totalSeconds, dbEpisode.totalSeconds),
-                    )
+                val metadata = if (reviewed) effective else effective.copyFrom(dbEpisode)
+                metadata.copy(
+                    id = dbEpisode.id,
+                    scanlator = if (reviewed) {
+                        effective.scanlator ?: dbEpisode.scanlator
+                    } else {
+                        dbEpisode.scanlator?.takeUnless { it.isBlank() } ?: effective.scanlator
+                    },
+                    summary = if (reviewed) {
+                        effective.summary ?: dbEpisode.summary
+                    } else {
+                        dbEpisode.summary?.takeUnless { it.isBlank() } ?: effective.summary
+                    },
+                    previewUrl = if (reviewed) {
+                        effective.previewUrl ?: dbEpisode.previewUrl
+                    } else {
+                        dbEpisode.previewUrl?.takeUnless { it.isBlank() } ?: effective.previewUrl
+                    },
+                    seen = if (preserveExistingProgressOnly) {
+                        dbEpisode.seen
+                    } else {
+                        effective.seen || dbEpisode.seen
+                    },
+                    bookmark = if (preserveExistingProgressOnly) {
+                        dbEpisode.bookmark
+                    } else {
+                        effective.bookmark || dbEpisode.bookmark
+                    },
+                    fillermark = if (preserveExistingProgressOnly) {
+                        dbEpisode.fillermark
+                    } else {
+                        effective.fillermark || dbEpisode.fillermark
+                    },
+                    lastSecondSeen = if (preserveExistingProgressOnly) {
+                        dbEpisode.lastSecondSeen
+                    } else {
+                        max(effective.lastSecondSeen, dbEpisode.lastSecondSeen)
+                    },
+                    totalSeconds = if (preserveExistingProgressOnly) {
+                        dbEpisode.totalSeconds
+                    } else {
+                        max(effective.totalSeconds, dbEpisode.totalSeconds)
+                    },
+                )
             }
             .partition { it.id > 0 }
 
-        insertNewEpisodes(newEpisodes)
-        updateExistingEpisodes(existingEpisodes)
+        val newIds = insertNewEpisodes(newEpisodes, collectIds)
+        updateExistingEpisodes(updatedEpisodes, reviewed)
+        return if (collectIds) dbEpisodesByUrl.mapValues { it.value.id } + newIds else emptyMap()
     }
 
-    private fun Episode.forComparison() =
-        this.copy(id = 0L, animeId = 0L, dateFetch = 0L, dateUpload = 0L, lastModifiedAt = 0L, version = 0L)
+    private fun Episode.forComparison(reviewed: Boolean) = copy(
+        id = 0L,
+        animeId = 0L,
+        dateFetch = 0L,
+        dateUpload = if (reviewed) dateUpload else 0L,
+        lastModifiedAt = 0L,
+        version = 0L,
+    )
 
-    private suspend fun insertNewEpisodes(episodes: List<Episode>) {
-        handler.await(true) {
+    private suspend fun insertNewEpisodes(
+        episodes: List<Episode>,
+        collectIds: Boolean = false,
+    ): Map<String, Long> = handler.await(true) {
+        buildMap {
             episodes.forEach { episode ->
                 episodeQueries.insert(
                     episode.animeId,
@@ -236,17 +469,20 @@ class AnimeRestorer(
                     episode.previewUrl,
                     episode.fillermark,
                 )
+                if (collectIds) {
+                    put(episode.url, episodeQueries.getExistingId(episode.animeId, episode.url).executeAsOne())
+                }
             }
         }
     }
 
-    private suspend fun updateExistingEpisodes(episodes: List<Episode>) {
+    private suspend fun updateExistingEpisodes(episodes: List<Episode>, reviewed: Boolean) {
         handler.await(true) {
             episodes.forEach { episode ->
                 episodeQueries.update(
                     animeId = null,
                     url = null,
-                    name = null,
+                    name = episode.name.takeIf { reviewed },
                     scanlator = episode.scanlator,
                     summary = episode.summary,
                     previewUrl = episode.previewUrl,
@@ -255,10 +491,10 @@ class AnimeRestorer(
                     fillermark = episode.fillermark,
                     lastSecondSeen = episode.lastSecondSeen,
                     totalSeconds = episode.totalSeconds,
-                    episodeNumber = null,
-                    sourceOrder = null,
+                    episodeNumber = episode.episodeNumber.takeIf { reviewed },
+                    sourceOrder = episode.sourceOrder.takeIf { reviewed },
                     dateFetch = null,
-                    dateUpload = null,
+                    dateUpload = episode.dateUpload.takeIf { reviewed },
                     episodeId = episode.id,
                     version = episode.version,
                     isSyncing = 0,
@@ -314,13 +550,26 @@ class AnimeRestorer(
         backupCategories: List<BackupCategory>,
         history: List<BackupAnimeHistory>,
         tracks: List<BackupAnimeTracking>,
-    ): Int {
-        restoreCategories(anime, categories, backupCategories)
-        restoreEpisodes(anime, episodes)
-        restoreTracking(anime, tracks)
-        val skippedHistory = restoreHistory(anime.id, history)
+        reviewed: Boolean,
+        keepDevice: Boolean,
+        existingEpisodes: List<Episode>?,
+        collectIds: Boolean,
+        preserveExistingProgressOnly: Boolean = false,
+    ): Pair<Int, Map<String, Long>> {
+        restoreCategories(anime, categories, backupCategories, reviewed)
+        val ids = restoreEpisodes(
+            anime,
+            episodes,
+            reviewed,
+            keepDevice,
+            existingEpisodes,
+            collectIds,
+            preserveExistingProgressOnly,
+        )
+        restoreTracking(anime, tracks, reviewed, keepDevice)
+        val skippedHistory = restoreHistory(anime, history, reviewed, keepDevice)
         updateAnime.awaitUpdateFetchInterval(anime, now, currentFetchWindow)
-        return skippedHistory
+        return skippedHistory to ids
     }
 
     /**
@@ -333,11 +582,18 @@ class AnimeRestorer(
         anime: Anime,
         categories: List<Long>,
         backupCategories: List<BackupCategory>,
+        reviewed: Boolean,
     ) {
         val dbCategories = getCategories.await()
         val dbCategoriesByName = dbCategories.associateBy { it.name }
 
-        val backupCategoriesByOrder = backupCategories.associateBy { it.order }
+        val backupCategoriesByOrder = if (reviewed) {
+            backupCategories.groupBy { it.order }.mapNotNull { (order, candidates) ->
+                candidates.singleOrNull()?.let { order to it }
+            }.toMap()
+        } else {
+            backupCategories.associateBy { it.order }
+        }
 
         val animeCategoriesToUpdate = categories.mapNotNull { backupCategoryOrder ->
             backupCategoriesByOrder[backupCategoryOrder]?.let { backupCategory ->
@@ -349,7 +605,7 @@ class AnimeRestorer(
 
         if (animeCategoriesToUpdate.isNotEmpty()) {
             handler.await(true) {
-                anime_categoryQueries.deleteAnimeCategoryByAnimeId(anime.id)
+                if (!reviewed) anime_categoryQueries.deleteAnimeCategoryByAnimeId(anime.id)
                 animeCategoriesToUpdate.forEach { (animeId, categoryId) ->
                     anime_categoryQueries.insert(animeId, categoryId)
                 }
@@ -357,7 +613,14 @@ class AnimeRestorer(
         }
     }
 
-    private suspend fun restoreHistory(animeId: Long, backupHistory: List<BackupAnimeHistory>): Int {
+    private suspend fun restoreHistory(
+        anime: Anime,
+        backupHistory: List<BackupAnimeHistory>,
+        reviewed: Boolean,
+        keepDevice: Boolean,
+    ): Int {
+        val animeId = anime.id
+        val editionHash = ItemKey("fingerprint", anime.url).urlHash
         var skippedHistory = 0
         val mergedHistory = backupHistory.groupingBy { it.url }.reduce { _, kept, other ->
             kept.copy(
@@ -367,8 +630,24 @@ class AnimeRestorer(
             )
         }
         val toUpdate = mergedHistory.values.mapNotNull { history ->
+            if (history.episode?.catalogAvailable == false &&
+                handler.awaitOneOrNull { episodeQueries.getEpisodeByUrlAndAnimeId(history.url, animeId) } == null
+            ) {
+                return@mapNotNull null
+            }
+            val suppressed = handler.awaitOne {
+                anime_historyQueries.legacyRestoreHistoryBlocked(
+                    anime.source,
+                    editionHash,
+                    ItemKey("fingerprint", history.url).urlHash,
+                )
+            }
+            if (suppressed) return@mapNotNull null
             val dbHistory = handler.awaitOneOrNull { anime_historyQueries.getHistoryByEpisodeUrl(animeId, history.url) }
             val item = history.getHistoryImpl()
+            if (keepDevice && dbHistory != null) return@mapNotNull null
+            // A reset row keeps its local history deletion even when the file has an older date.
+            if (reviewed && dbHistory?.last_seen?.time == 0L) return@mapNotNull null
 
             if (dbHistory == null) {
                 var episode = handler.awaitOneOrNull { episodeQueries.getEpisodeByUrlAndAnimeId(history.url, animeId) }
@@ -414,7 +693,12 @@ class AnimeRestorer(
         return skippedHistory
     }
 
-    private suspend fun restoreTracking(anime: Anime, backupTracks: List<BackupAnimeTracking>) {
+    private suspend fun restoreTracking(
+        anime: Anime,
+        backupTracks: List<BackupAnimeTracking>,
+        reviewed: Boolean,
+        keepDevice: Boolean,
+    ) {
         val dbTrackByTrackerId = getTracks.await(anime.id).associateBy { it.trackerId }
 
         val (existingTracks, newTracks) = backupTracks
@@ -427,13 +711,18 @@ class AnimeRestorer(
                         animeId = anime.id,
                     )
 
+                if (keepDevice) return@mapNotNull null
+
                 if (track.forComparison() == dbTrack.forComparison()) {
                     // Same state; skip
                     return@mapNotNull null
                 }
 
                 // Update to an existing track
-                dbTrack.copy(
+                val metadata = if (reviewed) track else dbTrack
+                metadata.copy(
+                    id = dbTrack.id,
+                    animeId = dbTrack.animeId,
                     remoteId = track.remoteId,
                     libraryId = track.libraryId,
                     lastEpisodeSeen = max(dbTrack.lastEpisodeSeen, track.lastEpisodeSeen),

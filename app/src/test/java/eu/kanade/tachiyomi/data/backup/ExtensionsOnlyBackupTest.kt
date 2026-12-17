@@ -6,6 +6,7 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import com.hippo.unifile.UniFile
+import eu.kanade.domain.sync.LocalCategoryReferences
 import eu.kanade.tachiyomi.data.backup.create.BackupCreator
 import eu.kanade.tachiyomi.data.backup.create.BackupOptions
 import eu.kanade.tachiyomi.data.backup.create.creators.AnimeBackupCreator
@@ -49,8 +50,6 @@ import org.junit.jupiter.params.ParameterizedTest
 import org.junit.jupiter.params.provider.EnumSource
 import org.junit.jupiter.params.provider.ValueSource
 import tachiyomi.core.common.i18n.stringResource
-import tachiyomi.domain.source.anime.service.AnimeSourceManager
-import tachiyomi.domain.source.manga.service.MangaSourceManager
 import tachiyomi.i18n.MR
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.InjektScope
@@ -98,8 +97,8 @@ class ExtensionsOnlyBackupTest {
             extensions.copy(extensionRepoSettings = true),
             extensions.copy(customButton = true),
         ).forEach { it.canCreate() shouldBe true }
-        RestoreOptions.fromBooleanArray(extensionsRestoreOptions().asBooleanArray()) shouldBe extensionsRestoreOptions()
-        extensionsRestoreOptions().canRestore() shouldBe true
+        RestoreOptions.fromBooleanArray(booleanArrayOf(false, false, false, false, false, false, true)) shouldBe
+            extensionsRestoreOptions()
     }
 
     @ParameterizedTest
@@ -116,12 +115,12 @@ class ExtensionsOnlyBackupTest {
             summary.metadata.backupExtensions shouldBe fixture.extensions
             summary.metadata.backupManga shouldBe emptyList()
             summary.metadata.backupAnime shouldBe emptyList()
-            fixture.validator.validate(fixture.uri) shouldBe BackupFileValidator.Results(emptyList(), emptyList())
+            fixture.validator.validate(fixture.uri)
             verify(exactly = 0) { fixture.uniFile.delete() }
 
             fixture.restore(libraryEntries = false)
             fixture.restore(libraryEntries = true)
-            verify(exactly = 2) { fixture.extensionsRestorer.restoreExtensions(fixture.extensions) }
+            coVerify(exactly = 2) { fixture.extensionsRestorer.restoreExtensions(fixture.extensions) }
             coVerify(exactly = 0) { fixture.mangaRestorer.restore(any(), any(), any()) }
             coVerify(exactly = 0) { fixture.animeRestorer.restore(any(), any(), any(), any()) }
 
@@ -136,9 +135,9 @@ class ExtensionsOnlyBackupTest {
                 )
             }
             decoder.decodeMetadata(fixture.uri).isLegacy shouldBe true
-            fixture.validator.validate(fixture.uri) shouldBe BackupFileValidator.Results(emptyList(), emptyList())
+            fixture.validator.validate(fixture.uri)
             fixture.restore(libraryEntries = true)
-            verify(exactly = 3) { fixture.extensionsRestorer.restoreExtensions(fixture.extensions) }
+            coVerify(exactly = 3) { fixture.extensionsRestorer.restoreExtensions(fixture.extensions) }
             verify(exactly = 3) { fixture.notifier.showRestoreComplete(any(), 0, any(), any(), false) }
         }
 
@@ -152,7 +151,7 @@ class ExtensionsOnlyBackupTest {
         summary.metadata.backupExtensions shouldBe fixture.extensions
         summary.metadata.backupCategories.single().hidden shouldBe true
         summary.metadata.backupAnimeCategories.single().hidden shouldBe false
-        fixture.validator.validate(fixture.uri) shouldBe BackupFileValidator.Results(emptyList(), emptyList())
+        fixture.validator.validate(fixture.uri)
     }
 
     @ParameterizedTest
@@ -200,9 +199,7 @@ class ExtensionsOnlyBackupTest {
                 add(BackupExtension("qa.manga.extension", byteArrayOf(2, 4, 6, 8)))
             }
         }
-        private val animeSourceManager = mockk<AnimeSourceManager>()
-        private val mangaSourceManager = mockk<MangaSourceManager>()
-        val validator = BackupFileValidator(context, animeSourceManager, mangaSourceManager, mockk())
+        val validator = BackupFileValidator(context)
         private val mangaCategories = mockk<MangaCategoriesBackupCreator>()
         private val animeCategories = mockk<AnimeCategoriesBackupCreator>()
         val notifier = mockk<BackupNotifier>(relaxed = true)
@@ -233,6 +230,8 @@ class ExtensionsOnlyBackupTest {
             coEvery { animeCreator(any()) } returns emptyFlow()
             coEvery { mangaSources(any()) } returns emptyList()
             coEvery { animeSources(any()) } returns emptyList()
+            coEvery { mangaRestorer.requireLegacyState() } returns Unit
+            coEvery { animeRestorer.requireLegacyState() } returns Unit
             coEvery { mangaRestorer.getExistingMatcher() } returns { _, _ -> false }
             coEvery { animeRestorer.getExistingMatcher() } returns { _, _ -> false }
             coEvery { animeManager.getInstalledExtensions() } returns extensions
@@ -258,12 +257,17 @@ class ExtensionsOnlyBackupTest {
                 animeBackupCreator = animeCreator,
                 mangaBackupCreator = mangaCreator,
                 preferenceBackupCreator = mockk(),
-                animeExtensionRepoBackupCreator = mockk(),
-                mangaExtensionRepoBackupCreator = mockk(),
+                animeExtensionStoreBackupCreator = mockk(),
+                mangaExtensionStoreBackupCreator = mockk(),
                 customButtonBackupCreator = mockk(),
                 animeSourcesBackupCreator = animeSources,
                 mangaSourcesBackupCreator = mangaSources,
-                extensionsBackupCreator = ExtensionsBackupCreator(context, animeManager, mangaManager),
+                extensionsBackupCreator = ExtensionsBackupCreator(context, animeManager, mangaManager) {
+                        packageName,
+                        _,
+                    ->
+                    File(directory, "$packageName.apk")
+                },
                 backupFileValidator = validator,
             )
         }
@@ -276,14 +280,15 @@ class ExtensionsOnlyBackupTest {
                 animeCategoriesRestorer = mockk(),
                 mangaCategoriesRestorer = mockk(),
                 preferenceRestorer = mockk(),
-                animeExtensionRepoRestorer = mockk(),
-                mangaExtensionRepoRestorer = mockk(),
+                animeExtensionStoreRestorer = mockk(),
+                mangaExtensionStoreRestorer = mockk(),
                 customButtonRestorer = mockk(),
                 animeRestorer = animeRestorer,
                 mangaRestorer = mangaRestorer,
                 extensionsRestorer = extensionsRestorer,
                 backupDecoder = BackupDecoder(context, ProtoBuf),
                 parser = ProtoBuf,
+                referenceInspector = { LocalCategoryReferences.InspectionStatus.VALID },
             ).restore(uri, extensionsRestoreOptions().copy(libraryEntries = libraryEntries))
         }
     }
@@ -291,7 +296,14 @@ class ExtensionsOnlyBackupTest {
     companion object {
         private fun emptyOptions() = BackupOptions.fromBooleanArray(BooleanArray(12))
 
-        private fun extensionsRestoreOptions() =
-            RestoreOptions.fromBooleanArray(BooleanArray(7)).copy(extensions = true)
+        private fun extensionsRestoreOptions() = RestoreOptions(
+            libraryEntries = false,
+            categories = false,
+            appSettings = false,
+            extensionRepoSettings = false,
+            customButtons = false,
+            sourceSettings = false,
+            extensions = true,
+        )
     }
 }

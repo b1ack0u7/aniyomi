@@ -2,9 +2,16 @@ package eu.kanade.tachiyomi.data.backup.create
 
 import dev.icerock.moko.resources.StringResource
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.serialization.Serializable
 import tachiyomi.i18n.MR
 import tachiyomi.i18n.aniyomi.AYMR
 
+enum class BackupDestination {
+    DEVICE,
+    CLOUD,
+}
+
+@Serializable
 data class BackupOptions(
     val libraryEntries: Boolean = true,
     val categories: Boolean = true,
@@ -35,6 +42,11 @@ data class BackupOptions(
         extensions,
     )
 
+    fun effectiveOptions(destination: BackupDestination): BackupOptions = when (destination) {
+        BackupDestination.DEVICE -> this
+        BackupDestination.CLOUD -> copy(sourceSettings = sourceSettings && privateSettings)
+    }
+
     fun canCreate() = libraryEntries ||
         categories ||
         appSettings ||
@@ -42,6 +54,8 @@ data class BackupOptions(
         customButton ||
         sourceSettings ||
         extensions
+
+    fun canCreate(destination: BackupDestination): Boolean = effectiveOptions(destination).canCreate()
 
     companion object {
         val libraryOptions = persistentListOf(
@@ -74,7 +88,7 @@ data class BackupOptions(
                 setter = { options, enabled -> options.copy(categories = enabled) },
             ),
             Entry(
-                label = AYMR.strings.non_library_settings,
+                label = AYMR.strings.backup_include_outside_library,
                 getter = BackupOptions::readEntries,
                 setter = { options, enabled -> options.copy(readEntries = enabled) },
                 enabled = { it.libraryEntries },

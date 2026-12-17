@@ -2,82 +2,32 @@ package eu.kanade.tachiyomi.data.backup
 
 import android.content.Context
 import android.net.Uri
-import eu.kanade.tachiyomi.data.track.TrackerManager
-import tachiyomi.domain.source.anime.service.AnimeSourceManager
-import tachiyomi.domain.source.manga.service.MangaSourceManager
-import uy.kohesive.injekt.Injekt
-import uy.kohesive.injekt.api.get
 
-class BackupFileValidator(
-    private val context: Context,
-    private val animeSourceManager: AnimeSourceManager = Injekt.get(),
-    private val mangaSourceManager: MangaSourceManager = Injekt.get(),
-    private val trackerManager: TrackerManager = Injekt.get(),
-) {
+class BackupFileValidator(private val context: Context) {
+    fun validate(uri: Uri, reviewable: Boolean = false) {
+        scan(uri, reviewable)
+    }
 
-    /**
-     * Checks for critical backup file data.
-     *
-     * @return List of missing sources or missing trackers.
-     */
-    fun validate(uri: Uri): Results {
+    private fun scan(uri: Uri, reviewable: Boolean): BackupSummary {
         val decoder = BackupDecoder(context)
-        val (backup, trackers) = try {
-            val summary = decoder.decodeMetadata(uri)
-            val trackerIds = mutableSetOf<Int>()
-            decoder.openReader(uri, summary.isLegacy, collectMetadata = false).use { reader ->
+        try {
+            val summary = decoder.openReader(uri, reviewable = reviewable).use { it.readSummary() }
+            decoder.openReader(uri, summary.isLegacy, collectMetadata = false, reviewable = reviewable).use { reader ->
                 while (true) {
-                    val ids = when (reader.nextEntry()) {
-                        BackupEntryType.MANGA -> reader.readMangaEntry().tracking.map { it.syncId }
-                        BackupEntryType.ANIME -> reader.readAnimeEntry().tracking.map { it.syncId }
+                    when (reader.nextEntry()) {
+                        BackupEntryType.MANGA -> {
+                            reader.readMangaEntry()
+                        }
+                        BackupEntryType.ANIME -> {
+                            reader.readAnimeEntry()
+                        }
                         null -> break
                     }
-                    trackerIds.addAll(ids)
                 }
             }
-            summary.metadata to trackerIds
+            return summary
         } catch (e: Exception) {
             throw IllegalStateException(e)
         }
-
-        val sources = backup.backupSources.associate { it.sourceId to it.name }
-        val animesources = backup.backupAnimeSources.associate { it.sourceId to it.name }
-        val missingSources = sources
-            .filter { mangaSourceManager.get(it.key) == null }
-            .values.map {
-                val id = it.toLongOrNull()
-                if (id == null) {
-                    it
-                } else {
-                    mangaSourceManager.getOrStub(id).toString()
-                }
-            }
-            .distinct()
-            .sorted() +
-            animesources
-                .filter { animeSourceManager.get(it.key) == null }
-                .values.map {
-                    val id = it.toLongOrNull()
-                    if (id == null) {
-                        it
-                    } else {
-                        animeSourceManager.getOrStub(id).toString()
-                    }
-                }
-                .distinct()
-                .sorted()
-
-        val missingTrackers = trackers
-            .mapNotNull { trackerManager.get(it.toLong()) }
-            .filter { !it.isLoggedIn }
-            .map { it.name }
-            .sorted()
-
-        return Results(missingSources, missingTrackers)
     }
-
-    data class Results(
-        val missingSources: List<String>,
-        val missingTrackers: List<String>,
-    )
 }

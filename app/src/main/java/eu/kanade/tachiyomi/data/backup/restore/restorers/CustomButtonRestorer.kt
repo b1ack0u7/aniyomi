@@ -12,6 +12,7 @@ class CustomButtonRestorer(
 ) {
     suspend operator fun invoke(
         backupCustomButtons: List<BackupCustomButtons>,
+        reviewed: Boolean = false,
     ) {
         if (backupCustomButtons.isNotEmpty()) {
             val dbCustomButtons = getCustomButtons.getAll()
@@ -23,7 +24,22 @@ class CustomButtonRestorer(
                 .sortedBy { it.sortIndex }
                 .map {
                     val dbCustomButton = dbCustomButtonsByName[it.name]
-                    if (dbCustomButton != null) return@map dbCustomButton
+                    if (dbCustomButton != null) {
+                        if (reviewed) {
+                            handler.await {
+                                custom_buttonsQueries.update(
+                                    name = null,
+                                    isFavorite = it.isFavorite,
+                                    sortIndex = null,
+                                    content = it.content,
+                                    longPressContent = it.longPressContent,
+                                    onStartup = it.onStartup,
+                                    customButtonId = dbCustomButton.id,
+                                )
+                            }
+                        }
+                        return@map dbCustomButton
+                    }
                     val sortIndex = nextSortIndex++
                     handler.awaitOneExecutable {
                         val isFavorite = it.isFavorite && !dbHasFavorite

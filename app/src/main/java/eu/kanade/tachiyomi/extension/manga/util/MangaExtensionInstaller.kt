@@ -10,11 +10,14 @@ import android.os.Environment
 import androidx.core.content.ContextCompat
 import androidx.core.content.getSystemService
 import androidx.core.net.toUri
+import aniyomi.domain.sync.causal.Stack
 import eu.kanade.domain.base.BasePreferences
 import eu.kanade.tachiyomi.extension.InstallStep
 import eu.kanade.tachiyomi.extension.manga.MangaExtensionManager
 import eu.kanade.tachiyomi.extension.manga.installer.InstallerManga
 import eu.kanade.tachiyomi.extension.manga.model.MangaExtension
+import eu.kanade.tachiyomi.extension.sync.CloudExtensionCandidate
+import eu.kanade.tachiyomi.extension.sync.ExtensionInstallQueue
 import eu.kanade.tachiyomi.util.storage.getUriCompat
 import eu.kanade.tachiyomi.util.system.isPackageInstalled
 import kotlinx.coroutines.delay
@@ -70,6 +73,39 @@ internal class MangaExtensionInstaller(private val context: Context) {
      * @param url The url of the apk.
      * @param extension The extension to install.
      */
+    suspend fun installFromBackup(
+        file: File,
+        candidate: CloudExtensionCandidate,
+        eligible: () -> Boolean,
+        onRequested: () -> Unit,
+    ): InstallStep = ExtensionInstallQueue.installLocal(
+        context = context,
+        candidate = candidate,
+        stack = Stack.MANGA,
+        file = file,
+        eligible = eligible,
+        validate = { MangaExtensionLoader.isValidCloudApk(context, it, candidate) },
+        install = { id, apk -> installApk(id, apk.getUriCompat(context)) },
+        cancelInstaller = { InstallerManga.cancelInstallQueue(context, it) },
+        onRequested = onRequested,
+    )
+
+    fun installFromCloud(extension: MangaExtension.Available): Flow<InstallStep> {
+        val candidate = checkNotNull(extension.cloudCandidate)
+        ExtensionInstallQueue.enqueue(
+            context = context,
+            candidate = candidate,
+            stack = Stack.MANGA,
+            validate = { MangaExtensionLoader.isValidCloudApk(context, it, candidate) },
+            install = { id, file -> installApk(id, file.getUriCompat(context)) },
+            cancelInstaller = { InstallerManga.cancelInstallQueue(context, it) },
+        )
+        return ExtensionInstallQueue.state.mapNotNull { it[candidate.packageName] }.transformWhile {
+            emit(it)
+            !it.isCompleted()
+        }
+    }
+
     fun downloadAndInstall(url: String, extension: MangaExtension.Available): Flow<InstallStep> {
         val pkgName = extension.pkgName
 

@@ -2,15 +2,11 @@ package eu.kanade.tachiyomi.data.backup.restore
 
 import android.content.Context
 import android.content.pm.ServiceInfo
-import android.net.Uri
 import android.os.Build
 import androidx.core.net.toUri
 import androidx.work.CoroutineWorker
-import androidx.work.ExistingWorkPolicy
 import androidx.work.ForegroundInfo
-import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkerParameters
-import androidx.work.workDataOf
 import eu.kanade.tachiyomi.data.backup.BackupNotifier
 import eu.kanade.tachiyomi.data.notification.Notifications
 import eu.kanade.tachiyomi.util.system.cancelNotification
@@ -22,6 +18,7 @@ import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.i18n.MR
 
+// WorkManager can still instantiate this worker for restores queued before the reviewed flow.
 class BackupRestoreJob(private val context: Context, workerParams: WorkerParameters) :
     CoroutineWorker(context, workerParams) {
 
@@ -36,7 +33,6 @@ class BackupRestoreJob(private val context: Context, workerParams: WorkerParamet
         }
 
         val isSync = inputData.getBoolean(SYNC_KEY, false)
-
         try {
             setForeground(getForegroundInfo())
         } catch (e: IllegalStateException) {
@@ -75,24 +71,6 @@ class BackupRestoreJob(private val context: Context, workerParams: WorkerParamet
     companion object {
         fun isRunning(context: Context): Boolean {
             return context.workManager.isRunning(TAG)
-        }
-
-        fun start(
-            context: Context,
-            uri: Uri,
-            options: RestoreOptions,
-            sync: Boolean = false,
-        ) {
-            val inputData = workDataOf(
-                LOCATION_URI_KEY to uri.toString(),
-                SYNC_KEY to sync,
-                OPTIONS_KEY to options.asBooleanArray(),
-            )
-            val request = OneTimeWorkRequestBuilder<BackupRestoreJob>()
-                .addTag(TAG)
-                .setInputData(inputData)
-                .build()
-            context.workManager.enqueueUniqueWork(TAG, ExistingWorkPolicy.KEEP, request)
         }
 
         fun stop(context: Context) {

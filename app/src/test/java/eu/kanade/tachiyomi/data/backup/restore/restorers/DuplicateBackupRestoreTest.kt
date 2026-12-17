@@ -264,18 +264,19 @@ class DuplicateBackupRestoreTest {
                 MemoColumnAdapter,
             ),
         )
-        private val handler = AndroidMangaDatabaseHandler(db, driver)
+        val handler = AndroidMangaDatabaseHandler(db, driver)
         val titles = MangaRepositoryImpl(handler)
         val creator = eu.kanade.tachiyomi.data.backup.create.creators.MangaBackupCreator(handler, titles)
         val categories = GetMangaCategories(MangaCategoryRepositoryImpl(handler))
         val chapters = ChapterRepositoryImpl(handler)
         private val getChapters = GetChaptersByMangaId(chapters)
+        val updateManga = mockk<UpdateManga>(relaxed = true)
         val restorer = MangaRestorer(
             handler = handler,
             getCategories = categories,
             getMangaByUrlAndSourceId = GetMangaByUrlAndSourceId(titles),
             getChaptersByMangaId = getChapters,
-            updateManga = mockk<UpdateManga>(relaxed = true),
+            updateManga = updateManga,
             getTracks = mockk<GetMangaTracks> { coEvery { await(any()) } returns emptyList() },
             insertTrack = mockk(),
             fetchInterval = MangaFetchInterval(getChapters),
@@ -300,18 +301,19 @@ class DuplicateBackupRestoreTest {
                 FetchTypeColumnAdapter,
             ),
         )
-        private val handler = AndroidAnimeDatabaseHandler(db, driver)
+        val handler = AndroidAnimeDatabaseHandler(db, driver)
         val titles = AnimeRepositoryImpl(handler)
         val creator = eu.kanade.tachiyomi.data.backup.create.creators.AnimeBackupCreator(handler, titles)
         val categories = GetAnimeCategories(AnimeCategoryRepositoryImpl(handler))
         val episodes = EpisodeRepositoryImpl(handler)
         private val getEpisodes = GetEpisodesByAnimeId(episodes)
+        val updateAnime = mockk<UpdateAnime>(relaxed = true)
         val restorer = AnimeRestorer(
             handler = handler,
             getCategories = categories,
             getAnimeByUrlAndSourceId = GetAnimeByUrlAndSourceId(titles),
             getEpisodesByAnimeId = getEpisodes,
-            updateAnime = mockk<UpdateAnime>(relaxed = true),
+            updateAnime = updateAnime,
             getTracks = mockk<GetAnimeTracks> { coEvery { await(any()) } returns emptyList() },
             insertTrack = mockk(),
             fetchInterval = AnimeFetchInterval(getEpisodes),

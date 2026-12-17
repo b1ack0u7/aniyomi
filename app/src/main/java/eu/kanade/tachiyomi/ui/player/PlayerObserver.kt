@@ -6,7 +6,7 @@ import `is`.xyz.mpv.MPVLib
 import logcat.LogPriority
 import tachiyomi.core.common.util.system.logcat
 
-class PlayerObserver(val activity: PlayerActivity) :
+class PlayerObserver(val activity: PlayerActivity, private val permitsLogging: () -> Boolean) :
     MPVLib.EventObserver,
     MPVLib.LogObserver {
 
@@ -40,7 +40,7 @@ class PlayerObserver(val activity: PlayerActivity) :
             errorMessage += ": $httpError"
             httpError = null
         }
-        logcat(LogPriority.ERROR) { errorMessage }
+        if (permitsLogging()) logcat(LogPriority.ERROR) { errorMessage }
         activity.runOnUiThread {
             activity.toast(errorMessage, Toast.LENGTH_LONG)
         }
@@ -49,6 +49,7 @@ class PlayerObserver(val activity: PlayerActivity) :
     private var httpError: String? = null
 
     override fun logMessage(prefix: String, level: Int, text: String) {
+        if (!permitsLogging()) return
         val logPriority = when (level) {
             MPVLib.mpvLogLevel.MPV_LOG_LEVEL_FATAL, MPVLib.mpvLogLevel.MPV_LOG_LEVEL_ERROR -> LogPriority.ERROR
             MPVLib.mpvLogLevel.MPV_LOG_LEVEL_WARN -> LogPriority.WARN

@@ -61,17 +61,12 @@ import eu.kanade.tachiyomi.ui.player.PlayerUpdates
 import eu.kanade.tachiyomi.ui.player.PlayerViewModel
 import eu.kanade.tachiyomi.ui.player.Sheets
 import eu.kanade.tachiyomi.ui.player.controls.components.DoubleTapSeekTriangles
-import eu.kanade.tachiyomi.ui.player.settings.AudioPreferences
-import eu.kanade.tachiyomi.ui.player.settings.GesturePreferences
-import eu.kanade.tachiyomi.ui.player.settings.PlayerPreferences
 import `is`.xyz.mpv.MPVLib
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.update
 import tachiyomi.i18n.aniyomi.AYMR
 import tachiyomi.presentation.core.i18n.pluralStringResource
 import tachiyomi.presentation.core.util.collectAsState
-import uy.kohesive.injekt.Injekt
-import uy.kohesive.injekt.api.get
 
 @Composable
 fun GestureHandler(
@@ -79,14 +74,13 @@ fun GestureHandler(
     interactionSource: MutableInteractionSource,
     modifier: Modifier = Modifier,
 ) {
-    val playerPreferences = remember { Injekt.get<PlayerPreferences>() }
-    val gesturePreferences = remember { Injekt.get<GesturePreferences>() }
-    val audioPreferences = remember { Injekt.get<AudioPreferences>() }
+    val sessionPreferences = LocalPlayerSessionPreferences.current
+    val playerPreferences = sessionPreferences.player
+    val gesturePreferences = sessionPreferences.gesture
+    val audioPreferences = sessionPreferences.audio
 
     val panelShown by viewModel.panelShown.collectAsState()
     val allowGesturesInPanels by playerPreferences.allowGestures().collectAsState()
-    val duration by viewModel.duration.collectAsState()
-    val position by viewModel.pos.collectAsState()
     val controlsShown by viewModel.controlsShown.collectAsState()
     val areControlsLocked by viewModel.areControlsLocked.collectAsState()
     val seekAmount by viewModel.doubleTapSeekAmount.collectAsState()
@@ -178,41 +172,52 @@ fun GestureHandler(
                     },
                 )
             }
-            .pointerInput(areControlsLocked) {
+            .pointerInput(areControlsLocked, seekGesture, preciseSeeking, showSeekbar) {
                 if (!seekGesture || areControlsLocked) return@pointerInput
-                var startingPosition = position.toInt()
+                var startingPosition = 0
                 var startingX = 0f
-                var wasPlayerAlreadyPause = false
-                detectHorizontalDragGestures(
-                    onDragStart = {
-                        startingPosition = position.toInt()
-                        startingX = it.x
-                        wasPlayerAlreadyPause = viewModel.paused.value
-                        viewModel.updateIsSeeking(true)
-                    },
-                    onDragEnd = {
-                        viewModel.updatePlayBackPos(viewModel.seekPosition.value)
-                        viewModel.updateIsSeeking(false)
-                        viewModel.seekTo(viewModel.seekPosition.value.coerceIn(0f, duration).toInt(), preciseSeeking)
-                        viewModel.gestureSeekAmount.update { null }
-                        viewModel.hideSeekBar()
-                        if (!wasPlayerAlreadyPause) viewModel.unpause()
-                    },
-                ) { change, dragAmount ->
-                    if (position <= 0f && dragAmount < 0) return@detectHorizontalDragGestures
-                    if (position >= duration && dragAmount > 0) return@detectHorizontalDragGestures
-                    calculateNewHorizontalGestureValue(startingPosition, startingX, change.position.x, 0.15f).let {
-                        viewModel.gestureSeekAmount.update { _ ->
-                            Pair(
-                                startingPosition,
-                                (it - startingPosition)
-                                    .coerceIn(0 - startingPosition, (duration - startingPosition).toInt()),
-                            )
-                        }
-                        viewModel.updateSeekPos(it.toFloat().coerceIn(0f, duration))
+                var wasPlayerAlreadyPaused = false
+                var dragging = false
+                fun clearSeekGesture() {
+                    dragging = false
+                    viewModel.updateIsSeeking(false)
+                    viewModel.gestureSeekAmount.value = null
+                    viewModel.hideSeekBar()
+                }
+                try {
+                    detectHorizontalDragGestures(
+                        onDragStart = {
+                            dragging = true
+                            startingPosition = viewModel.pos.value.toInt()
+                            startingX = it.x
+                            wasPlayerAlreadyPaused = viewModel.paused.value
+                            viewModel.updateSeekPos(startingPosition.toFloat())
+                            viewModel.updateIsSeeking(true)
+                        },
+                        onDragEnd = {
+                            viewModel.finishSeek(preciseSeeking)
+                            clearSeekGesture()
+                            if (!wasPlayerAlreadyPaused) viewModel.unpause()
+                        },
+                        onDragCancel = { clearSeekGesture() },
+                    ) { change, dragAmount ->
+                        val position = viewModel.pos.value
+                        val duration = viewModel.duration.value
+                        if (duration <= 0f) return@detectHorizontalDragGestures
+                        if (position <= 0f && dragAmount < 0) return@detectHorizontalDragGestures
+                        if (position >= duration && dragAmount > 0) return@detectHorizontalDragGestures
+                        val target = calculateNewHorizontalGestureValue(
+                            startingPosition,
+                            startingX,
+                            change.position.x,
+                            0.15f,
+                        ).toFloat().coerceIn(0f, duration)
+                        viewModel.gestureSeekAmount.value = startingPosition to (target.toInt() - startingPosition)
+                        viewModel.updateSeekPos(target)
+                        if (showSeekbar) viewModel.showSeekBar()
                     }
-
-                    if (showSeekbar) viewModel.showSeekBar()
+                } finally {
+                    if (dragging) clearSeekGesture()
                 }
             }
             .pointerInput(areControlsLocked) {
