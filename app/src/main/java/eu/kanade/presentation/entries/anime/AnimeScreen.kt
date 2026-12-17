@@ -5,10 +5,11 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.asPaddingValues
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridScope
@@ -28,10 +30,14 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.outlined.Warning
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -60,11 +66,13 @@ import androidx.compose.ui.util.fastAny
 import androidx.compose.ui.util.fastMap
 import aniyomi.domain.anime.SeasonAnime
 import aniyomi.domain.anime.SeasonDisplayMode
+import aniyomi.domain.sync.causal.Stack
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import eu.kanade.domain.entries.anime.model.episodesFiltered
 import eu.kanade.domain.entries.anime.model.seasonsFiltered
 import eu.kanade.domain.ui.UiPreferences
+import eu.kanade.presentation.components.IncognitoPersistenceBanner
 import eu.kanade.presentation.components.relativeDateTimeText
 import eu.kanade.presentation.entries.DownloadAction
 import eu.kanade.presentation.entries.EntryScreenItem
@@ -80,8 +88,10 @@ import eu.kanade.presentation.entries.components.EntryBottomActionMenu
 import eu.kanade.presentation.entries.components.EntryToolbar
 import eu.kanade.presentation.entries.components.ItemHeader
 import eu.kanade.presentation.entries.components.MissingItemCountListItem
+import eu.kanade.presentation.entries.components.MissingSourceExtension
 import eu.kanade.presentation.entries.components.ShowAllItemsButton
 import eu.kanade.presentation.entries.components.SimilarTitlesRow
+import eu.kanade.presentation.entries.components.SyncConflictBanner
 import eu.kanade.presentation.entries.components.collapsedTo
 import eu.kanade.presentation.util.formatEpisodeNumber
 import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
@@ -109,6 +119,7 @@ import tachiyomi.presentation.core.components.material.ExtendedFloatingActionBut
 import tachiyomi.presentation.core.components.material.PullRefresh
 import tachiyomi.presentation.core.components.material.Scaffold
 import tachiyomi.presentation.core.components.material.padding
+import tachiyomi.presentation.core.components.twoPanelEndPanelWidth
 import tachiyomi.presentation.core.i18n.stringResource
 import tachiyomi.presentation.core.util.shouldExpandFAB
 import tachiyomi.source.local.entries.anime.isLocal
@@ -123,6 +134,7 @@ fun AnimeScreen(
     snackbarHostState: SnackbarHostState,
     nextUpdate: Instant?,
     isTabletUi: Boolean,
+    isIncognito: Boolean = false,
     episodeSwipeStartAction: LibraryPreferences.EpisodeSwipeAction,
     episodeSwipeEndAction: LibraryPreferences.EpisodeSwipeAction,
     showNextEpisodeAirTime: Boolean,
@@ -158,6 +170,8 @@ fun AnimeScreen(
     onEditCategoryClicked: (() -> Unit)?,
     onEditFetchIntervalClicked: (() -> Unit)?,
     onMigrateClicked: (() -> Unit)?,
+    onResolveClicked: (() -> Unit)?,
+    onResetClicked: (() -> Unit)?,
     changeAnimeSkipIntro: (() -> Unit)?,
 
     // For bottom action menu
@@ -178,6 +192,9 @@ fun AnimeScreen(
     // Season clicked
     onSeasonClicked: (SeasonAnime) -> Unit,
     onContinueWatchingClicked: ((SeasonAnime) -> Unit)?,
+    hasSeasonConflict: Boolean = false,
+    seasonConflictCount: Int = 0,
+    onResolveSeasonConflicts: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val onCopyTagToClipboard: (tag: String) -> Unit = {
@@ -196,6 +213,7 @@ fun AnimeScreen(
             state = state,
             snackbarHostState = snackbarHostState,
             nextUpdate = nextUpdate,
+            isIncognito = isIncognito,
             episodeSwipeStartAction = episodeSwipeStartAction,
             episodeSwipeEndAction = episodeSwipeEndAction,
             showNextEpisodeAirTime = showNextEpisodeAirTime,
@@ -223,6 +241,8 @@ fun AnimeScreen(
             onEditCategoryClicked = onEditCategoryClicked,
             onEditIntervalClicked = onEditFetchIntervalClicked,
             onMigrateClicked = onMigrateClicked,
+            onResolveClicked = onResolveClicked,
+            onResetClicked = onResetClicked,
             changeAnimeSkipIntro = changeAnimeSkipIntro,
             onMultiBookmarkClicked = onMultiBookmarkClicked,
             onMultiFillermarkClicked = onMultiFillermarkClicked,
@@ -236,12 +256,16 @@ fun AnimeScreen(
             onSettingsClicked = onSettingsClicked,
             onSeasonClicked = onSeasonClicked,
             onClickContinueWatching = onContinueWatchingClicked,
+            hasSeasonConflict = hasSeasonConflict,
+            seasonConflictCount = seasonConflictCount,
+            onResolveSeasonConflicts = onResolveSeasonConflicts,
         )
     } else {
         AnimeScreenLargeImpl(
             state = state,
             snackbarHostState = snackbarHostState,
             nextUpdate = nextUpdate,
+            isIncognito = isIncognito,
             episodeSwipeStartAction = episodeSwipeStartAction,
             episodeSwipeEndAction = episodeSwipeEndAction,
             showNextEpisodeAirTime = showNextEpisodeAirTime,
@@ -270,6 +294,8 @@ fun AnimeScreen(
             onEditIntervalClicked = onEditFetchIntervalClicked,
             changeAnimeSkipIntro = changeAnimeSkipIntro,
             onMigrateClicked = onMigrateClicked,
+            onResolveClicked = onResolveClicked,
+            onResetClicked = onResetClicked,
             onMultiBookmarkClicked = onMultiBookmarkClicked,
             onMultiFillermarkClicked = onMultiFillermarkClicked,
             onMultiMarkAsSeenClicked = onMultiMarkAsSeenClicked,
@@ -282,6 +308,9 @@ fun AnimeScreen(
             onSettingsClicked = onSettingsClicked,
             onSeasonClicked = onSeasonClicked,
             onClickContinueWatching = onContinueWatchingClicked,
+            hasSeasonConflict = hasSeasonConflict,
+            seasonConflictCount = seasonConflictCount,
+            onResolveSeasonConflicts = onResolveSeasonConflicts,
         )
     }
 }
@@ -292,6 +321,7 @@ private fun AnimeScreenSmallImpl(
     state: AnimeScreenModel.State.Success,
     snackbarHostState: SnackbarHostState,
     nextUpdate: Instant?,
+    isIncognito: Boolean,
     episodeSwipeStartAction: LibraryPreferences.EpisodeSwipeAction,
     episodeSwipeEndAction: LibraryPreferences.EpisodeSwipeAction,
     showNextEpisodeAirTime: Boolean,
@@ -328,6 +358,8 @@ private fun AnimeScreenSmallImpl(
     onEditCategoryClicked: (() -> Unit)?,
     onEditIntervalClicked: (() -> Unit)?,
     onMigrateClicked: (() -> Unit)?,
+    onResolveClicked: (() -> Unit)?,
+    onResetClicked: (() -> Unit)?,
     changeAnimeSkipIntro: (() -> Unit)?,
     onSettingsClicked: (() -> Unit)?,
 
@@ -349,6 +381,9 @@ private fun AnimeScreenSmallImpl(
     // Season clicked
     onSeasonClicked: (SeasonAnime) -> Unit,
     onClickContinueWatching: ((SeasonAnime) -> Unit)?,
+    hasSeasonConflict: Boolean = false,
+    seasonConflictCount: Int = 0,
+    onResolveSeasonConflicts: (() -> Unit)? = null,
 ) {
     val density = LocalDensity.current
     val offsetGridPaddingPx = with(density) { GRID_PADDING.roundToPx() }
@@ -429,6 +464,8 @@ private fun AnimeScreenSmallImpl(
                     onClickEditCategory = onEditCategoryClicked,
                     onClickRefresh = onRefresh,
                     onClickMigrate = onMigrateClicked,
+                    onClickResolve = onResolveClicked,
+                    onClickReset = onResetClicked,
                     onClickSettings = onSettingsClicked,
                     changeAnimeSkipIntro = changeAnimeSkipIntro,
                     actionModeCounter = selectedEpisodeCount,
@@ -460,8 +497,8 @@ private fun AnimeScreenSmallImpl(
             },
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
             floatingActionButton = {
-                val isFABVisible = remember(episodes) {
-                    episodes.fastAny { !it.episode.seen } && !isAnySelected
+                val isFABVisible = remember(episodes, state.continueTargetAvailable, isAnySelected) {
+                    (state.continueTargetAvailable ?: episodes.fastAny { !it.episode.seen }) && !isAnySelected
                 }
                 AnimatedVisibility(
                     visible = isFABVisible,
@@ -470,8 +507,8 @@ private fun AnimeScreenSmallImpl(
                 ) {
                     ExtendedFloatingActionButton(
                         text = {
-                            val isWatching = remember(state.episodes) {
-                                state.episodes.fastAny { it.episode.seen }
+                            val isWatching = remember(state.episodes, state.continueTargetAvailable) {
+                                state.continueTargetAvailable == true || state.episodes.fastAny { it.episode.seen }
                             }
                             Text(
                                 text = stringResource(
@@ -522,7 +559,7 @@ private fun AnimeScreenSmallImpl(
                             appBarPadding = topPadding,
                             anime = state.anime,
                             sourceName = remember { state.source.getNameForAnimeInfo() },
-                            isStubSource = remember { state.source is StubAnimeSource },
+                            isStubSource = state.source is StubAnimeSource,
                             onCoverClick = onCoverClicked,
                             doSearch = onSearch,
                             modifier = Modifier.ignorePadding(offsetGridPaddingPx),
@@ -554,6 +591,9 @@ private fun AnimeScreenSmallImpl(
                         contentType = EntryScreenItem.DESCRIPTION_WITH_TAG,
                         span = { GridItemSpan(maxLineSpan) },
                     ) {
+                        if (state.source is StubAnimeSource) {
+                            MissingSourceExtension(Stack.ANIME, state.anime.source)
+                        }
                         ExpandableAnimeDescription(
                             defaultExpandState = state.isFromSource,
                             description = state.anime.description,
@@ -562,6 +602,46 @@ private fun AnimeScreenSmallImpl(
                             onCopyTagToClipboard = onCopyTagToClipboard,
                             modifier = Modifier.ignorePadding(offsetGridPaddingPx),
                         )
+                    }
+
+                    if (isIncognito) {
+                        item(
+                            key = "incognito_persistence_banner",
+                            contentType = "incognito_persistence_banner",
+                            span = { GridItemSpan(maxLineSpan) },
+                        ) {
+                            IncognitoPersistenceBanner(
+                                modifier = Modifier.ignorePadding(offsetGridPaddingPx),
+                            )
+                        }
+                    }
+
+                    if ((state.hasSyncConflict || state.hasMembershipConflict) && onResolveClicked != null) {
+                        item(
+                            key = "sync_conflict_banner",
+                            contentType = "sync_conflict_banner",
+                            span = { GridItemSpan(maxLineSpan) },
+                        ) {
+                            SyncConflictBanner(
+                                onResolveClicked = onResolveClicked,
+                                modifier = Modifier.ignorePadding(offsetGridPaddingPx),
+                                isIncognito = isIncognito,
+                            )
+                        }
+                    }
+
+                    if (hasSeasonConflict && onResolveSeasonConflicts != null) {
+                        item(
+                            key = "season_conflict_banner",
+                            contentType = "season_conflict_banner",
+                            span = { GridItemSpan(maxLineSpan) },
+                        ) {
+                            SeasonConflictBanner(
+                                conflictCount = seasonConflictCount,
+                                onResolveClicked = onResolveSeasonConflicts,
+                                modifier = Modifier.ignorePadding(offsetGridPaddingPx),
+                            )
+                        }
                     }
 
                     item(
@@ -690,6 +770,7 @@ fun AnimeScreenLargeImpl(
     state: AnimeScreenModel.State.Success,
     snackbarHostState: SnackbarHostState,
     nextUpdate: Instant?,
+    isIncognito: Boolean,
     episodeSwipeStartAction: LibraryPreferences.EpisodeSwipeAction,
     episodeSwipeEndAction: LibraryPreferences.EpisodeSwipeAction,
     showNextEpisodeAirTime: Boolean,
@@ -726,6 +807,8 @@ fun AnimeScreenLargeImpl(
     onEditCategoryClicked: (() -> Unit)?,
     onEditIntervalClicked: (() -> Unit)?,
     onMigrateClicked: (() -> Unit)?,
+    onResolveClicked: (() -> Unit)?,
+    onResetClicked: (() -> Unit)?,
     changeAnimeSkipIntro: (() -> Unit)?,
     onSettingsClicked: (() -> Unit)?,
 
@@ -747,6 +830,9 @@ fun AnimeScreenLargeImpl(
     // Season clicked
     onSeasonClicked: (SeasonAnime) -> Unit,
     onClickContinueWatching: ((SeasonAnime) -> Unit)?,
+    hasSeasonConflict: Boolean = false,
+    seasonConflictCount: Int = 0,
+    onResolveSeasonConflicts: (() -> Unit)? = null,
 ) {
     val layoutDirection = LocalLayoutDirection.current
     val density = LocalDensity.current
@@ -816,6 +902,8 @@ fun AnimeScreenLargeImpl(
                     onClickEditCategory = onEditCategoryClicked,
                     onClickRefresh = onRefresh,
                     onClickMigrate = onMigrateClicked,
+                    onClickResolve = onResolveClicked,
+                    onClickReset = onResetClicked,
                     onCancelActionMode = { onAllEpisodeSelected(false) },
                     onClickSettings = onSettingsClicked,
                     changeAnimeSkipIntro = changeAnimeSkipIntro,
@@ -828,13 +916,18 @@ fun AnimeScreenLargeImpl(
                 )
             },
             bottomBar = {
-                Box(
+                BoxWithConstraints(
                     modifier = Modifier.fillMaxWidth(),
                     contentAlignment = Alignment.BottomEnd,
                 ) {
                     val selectedEpisodes = remember(episodes) {
                         episodes.filter { it.selected }
                     }
+                    val barWidth = twoPanelEndPanelWidth(
+                        totalWidth = maxWidth,
+                        startPadding = insetPadding.calculateStartPadding(layoutDirection),
+                        endPadding = insetPadding.calculateEndPadding(layoutDirection),
+                    )
                     SharedAnimeBottomActionMenu(
                         selected = selectedEpisodes,
                         onEpisodeClicked = onEpisodeClicked,
@@ -844,15 +937,16 @@ fun AnimeScreenLargeImpl(
                         onMarkPreviousAsSeenClicked = onMarkPreviousAsSeenClicked,
                         onDownloadEpisode = onDownloadEpisode,
                         onMultiDeleteClicked = onMultiDeleteClicked,
-                        fillFraction = 0.5f,
+                        fillFraction = 1f,
                         alwaysUseExternalPlayer = alwaysUseExternalPlayer,
+                        modifier = Modifier.width(barWidth),
                     )
                 }
             },
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
             floatingActionButton = {
-                val isFABVisible = remember(episodes) {
-                    episodes.fastAny { !it.episode.seen } && !isAnySelected
+                val isFABVisible = remember(episodes, state.continueTargetAvailable, isAnySelected) {
+                    (state.continueTargetAvailable ?: episodes.fastAny { !it.episode.seen }) && !isAnySelected
                 }
                 AnimatedVisibility(
                     visible = isFABVisible,
@@ -861,8 +955,8 @@ fun AnimeScreenLargeImpl(
                 ) {
                     ExtendedFloatingActionButton(
                         text = {
-                            val isWatching = remember(state.episodes) {
-                                state.episodes.fastAny { it.episode.seen }
+                            val isWatching = remember(state.episodes, state.continueTargetAvailable) {
+                                state.continueTargetAvailable == true || state.episodes.fastAny { it.episode.seen }
                             }
                             Text(
                                 text = stringResource(
@@ -903,7 +997,7 @@ fun AnimeScreenLargeImpl(
                                 appBarPadding = contentPadding.calculateTopPadding(),
                                 anime = state.anime,
                                 sourceName = remember { state.source.getNameForAnimeInfo() },
-                                isStubSource = remember { state.source is StubAnimeSource },
+                                isStubSource = state.source is StubAnimeSource,
                                 onCoverClick = onCoverClicked,
                                 doSearch = onSearch,
                             )
@@ -919,6 +1013,9 @@ fun AnimeScreenLargeImpl(
                                 onEditIntervalClicked = onEditIntervalClicked,
                                 onEditCategory = onEditCategoryClicked,
                             )
+                            if (state.source is StubAnimeSource) {
+                                MissingSourceExtension(Stack.ANIME, state.anime.source)
+                            }
                             ExpandableAnimeDescription(
                                 defaultExpandState = true,
                                 description = state.anime.description,
@@ -948,6 +1045,46 @@ fun AnimeScreenLargeImpl(
                                 bottom = contentPadding.calculateBottomPadding(),
                             ),
                         ) {
+                            if (isIncognito) {
+                                item(
+                                    key = "incognito_persistence_banner",
+                                    contentType = "incognito_persistence_banner",
+                                    span = { GridItemSpan(maxLineSpan) },
+                                ) {
+                                    IncognitoPersistenceBanner(
+                                        modifier = Modifier.ignorePadding(offsetGridPaddingPx),
+                                    )
+                                }
+                            }
+
+                            if ((state.hasSyncConflict || state.hasMembershipConflict) && onResolveClicked != null) {
+                                item(
+                                    key = "sync_conflict_banner",
+                                    contentType = "sync_conflict_banner",
+                                    span = { GridItemSpan(maxLineSpan) },
+                                ) {
+                                    SyncConflictBanner(
+                                        onResolveClicked = onResolveClicked,
+                                        modifier = Modifier.ignorePadding(offsetGridPaddingPx),
+                                        isIncognito = isIncognito,
+                                    )
+                                }
+                            }
+
+                            if (hasSeasonConflict && onResolveSeasonConflicts != null) {
+                                item(
+                                    key = "season_conflict_banner",
+                                    contentType = "season_conflict_banner",
+                                    span = { GridItemSpan(maxLineSpan) },
+                                ) {
+                                    SeasonConflictBanner(
+                                        conflictCount = seasonConflictCount,
+                                        onResolveClicked = onResolveSeasonConflicts,
+                                        modifier = Modifier.ignorePadding(offsetGridPaddingPx),
+                                    )
+                                }
+                            }
+
                             item(
                                 key = EntryScreenItem.ITEM_HEADER,
                                 contentType = EntryScreenItem.ITEM_HEADER,
@@ -1049,6 +1186,51 @@ fun AnimeScreenLargeImpl(
                         }
                     },
                 )
+            }
+        }
+    }
+}
+
+@Composable
+fun SeasonConflictBanner(
+    conflictCount: Int,
+    onResolveClicked: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier
+            .padding(horizontal = 16.dp, vertical = 8.dp)
+            .fillMaxWidth(),
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.errorContainer,
+        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Warning,
+                    contentDescription = null,
+                )
+                Text(
+                    text = if (conflictCount <= 1) {
+                        stringResource(AYMR.strings.sync_season_conflicts_banner_one)
+                    } else {
+                        stringResource(AYMR.strings.sync_season_conflicts_banner_other, conflictCount)
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+            Button(
+                modifier = Modifier.align(Alignment.End),
+                onClick = onResolveClicked,
+            ) {
+                Text(text = stringResource(AYMR.strings.sync_conflicts_resolve_button))
             }
         }
     }

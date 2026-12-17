@@ -31,6 +31,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberCoroutineScope
@@ -48,6 +49,7 @@ import cafe.adriel.voyager.core.model.ScreenModel
 import cafe.adriel.voyager.core.model.rememberScreenModel
 import cafe.adriel.voyager.core.model.screenModelScope
 import cafe.adriel.voyager.core.screen.Screen
+import eu.kanade.domain.sync.PublicListAction
 import eu.kanade.presentation.components.TabbedDialogPaddings
 import eu.kanade.tachiyomi.animesource.AnimeSource
 import eu.kanade.tachiyomi.animesource.model.Hoster
@@ -65,6 +67,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import logcat.LogPriority
@@ -93,15 +96,25 @@ class EpisodeOptionsDialogScreen(
     private val episodeId: Long,
     private val animeId: Long,
     private val sourceId: Long,
+    private val requiresPublicAction: Boolean = false,
+    @Transient private val publicAction: PublicListAction? = null,
 ) : Screen {
+    private fun current() = !requiresPublicAction || publicAction?.isCurrent == true
+    private suspend fun permitted() = !requiresPublicAction || publicAction?.validate() == true
 
     @Composable
     override fun Content() {
+        val valid = (publicAction?.context?.updates ?: flowOf(0L)).collectAsState(initial = 0L).value.let { current() }
+        if (!valid) {
+            LaunchedEffect(Unit) { onDismissDialog() }
+            return
+        }
         val sm = rememberScreenModel {
             EpisodeOptionsDialogScreenModel(
                 episodeId = episodeId,
                 animeId = animeId,
                 sourceId = sourceId,
+                permitted = ::permitted,
             )
         }
 
@@ -127,6 +140,8 @@ class EpisodeOptionsDialogScreen(
             onClickHoster = sm::onClickHoster,
             onClickVideo = sm::onClickVideo,
             getHosterList = sm::getHosterList,
+            permitted = ::permitted,
+            current = ::current,
         )
     }
 
@@ -139,6 +154,7 @@ class EpisodeOptionsDialogScreenModel(
     episodeId: Long,
     animeId: Long,
     sourceId: Long,
+    private val permitted: suspend () -> Boolean = { true },
 ) : ScreenModel {
     private val sourceManager: AnimeSourceManager = Injekt.get()
 
@@ -169,9 +185,11 @@ class EpisodeOptionsDialogScreenModel(
         val hasFoundPreferredVideo = AtomicBoolean(false)
 
         screenModelScope.launchIO {
+            if (!permitted()) return@launchIO
             val episode = Injekt.get<GetEpisode>().await(episodeId)!!
             val anime = Injekt.get<GetAnime>().await(animeId)!!
             val source = sourceManager.getOrStub(sourceId)
+            if (!permitted()) return@launchIO
 
             _episode.update { _ -> episode }
             _anime.update { _ -> anime }
@@ -179,12 +197,14 @@ class EpisodeOptionsDialogScreenModel(
 
             val hosterListResult = withIOContext {
                 try {
+                    check(permitted()) { "Secondary action expired" }
                     Result.success(EpisodeLoader.getHosters(episode, anime, source))
                 } catch (e: Exception) {
                     Result.failure(e)
                 }
             }
 
+            if (!permitted()) return@launchIO
             if (hosterListResult.isFailure) {
                 _hosterState.update { _ -> Result.failure(hosterListResult.exceptionOrNull()!!) }
                 return@launchIO
@@ -214,6 +234,7 @@ class EpisodeOptionsDialogScreenModel(
             try {
                 hosterList.mapIndexed { hosterIdx, hoster ->
                     async {
+                        if (!permitted()) return@async
                         val hosterState = EpisodeLoader.loadHosterVideos(source, hoster)
 
                         _hosterState.updateAt(hosterIdx, hosterState)
@@ -258,6 +279,7 @@ class EpisodeOptionsDialogScreenModel(
     }
 
     private suspend fun loadVideo(source: AnimeSource, video: Video, hosterIndex: Int, videoIndex: Int): Boolean {
+        if (!permitted()) return false
         val selectedHosterState = (_hosterState.value!!.getOrThrow()[hosterIndex] as? HosterState.Ready) ?: return false
 
         val oldSelectedIndex = _selectedHosterVideoIndex.value
@@ -274,6 +296,7 @@ class EpisodeOptionsDialogScreenModel(
             video
         }
 
+        if (!permitted()) return false
         if (resolvedVideo == null || resolvedVideo.videoUrl.isEmpty()) {
             if (currentVideo.value == null) {
                 _hosterState.updateAt(
@@ -345,6 +368,7 @@ class EpisodeOptionsDialogScreenModel(
                 _hosterState.updateAt(hosterIndex, HosterState.Loading(hosterName))
 
                 screenModelScope.launchIO {
+                    if (!permitted()) return@launchIO
                     val newHosterState = EpisodeLoader.loadHosterVideos(
                         _source.value!!,
                         _hosterList.value[hosterIndex],
@@ -405,6 +429,8 @@ fun EpisodeOptionsDialog(
     onClickHoster: (Int) -> Unit,
     onClickVideo: (Int, Int) -> Unit,
     getHosterList: () -> List<Hoster>?,
+    permitted: suspend () -> Boolean = { true },
+    current: () -> Boolean = { true },
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -460,6 +486,8 @@ fun EpisodeOptionsDialog(
                     onClickHoster = onClickHoster,
                     onClickVideo = onClickVideo,
                     getHosterList = getHosterList,
+                    permitted = permitted,
+                    current = current,
                 )
             } else {
                 onError()
@@ -482,6 +510,8 @@ private fun VideoList(
     onClickHoster: (Int) -> Unit,
     onClickVideo: (Int, Int) -> Unit,
     getHosterList: () -> List<Hoster>?,
+    permitted: suspend () -> Boolean = { true },
+    current: () -> Boolean = { true },
 ) {
     val downloadManager = Injekt.get<AnimeDownloadManager>()
     val clipboardManager = LocalClipboardManager.current
@@ -503,36 +533,47 @@ private fun VideoList(
                     showDropdownArrow = true,
                 )
 
-                val downloadEpisode: (Boolean) -> Unit = {
-                    downloadManager.downloadEpisodes(
-                        anime,
-                        listOf(episode),
-                        true,
-                        it,
-                        currentVideo,
-                    )
+                val downloadEpisode: (Boolean) -> Unit = { external ->
+                    scope.launch {
+                        if (!permitted()) return@launch
+                        downloadManager.downloadEpisodes(
+                            anime,
+                            listOf(episode),
+                            true,
+                            external,
+                            currentVideo,
+                            isCurrent = current,
+                        )
+                    }
                 }
 
                 QualityOptions(
                     onDownloadClicked = { downloadEpisode(useExternalDownloader) },
                     onExtDownloadClicked = { downloadEpisode(!useExternalDownloader) },
                     onCopyClicked = {
-                        clipboardManager.setText(AnnotatedString(currentVideo.videoUrl))
-                        scope.launch { context.toast(copiedString) }
+                        scope.launch {
+                            if (!permitted()) return@launch
+                            clipboardManager.setText(AnnotatedString(currentVideo.videoUrl))
+                            context.toast(copiedString)
+                        }
                     },
                     onExtPlayerClicked = {
                         scope.launch {
+                            if (!permitted()) return@launch
                             MainActivity.startPlayerActivity(
                                 context,
                                 anime.id,
                                 episode.id,
                                 true,
                                 currentVideo,
+                                isCurrent = current,
+                                sourceId = anime.source,
                             )
                         }
                     },
                     onIntPlayerClicked = {
                         scope.launch {
+                            if (!permitted()) return@launch
                             MainActivity.startPlayerActivity(
                                 context,
                                 anime.id,
@@ -542,6 +583,8 @@ private fun VideoList(
                                 selectedHosterVideoIndex.first,
                                 selectedHosterVideoIndex.second,
                                 getHosterList(),
+                                isCurrent = current,
+                                sourceId = anime.source,
                             )
                         }
                     },

@@ -38,6 +38,7 @@ fun DuplicateMangaDialog(
     onOpenManga: () -> Unit,
     onMigrate: () -> Unit,
     modifier: Modifier = Modifier,
+    dismissOnAction: Boolean = true,
 ) {
     val minHeight = LocalPreferenceMinHeight.current
 
@@ -70,7 +71,7 @@ fun DuplicateMangaDialog(
                 title = stringResource(AYMR.strings.action_show_manga),
                 icon = Icons.Outlined.Book,
                 onPreferenceClick = {
-                    onDismissRequest()
+                    if (dismissOnAction) onDismissRequest()
                     onOpenManga()
                 },
             )
@@ -81,7 +82,7 @@ fun DuplicateMangaDialog(
                 title = stringResource(MR.strings.action_migrate_duplicate),
                 icon = Icons.Outlined.SwapVert,
                 onPreferenceClick = {
-                    onDismissRequest()
+                    if (dismissOnAction) onDismissRequest()
                     onMigrate()
                 },
             )
@@ -92,7 +93,7 @@ fun DuplicateMangaDialog(
                 title = stringResource(MR.strings.action_add_anyway),
                 icon = Icons.Outlined.Add,
                 onPreferenceClick = {
-                    onDismissRequest()
+                    if (dismissOnAction) onDismissRequest()
                     onConfirm()
                 },
             )

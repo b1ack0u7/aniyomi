@@ -9,6 +9,7 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.surfaceColorAtElevation
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -27,6 +28,8 @@ import tachiyomi.i18n.aniyomi.AYMR
 import tachiyomi.presentation.core.i18n.stringResource
 import tachiyomi.presentation.core.theme.active
 
+val LocalEntryPrivateReset = compositionLocalOf { false }
+
 @Composable
 fun EntryToolbar(
     title: String,
@@ -38,6 +41,8 @@ fun EntryToolbar(
     onClickEditCategory: (() -> Unit)?,
     onClickRefresh: () -> Unit,
     onClickMigrate: (() -> Unit)?,
+    onClickResolve: (() -> Unit)?,
+    onClickReset: (() -> Unit)?,
     onClickSettings: (() -> Unit)?,
     // Anime only
     changeAnimeSkipIntro: (() -> Unit)?,
@@ -50,6 +55,7 @@ fun EntryToolbar(
     backgroundAlphaProvider: () -> Float,
     isManga: Boolean,
     modifier: Modifier = Modifier,
+    isPrivateReset: Boolean = LocalEntryPrivateReset.current,
 ) {
     val isActionMode = actionModeCounter > 0
     AppBar(
@@ -134,6 +140,28 @@ fun EntryToolbar(
                             AppBar.OverflowAction(
                                 title = stringResource(MR.strings.action_edit_categories),
                                 onClick = onClickEditCategory,
+                            ),
+                        )
+                    }
+                    if (onClickResolve != null) {
+                        add(
+                            AppBar.OverflowAction(
+                                title = stringResource(AYMR.strings.sync_content_resolve),
+                                onClick = onClickResolve,
+                            ),
+                        )
+                    }
+                    if (onClickReset != null) {
+                        add(
+                            AppBar.OverflowAction(
+                                title = stringResource(
+                                    if (isPrivateReset) {
+                                        AYMR.strings.sync_entry_start_private_cycle
+                                    } else {
+                                        AYMR.strings.sync_content_reset
+                                    },
+                                ),
+                                onClick = onClickReset,
                             ),
                         )
                     }
