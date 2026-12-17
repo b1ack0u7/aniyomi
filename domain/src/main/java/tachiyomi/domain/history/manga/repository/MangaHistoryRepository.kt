@@ -4,6 +4,7 @@ import kotlinx.coroutines.flow.Flow
 import tachiyomi.domain.history.manga.model.MangaHistory
 import tachiyomi.domain.history.manga.model.MangaHistoryUpdate
 import tachiyomi.domain.history.manga.model.MangaHistoryWithRelations
+import tachiyomi.domain.history.model.HistoryEntryIdentity
 
 interface MangaHistoryRepository {
 
@@ -20,6 +21,15 @@ interface MangaHistoryRepository {
     suspend fun resetHistoryByMangaId(mangaId: Long)
 
     suspend fun deleteHistoryByMangaId(mangaId: Long)
+
+    suspend fun clearLegacyHistory(
+        editionId: Long?,
+        historyId: Long?,
+        itemId: Long?,
+        deleteRows: Boolean,
+        expectedIdentity: HistoryEntryIdentity? = null,
+        isCurrent: () -> Boolean,
+    ): Boolean
 
     suspend fun deleteAllMangaHistory(): Boolean
 

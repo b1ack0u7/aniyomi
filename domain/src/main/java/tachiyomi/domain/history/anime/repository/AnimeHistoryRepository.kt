@@ -4,6 +4,7 @@ import kotlinx.coroutines.flow.Flow
 import tachiyomi.domain.history.anime.model.AnimeHistory
 import tachiyomi.domain.history.anime.model.AnimeHistoryUpdate
 import tachiyomi.domain.history.anime.model.AnimeHistoryWithRelations
+import tachiyomi.domain.history.model.HistoryEntryIdentity
 
 interface AnimeHistoryRepository {
 
@@ -18,6 +19,15 @@ interface AnimeHistoryRepository {
     suspend fun resetHistoryByAnimeId(animeId: Long)
 
     suspend fun deleteHistoryByAnimeId(animeId: Long)
+
+    suspend fun clearLegacyHistory(
+        editionId: Long?,
+        historyId: Long?,
+        itemId: Long?,
+        deleteRows: Boolean,
+        expectedIdentity: HistoryEntryIdentity? = null,
+        isCurrent: () -> Boolean,
+    ): Boolean
 
     suspend fun deleteAllAnimeHistory(): Boolean
 
