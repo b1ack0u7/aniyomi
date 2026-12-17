@@ -168,6 +168,8 @@ fun CategoryDeleteDialog(
     onDismissRequest: () -> Unit,
     onDelete: () -> Unit,
     category: String,
+    preview: aniyomi.domain.sync.causal.AssociationCategory? = null,
+    localReferences: List<String> = emptyList(),
 ) {
     AlertDialog(
         onDismissRequest = onDismissRequest,
@@ -188,7 +190,15 @@ fun CategoryDeleteDialog(
             Text(text = stringResource(MR.strings.delete_category))
         },
         text = {
-            Text(text = stringResource(MR.strings.delete_category_confirmation, category))
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text(text = stringResource(MR.strings.delete_category_confirmation, category))
+                CategoryLocalReferenceEffects(localReferences)
+                preview?.let { row ->
+                    Text(stringResource(MR.strings.sync_associate_row, row.name, row.order))
+                    if (row.hidden) Text(stringResource(MR.strings.sync_associate_hidden))
+                    CollapsibleCategoryMembers(row.members)
+                }
+            }
         },
     )
 }
@@ -199,14 +209,16 @@ fun ChangeCategoryDialog(
     onDismissRequest: () -> Unit,
     onEditCategories: () -> Unit,
     onConfirm: (List<Long>, List<Long>) -> Unit,
+    allowEmptySelection: Boolean = false,
+    dismissOnAction: Boolean = true,
 ) {
-    if (initialSelection.isEmpty()) {
+    if (initialSelection.isEmpty() && !allowEmptySelection) {
         AlertDialog(
             onDismissRequest = onDismissRequest,
             confirmButton = {
                 tachiyomi.presentation.core.components.material.TextButton(
                     onClick = {
-                        onDismissRequest()
+                        if (dismissOnAction) onDismissRequest()
                         onEditCategories()
                     },
                 ) {
@@ -228,7 +240,7 @@ fun ChangeCategoryDialog(
         confirmButton = {
             Row {
                 tachiyomi.presentation.core.components.material.TextButton(onClick = {
-                    onDismissRequest()
+                    if (dismissOnAction) onDismissRequest()
                     onEditCategories()
                 }) {
                     Text(text = stringResource(MR.strings.action_edit))
@@ -239,7 +251,7 @@ fun ChangeCategoryDialog(
                 }
                 tachiyomi.presentation.core.components.material.TextButton(
                     onClick = {
-                        onDismissRequest()
+                        if (dismissOnAction) onDismissRequest()
                         onConfirm(
                             selection
                                 .filter { it is CheckboxState.State.Checked || it is CheckboxState.TriState.Include }

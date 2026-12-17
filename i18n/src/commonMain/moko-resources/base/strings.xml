@@ -991,4 +991,23 @@
     <string name="pref_load_ahead_only_over_wifi">Preload full chapters only on Wi-Fi</string>
     <string name="pref_load_ahead_only_over_wifi_summary">On other networks, load only pages near the one being read</string>
     <string name="ext_load_error">Extension could not be loaded</string>
+    <string name="sync_associate_categories">Associate categories</string>
+    <string name="sync_associate_select">Select at least two categories that represent the same collection.</string>
+    <string name="sync_associate_preview">Review association</string>
+    <string name="sync_associate_consequences">Members will be combined in the retained category. Other rows remain local and empty, retaining their presentation and settings. Different names or shared order may require another decision.</string>
+    <string name="sync_associate_retained">Retained: %s</string>
+    <string name="sync_associate_row">%1$s · order %2$d</string>
+    <string name="sync_associate_hidden">Hidden on this device</string>
+    <string name="sync_associate_empty">No members</string>
+    <string name="sync_category_conflicts">Resolve category conflicts</string>
+    <string name="sync_category_conflict_select">Select a field to review its alternatives.</string>
+    <string name="sync_category_conflict_none">No category conflicts are available to resolve.</string>
+    <string name="sync_category_conflict_name">Name: %s</string>
+    <string name="sync_category_conflict_presence">Deletion: %s</string>
+    <string name="sync_category_conflict_order">Category order</string>
+    <string name="sync_category_order_empty">No explicit category order</string>
+    <string name="sync_category_keep">Keep category</string>
+    <string name="sync_category_delete">Delete category</string>
+    <string name="sync_category_delete_notice">Deleting removes its category memberships; titles and their progress remain. Local settings referencing it keep their values and require review after deletion.</string>
+    <string name="sync_category_conflict_unavailable">Some alternatives cannot be shown safely. Review category incorporation first.</string>
 </resources>

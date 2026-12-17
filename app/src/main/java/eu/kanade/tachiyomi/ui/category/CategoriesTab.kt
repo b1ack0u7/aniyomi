@@ -7,9 +7,11 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.platform.LocalContext
+import aniyomi.domain.sync.causal.Stack
 import cafe.adriel.voyager.core.model.rememberScreenModel
 import cafe.adriel.voyager.navigator.tab.LocalTabNavigator
 import cafe.adriel.voyager.navigator.tab.TabOptions
+import eu.kanade.domain.sync.showCategoryDecisionBlocked
 import eu.kanade.presentation.components.TabbedScreen
 import eu.kanade.presentation.util.Tab
 import eu.kanade.tachiyomi.R
@@ -26,8 +28,10 @@ import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.launch
 import tachiyomi.i18n.aniyomi.AYMR
 import tachiyomi.presentation.core.i18n.stringResource
+import java.util.concurrent.atomic.AtomicReference
 
 data object CategoriesTab : Tab {
 
@@ -43,18 +47,33 @@ data object CategoriesTab : Tab {
             )
         }
 
-    private val switchToMangaCategoryTabChannel = Channel<Unit>(1, BufferOverflow.DROP_OLDEST)
+    private val switchToCategoryTabChannel = Channel<Int>(1, BufferOverflow.DROP_OLDEST)
+    private val pendingOpenConflicts = AtomicReference<Stack?>(null)
+
+    fun showAnimeCategory() {
+        switchToCategoryTabChannel.trySend(0)
+    }
 
     fun showMangaCategory() {
-        switchToMangaCategoryTabChannel.trySend(Unit)
+        switchToCategoryTabChannel.trySend(1)
     }
+
+    fun openConflicts(stack: Stack) {
+        pendingOpenConflicts.set(stack)
+        switchToCategoryTabChannel.trySend(if (stack == Stack.MANGA) 1 else 0)
+    }
+
+    internal fun consumePendingOpenConflicts(stack: Stack): Boolean =
+        pendingOpenConflicts.compareAndSet(stack, null)
 
     @Composable
     override fun Content() {
         val context = LocalContext.current
 
-        val animeCategoryScreenModel = rememberScreenModel { AnimeCategoryScreenModel() }
-        val mangaCategoryScreenModel = rememberScreenModel { MangaCategoryScreenModel() }
+        val animeCategoryScreenModel =
+            rememberScreenModel { AnimeCategoryScreenModel(onDecisionBlocked = ::showCategoryDecisionBlocked) }
+        val mangaCategoryScreenModel =
+            rememberScreenModel { MangaCategoryScreenModel(onDecisionBlocked = ::showCategoryDecisionBlocked) }
 
         val tabs = persistentListOf(
             animeCategoryTab(),
@@ -69,8 +88,8 @@ data object CategoriesTab : Tab {
             state = state,
         )
         LaunchedEffect(Unit) {
-            switchToMangaCategoryTabChannel.receiveAsFlow()
-                .collectLatest { state.scrollToPage(1) }
+            switchToCategoryTabChannel.receiveAsFlow()
+                .collectLatest { page -> state.scrollToPage(page) }
         }
 
         LaunchedEffect(Unit) {
@@ -78,14 +97,18 @@ data object CategoriesTab : Tab {
         }
 
         LaunchedEffect(Unit) {
-            mangaCategoryScreenModel.events.collectLatest { event ->
-                if (event is MangaCategoryEvent.LocalizedMessage) {
-                    context.toast(event.stringRes)
+            launch {
+                mangaCategoryScreenModel.events.collectLatest { event ->
+                    if (event is MangaCategoryEvent.LocalizedMessage) {
+                        context.toast(event.stringRes)
+                    }
                 }
             }
-            animeCategoryScreenModel.events.collectLatest { event ->
-                if (event is AnimeCategoryEvent.LocalizedMessage) {
-                    context.toast(event.stringRes)
+            launch {
+                animeCategoryScreenModel.events.collectLatest { event ->
+                    if (event is AnimeCategoryEvent.LocalizedMessage) {
+                        context.toast(event.stringRes)
+                    }
                 }
             }
         }

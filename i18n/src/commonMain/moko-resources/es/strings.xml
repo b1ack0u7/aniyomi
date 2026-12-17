@@ -854,4 +854,23 @@
     <string name="pref_load_ahead_only_over_wifi">Precargar capítulos completos solo con Wi-Fi</string>
     <string name="pref_load_ahead_only_over_wifi_summary">En otras redes, cargar solo las páginas cercanas a la que estás leyendo</string>
     <string name="ext_load_error">No se pudo cargar la extensión</string>
+    <string name="sync_associate_categories">Asociar categorías</string>
+    <string name="sync_associate_select">Selecciona al menos dos categorías que representen la misma colección.</string>
+    <string name="sync_associate_preview">Revisar asociación</string>
+    <string name="sync_associate_consequences">Los títulos se reunirán en la categoría que se conserva. Las demás filas quedarán vacías en este dispositivo y conservarán su presentación y sus ajustes. Si los nombres o el orden compartido difieren, puede que debas tomar otra decisión.</string>
+    <string name="sync_associate_retained">Categoría que se conserva: %s</string>
+    <string name="sync_associate_row">%1$s · posición %2$d</string>
+    <string name="sync_associate_hidden">Oculta en este dispositivo</string>
+    <string name="sync_associate_empty">Sin títulos</string>
+    <string name="sync_category_conflicts">Resolver conflictos de categorías</string>
+    <string name="sync_category_conflict_select">Selecciona un campo para revisar sus alternativas.</string>
+    <string name="sync_category_conflict_none">No hay conflictos de categorías por resolver.</string>
+    <string name="sync_category_conflict_name">Nombre: %s</string>
+    <string name="sync_category_conflict_presence">Eliminación: %s</string>
+    <string name="sync_category_conflict_order">Orden de las categorías</string>
+    <string name="sync_category_order_empty">Sin orden explícito de categorías</string>
+    <string name="sync_category_keep">Conservar categoría</string>
+    <string name="sync_category_delete">Eliminar categoría</string>
+    <string name="sync_category_delete_notice">Al eliminar esta categoría se quitarán sus asignaciones. Se conservarán los títulos y su progreso. Los ajustes locales que usan esta categoría conservarán sus valores y tendrás que revisarlos.</string>
+    <string name="sync_category_conflict_unavailable">Algunas alternativas no se pueden mostrar con seguridad. Revisa primero la incorporación de las categorías.</string>
 </resources>
