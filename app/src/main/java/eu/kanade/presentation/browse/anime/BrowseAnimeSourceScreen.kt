@@ -16,6 +16,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.paging.LoadState
 import androidx.paging.compose.LazyPagingItems
+import eu.kanade.domain.sync.BrowseResult
 import eu.kanade.presentation.browse.anime.components.BrowseAnimeSourceComfortableGrid
 import eu.kanade.presentation.browse.anime.components.BrowseAnimeSourceCompactGrid
 import eu.kanade.presentation.browse.anime.components.BrowseAnimeSourceList
@@ -39,7 +40,7 @@ import tachiyomi.source.local.entries.anime.LocalAnimeSource
 @Composable
 fun BrowseAnimeSourceContent(
     source: AnimeSource?,
-    animeList: LazyPagingItems<StateFlow<Anime>>,
+    animeList: LazyPagingItems<StateFlow<BrowseResult<Anime>>>,
     columns: GridCells,
     entries: Int = 0,
     topBarHeight: Int = 0,

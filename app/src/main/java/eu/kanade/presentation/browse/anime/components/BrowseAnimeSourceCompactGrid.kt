@@ -7,10 +7,10 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.unit.dp
 import androidx.paging.LoadState
 import androidx.paging.compose.LazyPagingItems
+import eu.kanade.domain.sync.BrowseResult
 import eu.kanade.presentation.browse.BrowseSourceLoadingItem
 import eu.kanade.presentation.browse.InLibraryBadge
 import eu.kanade.presentation.library.components.CommonEntryItemDefaults
@@ -22,7 +22,7 @@ import tachiyomi.presentation.core.util.plus
 
 @Composable
 fun BrowseAnimeSourceCompactGrid(
-    animeList: LazyPagingItems<StateFlow<Anime>>,
+    animeList: LazyPagingItems<StateFlow<BrowseResult<Anime>>>,
     columns: GridCells,
     contentPadding: PaddingValues,
     onAnimeClick: (Anime) -> Unit,
@@ -41,11 +41,12 @@ fun BrowseAnimeSourceCompactGrid(
         }
 
         items(count = animeList.itemCount) { index ->
-            val anime by animeList[index]?.collectAsState() ?: return@items
+            val result = animeList[index]?.collectAsState()?.value ?: return@items
+            val anime = result.entry
             BrowseAnimeSourceCompactGridItem(
                 anime = anime,
-                onClick = { onAnimeClick(anime) },
-                onLongClick = { onAnimeLongClick(anime) },
+                onClick = { onAnimeClick(result.entry) },
+                onLongClick = { onAnimeLongClick(result.entry) },
             )
         }
 

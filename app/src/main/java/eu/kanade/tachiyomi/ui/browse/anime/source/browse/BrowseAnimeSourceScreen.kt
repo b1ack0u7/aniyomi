@@ -50,18 +50,14 @@ import eu.kanade.tachiyomi.animesource.AnimeCatalogueSource
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.core.common.Constants
 import eu.kanade.tachiyomi.ui.browse.anime.extension.details.AnimeSourcePreferencesScreen
-import eu.kanade.tachiyomi.ui.browse.anime.migration.anime.season.MigrateSeasonSelectScreen
-import eu.kanade.tachiyomi.ui.browse.anime.migration.search.MigrateAnimeDialog
-import eu.kanade.tachiyomi.ui.browse.anime.migration.search.MigrateAnimeDialogScreenModel
 import eu.kanade.tachiyomi.ui.browse.anime.source.browse.BrowseAnimeSourceScreenModel.Listing
 import eu.kanade.tachiyomi.ui.category.CategoriesTab
-import eu.kanade.tachiyomi.ui.entries.anime.AnimeScreen
 import eu.kanade.tachiyomi.ui.webview.WebViewScreen
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.launch
 import mihon.presentation.core.util.collectAsLazyPagingItems
-import tachiyomi.core.common.util.lang.launchIO
 import tachiyomi.domain.source.anime.model.StubAnimeSource
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.components.material.Scaffold
@@ -69,6 +65,7 @@ import tachiyomi.presentation.core.components.material.padding
 import tachiyomi.presentation.core.i18n.stringResource
 import tachiyomi.presentation.core.screens.LoadingScreen
 import tachiyomi.source.local.entries.anime.LocalAnimeSource
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class BrowseAnimeSourceScreen(
     val sourceId: Long,
@@ -108,6 +105,7 @@ data class BrowseAnimeSourceScreen(
         }
 
         val scope = rememberCoroutineScope()
+        val navigating = remember { AtomicBoolean(false) }
         val haptic = LocalHapticFeedback.current
         val uriHandler = LocalUriHandler.current
         val snackbarHostState = remember { SnackbarHostState() }
@@ -115,14 +113,23 @@ data class BrowseAnimeSourceScreen(
         val onHelpClick = { uriHandler.openUri(LocalAnimeSource.HELP_URL) }
         val onWebViewClick = f@{
             val source = screenModel.source as? AnimeHttpSource ?: return@f
-            navigator.push(
-                WebViewScreen(
-                    url = source.baseUrl,
-                    initialTitle = source.name,
-                    sourceId = source.id,
-                    isAnime = true,
-                ),
-            )
+            val host = navigator.lastItem
+            if (host == this@BrowseAnimeSourceScreen && navigating.compareAndSet(false, true)) {
+                try {
+                    if (navigator.lastItem == host) {
+                        navigator.push(
+                            WebViewScreen(
+                                url = source.baseUrl,
+                                initialTitle = source.name,
+                                sourceId = source.id,
+                                isAnime = true,
+                            ),
+                        )
+                    }
+                } finally {
+                    navigating.set(false)
+                }
+            }
         }
 
         LaunchedEffect(screenModel.source) {
@@ -146,7 +153,18 @@ data class BrowseAnimeSourceScreen(
                         navigateUp = navigateUp,
                         onWebViewClick = onWebViewClick,
                         onHelpClick = onHelpClick,
-                        onSettingsClick = { navigator.push(AnimeSourcePreferencesScreen(sourceId)) },
+                        onSettingsClick = {
+                            val host = navigator.lastItem
+                            if (host == this@BrowseAnimeSourceScreen && navigating.compareAndSet(false, true)) {
+                                try {
+                                    if (navigator.lastItem == host) {
+                                        navigator.push(AnimeSourcePreferencesScreen(sourceId))
+                                    }
+                                } finally {
+                                    navigating.set(false)
+                                }
+                            }
+                        },
                         onSearch = screenModel::search,
                     )
 
@@ -230,84 +248,103 @@ data class BrowseAnimeSourceScreen(
                 onWebViewClick = onWebViewClick,
                 onHelpClick = { uriHandler.openUri(Constants.URL_HELP) },
                 onLocalAnimeSourceHelpClick = onHelpClick,
-                onAnimeClick = { navigator.push((AnimeScreen(it.id, true))) },
-                onAnimeLongClick = { anime ->
-                    scope.launchIO {
-                        val duplicateAnime = screenModel.getDuplicateAnimelibAnime(anime)
-                        when {
-                            anime.favorite -> screenModel.setDialog(
-                                BrowseAnimeSourceScreenModel.Dialog.RemoveAnime(anime),
-                            )
-                            duplicateAnime != null -> screenModel.setDialog(
-                                BrowseAnimeSourceScreenModel.Dialog.AddDuplicateAnime(
-                                    anime,
-                                    duplicateAnime,
-                                ),
-                            )
-                            else -> screenModel.addFavorite(anime)
+                onAnimeClick = { parent ->
+                    val host = navigator.lastItem
+                    if (host == this@BrowseAnimeSourceScreen && navigating.compareAndSet(false, true)) {
+                        scope.launch {
+                            try {
+                                val destination = screenModel.navigation(parent)
+                                if (destination != null && navigator.lastItem == host) {
+                                    navigator.push(destination)
+                                }
+                            } finally {
+                                navigating.set(false)
+                            }
                         }
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     }
+                },
+                onAnimeLongClick = { entry ->
+                    screenModel.favoriteClicked(entry)
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                 },
             )
         }
 
-        val onDismissRequest = { screenModel.setDialog(null) }
         when (val dialog = state.dialog) {
             is BrowseAnimeSourceScreenModel.Dialog.Filter -> {
                 SourceFilterAnimeDialog(
-                    onDismissRequest = onDismissRequest,
-                    filters = state.filters,
-                    onReset = screenModel::resetFilters,
-                    onFilter = { screenModel.search(filters = state.filters) },
-                    onUpdate = screenModel::setFilters,
+                    onDismissRequest = { screenModel.dismissDialog(dialog) },
+                    filters = dialog.filters,
+                    onReset = { screenModel.resetFilters(dialog) },
+                    onFilter = { screenModel.applyFilters(dialog) },
+                    onUpdate = { screenModel.setFilters(dialog, it) },
                 )
             }
             is BrowseAnimeSourceScreenModel.Dialog.AddDuplicateAnime -> {
                 DuplicateAnimeDialog(
-                    onDismissRequest = onDismissRequest,
-                    onConfirm = { screenModel.addFavorite(dialog.anime) },
-                    onOpenAnime = { navigator.push(AnimeScreen(dialog.duplicate.id)) },
-                    onMigrate = {
-                        screenModel.setDialog(
-                            BrowseAnimeSourceScreenModel.Dialog.Migrate(dialog.anime, dialog.duplicate),
-                        )
+                    onDismissRequest = { screenModel.dismissDialog(dialog) },
+                    dismissOnAction = false,
+                    onConfirm = { screenModel.confirmDuplicate(dialog) },
+                    onOpenAnime = {
+                        screenModel.openDuplicate(dialog) {
+                            navigator.push(eu.kanade.tachiyomi.ui.entries.anime.AnimeScreen(dialog.duplicate.id))
+                        }
                     },
+                    onMigrate = { screenModel.showMigrateDialog(dialog) },
                 )
             }
 
             is BrowseAnimeSourceScreenModel.Dialog.Migrate -> {
-                MigrateAnimeDialog(
+                eu.kanade.tachiyomi.ui.browse.anime.migration.search.MigrateAnimeDialog(
                     oldAnime = dialog.oldAnime,
                     newAnime = dialog.newAnime,
-                    screenModel = MigrateAnimeDialogScreenModel(),
-                    onDismissRequest = onDismissRequest,
-                    onClickTitle = { navigator.push(AnimeScreen(dialog.oldAnime.id)) },
-                    onClickSeasons = { navigator.push(MigrateSeasonSelectScreen(dialog.oldAnime, dialog.newAnime)) },
+                    entry = dialog.entry,
+                    screenModel = rememberScreenModel(tag = dialog.entry?.id) {
+                        eu.kanade.tachiyomi.ui.browse.anime.migration.search.MigrateAnimeDialogScreenModel()
+                    },
+                    onDismissRequest = { screenModel.dismissDialog(dialog) },
+                    onClickTitle = {
+                        navigator.push(eu.kanade.tachiyomi.ui.entries.anime.AnimeScreen(dialog.oldAnime.id))
+                    },
+                    onClickSeasons = {
+                        screenModel.dismissDialog(dialog)
+                        navigator.push(
+                            eu.kanade.tachiyomi.ui.browse.anime.migration.anime.season.MigrateSeasonSelectScreen(
+                                dialog.oldAnime,
+                                dialog.newAnime,
+                            ),
+                        )
+                    },
                     onPopScreen = {
-                        onDismissRequest()
+                        screenModel.dismissDialog(dialog)
+                        navigator.push(eu.kanade.tachiyomi.ui.entries.anime.AnimeScreen(dialog.newAnime.id))
                     },
                 )
             }
+
             is BrowseAnimeSourceScreenModel.Dialog.RemoveAnime -> {
                 RemoveEntryDialog(
-                    onDismissRequest = onDismissRequest,
-                    onConfirm = {
-                        screenModel.changeAnimeFavorite(dialog.anime)
-                    },
+                    onDismissRequest = { screenModel.dismissDialog(dialog) },
+                    dismissOnAction = false,
+                    onConfirm = { screenModel.confirmRemoval(dialog) },
                     entryToRemove = dialog.anime.title,
                 )
             }
             is BrowseAnimeSourceScreenModel.Dialog.ChangeAnimeCategory -> {
-                ChangeCategoryDialog(
-                    initialSelection = dialog.initialSelection,
-                    onDismissRequest = onDismissRequest,
-                    onEditCategories = { navigator.push(CategoriesTab) },
-                    onConfirm = { include, _ ->
-                        screenModel.changeAnimeFavorite(dialog.anime)
-                        screenModel.moveAnimeToCategories(dialog.anime, include)
-                    },
-                )
+                androidx.compose.runtime.key(dialog.action) {
+                    ChangeCategoryDialog(
+                        initialSelection = dialog.initialSelection,
+                        onDismissRequest = { screenModel.dismissDialog(dialog) },
+                        allowEmptySelection = true,
+                        dismissOnAction = false,
+                        onEditCategories = {
+                            screenModel.leaveForCategories(dialog) {
+                                navigator.push(CategoriesTab)
+                            }
+                        },
+                        onConfirm = { include, _ -> screenModel.confirmCategories(dialog, include) },
+                    )
+                }
             }
             else -> {}
         }

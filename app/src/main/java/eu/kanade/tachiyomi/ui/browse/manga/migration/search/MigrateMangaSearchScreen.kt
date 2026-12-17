@@ -32,42 +32,43 @@ class MigrateMangaSearchScreen(private val mangaId: Long) : Screen() {
             navigateUp = navigator::pop,
             onChangeSearchQuery = screenModel::updateSearchQuery,
             onSearch = { screenModel.search() },
-            getManga = { screenModel.getManga(it) },
+            getManga = { dialogScreenModel.getManga(it) },
             onChangeSearchFilter = screenModel::setSourceFilter,
             onToggleResults = screenModel::toggleFilterResults,
-            onClickSource = {
-                navigator.push(
-                    MangaSourceSearchScreen(dialogState.manga!!, it.id, screenModel.getSourceQuery(it)),
-                )
+            onClickSource = { source ->
+                dialogState.manga?.let { manga ->
+                    navigator.push(
+                        MangaSourceSearchScreen(manga, source.id, screenModel.getSourceQuery(source)),
+                    )
+                }
             },
-            onClickItem = {
-                dialogScreenModel.setDialog(
-                    MangaMigrateSearchScreenDialogScreenModel.Dialog.Migrate(it),
-                )
-            },
+            onClickItem = dialogScreenModel::showMigration,
             onLongClickItem = { navigator.push(MangaScreen(it.id, true)) },
         )
 
         when (val dialog = dialogState.dialog) {
             is MangaMigrateSearchScreenDialogScreenModel.Dialog.Migrate -> {
-                MigrateMangaDialog(
-                    oldManga = dialogState.manga!!,
-                    newManga = dialog.manga,
-                    screenModel = rememberScreenModel { MigrateMangaDialogScreenModel() },
-                    onDismissRequest = { dialogScreenModel.setDialog(null) },
-                    onClickTitle = {
-                        navigator.push(MangaScreen(dialog.manga.id, true))
-                    },
-                    onPopScreen = {
-                        if (navigator.lastItem is MangaScreen) {
-                            val lastItem = navigator.lastItem
-                            navigator.popUntil { navigator.items.contains(lastItem) }
-                            navigator.push(MangaScreen(dialog.manga.id))
-                        } else {
-                            navigator.replace(MangaScreen(dialog.manga.id))
-                        }
-                    },
-                )
+                dialogState.manga?.let { oldManga ->
+                    MigrateMangaDialog(
+                        oldManga = oldManga,
+                        newManga = dialog.manga,
+                        screenModel = rememberScreenModel(tag = dialog.entry.id) { MigrateMangaDialogScreenModel() },
+                        entry = dialog.entry,
+                        onDismissRequest = { dialogScreenModel.dismissDialog(dialog) },
+                        onClickTitle = {
+                            navigator.push(MangaScreen(dialog.manga.id, true))
+                        },
+                        onPopScreen = {
+                            if (navigator.lastItem is MangaScreen) {
+                                val lastItem = navigator.lastItem
+                                navigator.popUntil { navigator.items.contains(lastItem) }
+                                navigator.push(MangaScreen(dialog.manga.id))
+                            } else {
+                                navigator.replace(MangaScreen(dialog.manga.id))
+                            }
+                        },
+                    )
+                }
             }
             else -> {}
         }

@@ -8,6 +8,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -58,6 +59,7 @@ data class AnimeSourceSearchScreen(
 
         val screenModel = rememberScreenModel { BrowseAnimeSourceScreenModel(sourceId, query) }
         val state by screenModel.state.collectAsState()
+        LaunchedEffect(oldAnime) { screenModel.observeMigrationOrigin(oldAnime) }
 
         val snackbarHostState = remember { SnackbarHostState() }
 
@@ -83,7 +85,7 @@ data class AnimeSourceSearchScreen(
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         ) { paddingValues ->
             val openMigrateDialog: (Anime) -> Unit = {
-                screenModel.setDialog(BrowseAnimeSourceScreenModel.Dialog.Migrate(newAnime = it, oldAnime = oldAnime))
+                screenModel.showMigration(oldAnime, it)
             }
             BrowseAnimeSourceContent(
                 source = screenModel.source,
@@ -110,23 +112,23 @@ data class AnimeSourceSearchScreen(
             )
         }
 
-        val onDismissRequest = { screenModel.setDialog(null) }
         when (val dialog = state.dialog) {
             is BrowseAnimeSourceScreenModel.Dialog.Filter -> {
                 SourceFilterAnimeDialog(
-                    onDismissRequest = onDismissRequest,
-                    filters = state.filters,
-                    onReset = screenModel::resetFilters,
-                    onFilter = { screenModel.search(filters = state.filters) },
-                    onUpdate = screenModel::setFilters,
+                    onDismissRequest = { screenModel.dismissDialog(dialog) },
+                    filters = dialog.filters,
+                    onReset = { screenModel.resetFilters(dialog) },
+                    onFilter = { screenModel.applyFilters(dialog) },
+                    onUpdate = { screenModel.setFilters(dialog, it) },
                 )
             }
             is BrowseAnimeSourceScreenModel.Dialog.Migrate -> {
                 MigrateAnimeDialog(
                     oldAnime = oldAnime,
                     newAnime = dialog.newAnime,
-                    screenModel = rememberScreenModel { MigrateAnimeDialogScreenModel() },
-                    onDismissRequest = onDismissRequest,
+                    entry = dialog.entry,
+                    screenModel = rememberScreenModel(tag = dialog.entry?.id) { MigrateAnimeDialogScreenModel() },
+                    onDismissRequest = { screenModel.dismissDialog(dialog) },
                     onClickTitle = { navigator.push(AnimeScreen(dialog.newAnime.id)) },
                     onClickSeasons = { navigator.push(MigrateSeasonSelectScreen(oldAnime, dialog.newAnime)) },
                     onPopScreen = {

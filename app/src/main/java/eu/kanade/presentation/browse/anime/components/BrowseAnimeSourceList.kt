@@ -6,11 +6,11 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.paging.LoadState
 import androidx.paging.compose.LazyPagingItems
+import eu.kanade.domain.sync.BrowseResult
 import eu.kanade.presentation.browse.BrowseSourceLoadingItem
 import eu.kanade.presentation.browse.InLibraryBadge
 import eu.kanade.presentation.library.components.CommonEntryItemDefaults
@@ -22,7 +22,7 @@ import tachiyomi.presentation.core.util.plus
 
 @Composable
 fun BrowseAnimeSourceList(
-    animeList: LazyPagingItems<StateFlow<Anime>>,
+    animeList: LazyPagingItems<StateFlow<BrowseResult<Anime>>>,
     entries: Int,
     topBarHeight: Int,
     contentPadding: PaddingValues,
@@ -45,11 +45,12 @@ fun BrowseAnimeSourceList(
             }
 
             items(count = animeList.itemCount) { index ->
-                val anime by animeList[index]?.collectAsState() ?: return@items
+                val result = animeList[index]?.collectAsState()?.value ?: return@items
+                val anime = result.entry
                 BrowseAnimeSourceListItem(
                     anime = anime,
-                    onClick = { onAnimeClick(anime) },
-                    onLongClick = { onAnimeLongClick(anime) },
+                    onClick = { onAnimeClick(result.entry) },
+                    onLongClick = { onAnimeLongClick(result.entry) },
                     entries = entries,
                     containerHeight = containerHeightPx - topBarHeight,
                 )

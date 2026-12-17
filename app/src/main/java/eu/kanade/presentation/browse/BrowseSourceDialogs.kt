@@ -12,6 +12,7 @@ fun RemoveEntryDialog(
     onDismissRequest: () -> Unit,
     onConfirm: () -> Unit,
     entryToRemove: String,
+    dismissOnAction: Boolean = true,
 ) {
     AlertDialog(
         onDismissRequest = onDismissRequest,
@@ -23,7 +24,7 @@ fun RemoveEntryDialog(
         confirmButton = {
             TextButton(
                 onClick = {
-                    onDismissRequest()
+                    if (dismissOnAction) onDismissRequest()
                     onConfirm()
                 },
             ) {

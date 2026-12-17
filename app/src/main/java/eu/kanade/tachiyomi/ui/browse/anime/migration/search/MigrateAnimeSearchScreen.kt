@@ -33,43 +33,44 @@ class MigrateAnimeSearchScreen(private val animeId: Long) : Screen() {
             navigateUp = navigator::pop,
             onChangeSearchQuery = screenModel::updateSearchQuery,
             onSearch = { screenModel.search() },
-            getAnime = { screenModel.getAnime(it) },
+            getAnime = { dialogScreenModel.getAnime(it) },
             onChangeSearchFilter = screenModel::setSourceFilter,
             onToggleResults = screenModel::toggleFilterResults,
-            onClickSource = {
-                navigator.push(
-                    AnimeSourceSearchScreen(dialogState.anime!!, it.id, screenModel.getSourceQuery(it)),
-                )
+            onClickSource = { source ->
+                dialogState.anime?.let { anime ->
+                    navigator.push(
+                        AnimeSourceSearchScreen(anime, source.id, screenModel.getSourceQuery(source)),
+                    )
+                }
             },
-            onClickItem = {
-                dialogScreenModel.setDialog(
-                    (AnimeMigrateSearchScreenDialogScreenModel.Dialog.Migrate(it)),
-                )
-            },
+            onClickItem = dialogScreenModel::showMigration,
             onLongClickItem = { navigator.push(AnimeScreen(it.id, true)) },
         )
 
         when (val dialog = dialogState.dialog) {
             is AnimeMigrateSearchScreenDialogScreenModel.Dialog.Migrate -> {
-                MigrateAnimeDialog(
-                    oldAnime = dialogState.anime!!,
-                    newAnime = dialog.anime,
-                    screenModel = rememberScreenModel { MigrateAnimeDialogScreenModel() },
-                    onDismissRequest = { dialogScreenModel.setDialog(null) },
-                    onClickTitle = {
-                        navigator.push(AnimeScreen(dialog.anime.id, true))
-                    },
-                    onClickSeasons = { navigator.push(MigrateSeasonSelectScreen(dialogState.anime!!, dialog.anime)) },
-                    onPopScreen = {
-                        if (navigator.lastItem is AnimeScreen) {
-                            val lastItem = navigator.lastItem
-                            navigator.popUntil { navigator.items.contains(lastItem) }
-                            navigator.push(AnimeScreen(dialog.anime.id))
-                        } else {
-                            navigator.replace(AnimeScreen(dialog.anime.id))
-                        }
-                    },
-                )
+                dialogState.anime?.let { oldAnime ->
+                    MigrateAnimeDialog(
+                        oldAnime = oldAnime,
+                        newAnime = dialog.anime,
+                        screenModel = rememberScreenModel(tag = dialog.entry.id) { MigrateAnimeDialogScreenModel() },
+                        entry = dialog.entry,
+                        onDismissRequest = { dialogScreenModel.dismissDialog(dialog) },
+                        onClickTitle = {
+                            navigator.push(AnimeScreen(dialog.anime.id, true))
+                        },
+                        onClickSeasons = { navigator.push(MigrateSeasonSelectScreen(oldAnime, dialog.anime)) },
+                        onPopScreen = {
+                            if (navigator.lastItem is AnimeScreen) {
+                                val lastItem = navigator.lastItem
+                                navigator.popUntil { navigator.items.contains(lastItem) }
+                                navigator.push(AnimeScreen(dialog.anime.id))
+                            } else {
+                                navigator.replace(AnimeScreen(dialog.anime.id))
+                            }
+                        },
+                    )
+                }
             }
             else -> {}
         }

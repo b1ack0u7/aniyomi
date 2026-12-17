@@ -1,65 +1,37 @@
 package eu.kanade.tachiyomi.ui.browse.manga.migration.search
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.toMutableStateList
-import androidx.compose.ui.Modifier
-import cafe.adriel.voyager.core.model.StateScreenModel
-import eu.kanade.domain.entries.manga.interactor.UpdateManga
-import eu.kanade.domain.entries.manga.model.hasCustomCover
+import androidx.compose.runtime.setValue
+import aniyomi.data.sync.causal.MangaMigrationRepository
+import aniyomi.domain.sync.causal.MigrationCatalogItem
+import aniyomi.domain.sync.causal.MigrationPlan
+import aniyomi.domain.sync.causal.Stack
+import cafe.adriel.voyager.core.model.ScreenModel
+import cafe.adriel.voyager.core.model.screenModelScope
 import eu.kanade.domain.entries.manga.model.toSManga
-import eu.kanade.domain.items.chapter.interactor.SyncChaptersWithSource
-import eu.kanade.domain.items.chapter.model.toSChapter
-import eu.kanade.tachiyomi.data.cache.MangaCoverCache
-import eu.kanade.tachiyomi.data.download.manga.MangaDownloadManager
+import eu.kanade.domain.source.manga.interactor.GetMangaIncognitoState
+import eu.kanade.domain.sync.MigrationCoordinator
+import eu.kanade.domain.sync.MigrationEntry
+import eu.kanade.domain.sync.TrackerIncomingPolicy
+import eu.kanade.presentation.browse.migration.MigrationPreviewDialog
 import eu.kanade.tachiyomi.data.track.EnhancedMangaTracker
 import eu.kanade.tachiyomi.data.track.TrackerManager
-import eu.kanade.tachiyomi.source.MangaSource
 import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.ui.browse.manga.migration.MangaMigrationFlags
-import kotlinx.coroutines.flow.update
-import tachiyomi.core.common.preference.Preference
-import tachiyomi.core.common.preference.PreferenceStore
-import tachiyomi.core.common.util.lang.launchIO
-import tachiyomi.core.common.util.lang.withUIContext
-import tachiyomi.domain.category.manga.interactor.GetMangaCategories
-import tachiyomi.domain.category.manga.interactor.SetMangaCategories
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import tachiyomi.domain.entries.manga.model.Manga
-import tachiyomi.domain.entries.manga.model.MangaUpdate
-import tachiyomi.domain.history.manga.interactor.GetMangaHistory
-import tachiyomi.domain.history.manga.interactor.RemoveMangaHistory
-import tachiyomi.domain.history.manga.interactor.UpsertMangaHistory
-import tachiyomi.domain.history.manga.model.MangaHistoryUpdate
-import tachiyomi.domain.items.chapter.interactor.GetChaptersByMangaId
-import tachiyomi.domain.items.chapter.interactor.UpdateChapter
-import tachiyomi.domain.items.chapter.model.toChapterUpdate
+import tachiyomi.domain.items.chapter.service.ChapterRecognition
 import tachiyomi.domain.source.manga.service.MangaSourceManager
-import tachiyomi.domain.track.manga.interactor.GetMangaTracks
-import tachiyomi.domain.track.manga.interactor.InsertMangaTrack
-import tachiyomi.i18n.MR
-import tachiyomi.i18n.aniyomi.AYMR
-import tachiyomi.presentation.core.components.LabeledCheckbox
-import tachiyomi.presentation.core.components.material.padding
-import tachiyomi.presentation.core.i18n.stringResource
-import tachiyomi.presentation.core.screens.LoadingScreen
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
-import java.time.Instant
 
 @Composable
 internal fun MigrateMangaDialog(
@@ -69,283 +41,140 @@ internal fun MigrateMangaDialog(
     onDismissRequest: () -> Unit,
     onClickTitle: () -> Unit,
     onPopScreen: () -> Unit,
+    entry: MigrationEntry?,
 ) {
-    val scope = rememberCoroutineScope()
-    val state by screenModel.state.collectAsState()
-
-    val flags = remember { MangaMigrationFlags.getFlags(oldManga, screenModel.migrateFlags.get()) }
-    val selectedFlags = remember { flags.map { it.isDefaultSelected }.toMutableStateList() }
-
-    if (state.isMigrating) {
-        LoadingScreen(
-            modifier = Modifier
-                .background(MaterialTheme.colorScheme.background.copy(alpha = 0.7f)),
-        )
+    val state by screenModel.coordinator.state.collectAsState()
+    var dismissedPlan by remember(state.snapshot) { mutableStateOf<MigrationPlan?>(null) }
+    LaunchedEffect(state.plan) {
+        if (state.plan !== dismissedPlan) {
+            dismissedPlan = null
+        }
+    }
+    val displayState = if (!state.complete && state.plan != null && state.plan === dismissedPlan) {
+        state.copy(plan = null)
     } else {
-        AlertDialog(
-            onDismissRequest = onDismissRequest,
-            title = {
-                Text(text = stringResource(MR.strings.migration_dialog_what_to_include))
+        state
+    }
+    val scope = rememberCoroutineScope()
+    var autoNavigated by remember(screenModel) { mutableStateOf(false) }
+    val handleComplete: () -> Unit = {
+        screenModel.screenModelScope.launch {
+            screenModel.coordinator.completeNavigation(
+                onDestination = {
+                    screenModel.coordinator.close()
+                    onPopScreen()
+                },
+                onReceiptOnly = {
+                    screenModel.coordinator.close()
+                    onDismissRequest()
+                },
+                onFallback = {
+                    screenModel.coordinator.close()
+                    onDismissRequest()
+                },
+            )
+        }
+    }
+    val resolveSourceName = remember(screenModel) {
+        { _: Stack, sourceId: Long -> screenModel.resolveSourceName(sourceId) }
+    }
+    DisposableEffect(screenModel) { onDispose { screenModel.coordinator.close() } }
+    LaunchedEffect(screenModel, entry) {
+        withContext(Dispatchers.IO) { screenModel.observe(oldManga, newManga, entry) }
+    }
+    LaunchedEffect(state.complete) {
+        if (state.complete && !autoNavigated) {
+            autoNavigated = true
+            handleComplete()
+        }
+    }
+    if (!displayState.closed) {
+        MigrationPreviewDialog(
+            state = displayState,
+            onDismissRequest = {
+                val currentOwner = entry?.ownerCurrent?.invoke() != false
+                screenModel.coordinator.close()
+                if (currentOwner) onDismissRequest()
             },
-            text = {
-                Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                ) {
-                    flags.forEachIndexed { index, flag ->
-                        LabeledCheckbox(
-                            label = stringResource(flag.titleId),
-                            checked = selectedFlags[index],
-                            onCheckedChange = { selectedFlags[index] = it },
-                        )
+            onSubmit = { choices, autoCommitIf ->
+                scope.launch(Dispatchers.IO) { screenModel.coordinator.submit(choices, autoCommitIf) }
+            },
+            onConfirm = { recovery -> scope.launch(Dispatchers.IO) { screenModel.coordinator.confirm(recovery) } },
+            onComplete = handleComplete,
+            onInspect = {
+                scope.launch {
+                    screenModel.coordinator.inspect {
+                        screenModel.coordinator.close()
+                        onDismissRequest()
+                        onClickTitle()
                     }
                 }
             },
-            confirmButton = {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(MaterialTheme.padding.extraSmall),
-                ) {
-                    TextButton(
-                        onClick = {
-                            onDismissRequest()
-                            onClickTitle()
-                        },
-                    ) {
-                        Text(text = stringResource(AYMR.strings.action_show_manga))
-                    }
-
-                    Spacer(modifier = Modifier.weight(1f))
-
-                    TextButton(
-                        onClick = {
-                            scope.launchIO {
-                                screenModel.migrateManga(
-                                    oldManga,
-                                    newManga,
-                                    false,
-                                    MangaMigrationFlags.getSelectedFlagsBitMap(selectedFlags, flags),
-                                )
-                                withUIContext { onPopScreen() }
-                            }
-                        },
-                    ) {
-                        Text(text = stringResource(MR.strings.copy))
-                    }
-                    TextButton(
-                        onClick = {
-                            scope.launchIO {
-                                screenModel.migrateManga(
-                                    oldManga,
-                                    newManga,
-                                    true,
-                                    MangaMigrationFlags.getSelectedFlagsBitMap(selectedFlags, flags),
-                                )
-
-                                withUIContext { onPopScreen() }
-                            }
-                        },
-                    ) {
-                        Text(text = stringResource(MR.strings.migrate))
-                    }
-                }
-            },
+            onEditSelection = { dismissedPlan = state.plan },
+            copyAssociationsAllowed = screenModel::canCopyAssociations,
+            resolveSourceName = resolveSourceName,
         )
     }
 }
 
 internal class MigrateMangaDialogScreenModel(
     private val sourceManager: MangaSourceManager = Injekt.get(),
-    private val downloadManager: MangaDownloadManager = Injekt.get(),
-    private val updateManga: UpdateManga = Injekt.get(),
-    private val getChaptersByMangaId: GetChaptersByMangaId = Injekt.get(),
-    private val syncChaptersWithSource: SyncChaptersWithSource = Injekt.get(),
-    private val updateChapter: UpdateChapter = Injekt.get(),
-    private val getCategories: GetMangaCategories = Injekt.get(),
-    private val setMangaCategories: SetMangaCategories = Injekt.get(),
-    private val getTracks: GetMangaTracks = Injekt.get(),
-    private val insertTrack: InsertMangaTrack = Injekt.get(),
-    private val getHistory: GetMangaHistory = Injekt.get(),
-    private val upsertHistory: UpsertMangaHistory = Injekt.get(),
-    private val removeHistory: RemoveMangaHistory = Injekt.get(),
-    private val coverCache: MangaCoverCache = Injekt.get(),
-    private val preferenceStore: PreferenceStore = Injekt.get(),
-) : StateScreenModel<MigrateMangaDialogScreenModel.State>(State()) {
+    private val getIncognitoState: GetMangaIncognitoState = Injekt.get(),
+) : ScreenModel {
+    val coordinator = MigrationCoordinator(
+        Stack.MANGA,
+        getIncognitoState::await,
+        legacy = { MangaMigrationRepository(Injekt.get()) },
+        scope = screenModelScope,
+        privateChanges = getIncognitoState::subscribe,
+        copyAssociationsAllowed = ::canCopyAssociations,
+    )
 
-    val migrateFlags: Preference<Int> by lazy {
-        preferenceStore.getInt("migrate_flags", Int.MAX_VALUE)
-    }
+    fun canCopyAssociations(services: Set<Long>): Boolean =
+        services.all(TrackerIncomingPolicy::permits) &&
+            Injekt.get<TrackerManager>().getAll(services).none { it is EnhancedMangaTracker }
 
-    private val enhancedServices by lazy {
-        Injekt.get<TrackerManager>().trackers.filterIsInstance<EnhancedMangaTracker>()
-    }
+    fun resolveSourceName(sourceId: Long): String? = runCatching {
+        sourceManager.getOrStub(sourceId).name
+    }.getOrNull()?.takeIf(String::isNotBlank)
 
-    suspend fun migrateManga(
-        oldManga: Manga,
-        newManga: Manga,
-        replace: Boolean,
-        flags: Int,
-    ) {
-        migrateFlags.set(flags)
-        val source = sourceManager.get(newManga.source) ?: return
-        val prevSource = sourceManager.get(oldManga.source)
-
-        mutableState.update { it.copy(isMigrating = true) }
-
-        try {
-            val chapters = source.getMangaUpdate(
+    suspend fun observe(oldManga: Manga, newManga: Manga, entry: MigrationEntry?) {
+        coordinator.observe(oldManga.id, newManga.id, entry) { initial, persistence, current ->
+            check(current())
+            val source = requireNotNull(sourceManager.get(newManga.source))
+            val items = source.getMangaUpdate(
                 manga = newManga.toSManga(),
-                chapters = getChaptersByMangaId.await(newManga.id).map { it.toSChapter() },
+                chapters = initial.destination.items.map { item ->
+                    SChapter.create().apply {
+                        url = requireNotNull(item.identity.itemUrl)
+                        name = item.name
+                        chapter_number = item.number.toFloat()
+                    }
+                },
                 fetchDetails = false,
                 fetchChapters = true,
             ).chapters
-
-            migrateMangaInternal(
-                oldSource = prevSource,
-                newSource = source,
-                oldManga = oldManga,
-                newManga = newManga,
-                sourceChapters = chapters,
-                replace = replace,
-                flags = flags,
-            )
-        } catch (_: Throwable) {
-            // Explicitly stop if an error occurred; the dialog normally gets popped at the end
-            // anyway
-            mutableState.update { it.copy(isMigrating = false) }
-        }
-    }
-
-    private suspend fun migrateMangaInternal(
-        oldSource: MangaSource?,
-        newSource: MangaSource,
-        oldManga: Manga,
-        newManga: Manga,
-        sourceChapters: List<SChapter>,
-        replace: Boolean,
-        flags: Int,
-    ) {
-        val migrateChapters = MangaMigrationFlags.hasChapters(flags)
-        val migrateCategories = MangaMigrationFlags.hasCategories(flags)
-        val migrateCustomCover = MangaMigrationFlags.hasCustomCover(flags)
-        val deleteDownloaded = MangaMigrationFlags.hasDeleteDownloaded(flags)
-
-        try {
-            syncChaptersWithSource.await(sourceChapters, newManga, newSource)
-        } catch (_: Exception) {
-            // Worst case, chapters won't be synced
-        }
-
-        // Update chapters read, bookmark and dateFetch
-        if (migrateChapters) {
-            val prevMangaChapters = getChaptersByMangaId.await(oldManga.id)
-            val mangaChapters = getChaptersByMangaId.await(newManga.id)
-
-            val maxChapterRead = prevMangaChapters
-                .filter { it.read }
-                .maxOfOrNull { it.chapterNumber }
-
-            val updatedMangaChapters = mangaChapters.map { mangaChapter ->
-                var updatedChapter = mangaChapter
-                if (updatedChapter.isRecognizedNumber) {
-                    val prevChapter = prevMangaChapters
-                        .find { it.isRecognizedNumber && it.chapterNumber == updatedChapter.chapterNumber }
-
-                    if (prevChapter != null) {
-                        updatedChapter = updatedChapter.copy(
-                            dateFetch = prevChapter.dateFetch,
-                            bookmark = prevChapter.bookmark,
-                        )
-                    }
-
-                    if (maxChapterRead != null && updatedChapter.chapterNumber <= maxChapterRead) {
-                        updatedChapter = updatedChapter.copy(read = true)
-                    }
-                }
-
-                updatedChapter
-            }
-
-            val chapterUpdates = updatedMangaChapters.map { it.toChapterUpdate() }
-            updateChapter.awaitAll(chapterUpdates)
-
-            // On replace, move read history onto the matching new chapters and drop the old
-            // entry's history so migration doesn't leave a duplicate in the history tab
-            if (replace) {
-                val chapterNumberByOldId = prevMangaChapters.associate { it.id to it.chapterNumber }
-                val newChapterIdByNumber = mangaChapters
-                    .filter { it.isRecognizedNumber }
-                    .associate { it.chapterNumber to it.id }
-
-                getHistory.await(oldManga.id).forEach { history ->
-                    val readAt = history.readAt ?: return@forEach
-                    val chapterNumber = chapterNumberByOldId[history.chapterId] ?: return@forEach
-                    val newChapterId = newChapterIdByNumber[chapterNumber] ?: return@forEach
-                    upsertHistory.await(
-                        MangaHistoryUpdate(
-                            chapterId = newChapterId,
-                            readAt = readAt,
-                            sessionReadDuration = history.readDuration,
-                        ),
+            check(current() && entry?.validate?.invoke() == true && current())
+            persistence.refreshMigrationCatalog(
+                initial,
+                items.mapIndexed { index, item ->
+                    val rawNumber = item.chapter_number.toDouble().takeIf(Double::isFinite) ?: -1.0
+                    val parsedNumber = ChapterRecognition.parseChapterNumber(newManga.title, item.name, rawNumber)
+                        .takeIf(Double::isFinite) ?: -1.0
+                    MigrationCatalogItem(
+                        item.url,
+                        item.name,
+                        parsedNumber,
+                        index.toLong(),
+                        item.date_upload,
                     )
-                }
-
-                removeHistory.awaitDelete(oldManga.id)
-            }
-        }
-
-        // Update categories
-        if (migrateCategories) {
-            val categoryIds = getCategories.await(oldManga.id).map { it.id }
-            setMangaCategories.await(newManga.id, categoryIds)
-        }
-
-        // Update track
-        getTracks.await(oldManga.id).mapNotNull { track ->
-            val updatedTrack = track.copy(mangaId = newManga.id)
-
-            val service = enhancedServices
-                .firstOrNull { it.isTrackFrom(updatedTrack, oldManga, oldSource) }
-
-            if (service != null) {
-                service.migrateTrack(updatedTrack, newManga, newSource)
-            } else {
-                updatedTrack
-            }
-        }
-            .takeIf { it.isNotEmpty() }
-            ?.let { insertTrack.awaitAll(it) }
-
-        // Delete downloaded
-        if (deleteDownloaded) {
-            if (oldSource != null) {
-                downloadManager.deleteManga(oldManga, oldSource)
-            }
-        }
-
-        if (replace) {
-            updateManga.awaitUpdateFavorite(oldManga.id, favorite = false)
-        }
-
-        // Update custom cover (recheck if custom cover exists)
-        if (migrateCustomCover && oldManga.hasCustomCover()) {
-            coverCache.setCustomCoverToCache(
-                newManga,
-                coverCache.getCustomCoverFile(oldManga.id).inputStream(),
+                },
+                current,
             )
         }
-
-        updateManga.await(
-            MangaUpdate(
-                id = newManga.id,
-                favorite = true,
-                chapterFlags = oldManga.chapterFlags,
-                viewerFlags = oldManga.viewerFlags,
-                dateAdded = if (replace) oldManga.dateAdded else Instant.now().toEpochMilli(),
-            ),
-        )
     }
 
-    @Immutable
-    data class State(
-        val isMigrating: Boolean = false,
-    )
+    override fun onDispose() {
+        coordinator.close()
+    }
 }

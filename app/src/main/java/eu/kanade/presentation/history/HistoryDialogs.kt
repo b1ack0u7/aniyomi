@@ -75,13 +75,36 @@ fun HistoryDeleteDialog(
 fun HistoryDeleteAllDialog(
     onDismissRequest: () -> Unit,
     onDelete: () -> Unit,
+    syncedHistory: Boolean = false,
+    onClearBothLibraries: (() -> Unit)? = null,
 ) {
     AlertDialog(
         title = {
             Text(text = stringResource(MR.strings.action_remove_everything))
         },
         text = {
-            Text(text = stringResource(MR.strings.clear_history_confirmation))
+            Column(
+                verticalArrangement = Arrangement.spacedBy(MaterialTheme.padding.small),
+            ) {
+                Text(text = stringResource(MR.strings.clear_history_confirmation))
+                if (syncedHistory) {
+                    Text(
+                        text = stringResource(AYMR.strings.sync_history_clear_synced_notice),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (onClearBothLibraries != null) {
+                    TextButton(
+                        onClick = {
+                            onDismissRequest()
+                            onClearBothLibraries()
+                        },
+                    ) {
+                        Text(text = stringResource(AYMR.strings.sync_history_clear_both_link))
+                    }
+                }
+            }
         },
         onDismissRequest = onDismissRequest,
         confirmButton = {

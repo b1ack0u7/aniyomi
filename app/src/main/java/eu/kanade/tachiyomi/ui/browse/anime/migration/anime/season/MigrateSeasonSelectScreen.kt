@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.ui.browse.anime.migration.anime.season
 
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -42,6 +43,7 @@ data class MigrateSeasonSelectScreen(
 
         val screenModel = rememberScreenModel { MigrateSeasonSelectScreenModel(anime) }
         val state by screenModel.state.collectAsState()
+        LaunchedEffect(oldAnime) { screenModel.observeMigrationOrigin(oldAnime) }
 
         val snackbarHostState = remember { SnackbarHostState() }
 
@@ -55,7 +57,7 @@ data class MigrateSeasonSelectScreen(
             },
         ) { paddingValues ->
             val openMigrateDialog: (Anime) -> Unit = {
-                screenModel.setDialog(MigrateSeasonSelectScreenModel.Dialog.Migrate(newAnime = it, oldAnime = oldAnime))
+                screenModel.showMigration(oldAnime, it)
             }
             BrowseAnimeSourceContent(
                 source = screenModel.source,
@@ -82,18 +84,18 @@ data class MigrateSeasonSelectScreen(
             )
         }
 
-        val onDismissRequest = { screenModel.setDialog(null) }
         when (val dialog = state.dialog) {
             is MigrateSeasonSelectScreenModel.Dialog.Migrate -> {
                 MigrateAnimeDialog(
                     oldAnime = dialog.oldAnime,
                     newAnime = dialog.newAnime,
-                    screenModel = rememberScreenModel { MigrateAnimeDialogScreenModel() },
-                    onDismissRequest = onDismissRequest,
+                    screenModel = rememberScreenModel(tag = dialog.entry.id) { MigrateAnimeDialogScreenModel() },
+                    entry = dialog.entry,
+                    onDismissRequest = { screenModel.dismissDialog(dialog) },
                     onClickTitle = { navigator.push(AnimeScreen(dialog.newAnime.id)) },
                     onClickSeasons = { navigator.push(MigrateSeasonSelectScreen(oldAnime, dialog.newAnime)) },
                     onPopScreen = {
-                        onDismissRequest()
+                        screenModel.dismissDialog(dialog)
                     },
                 )
             }

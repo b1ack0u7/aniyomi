@@ -8,6 +8,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -57,6 +58,7 @@ data class MangaSourceSearchScreen(
 
         val screenModel = rememberScreenModel { BrowseMangaSourceScreenModel(sourceId, query) }
         val state by screenModel.state.collectAsState()
+        LaunchedEffect(oldManga) { screenModel.observeMigrationOrigin(oldManga) }
 
         val snackbarHostState = remember { SnackbarHostState() }
 
@@ -82,7 +84,7 @@ data class MangaSourceSearchScreen(
             snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         ) { paddingValues ->
             val openMigrateDialog: (Manga) -> Unit = {
-                screenModel.setDialog(BrowseMangaSourceScreenModel.Dialog.Migrate(newManga = it, oldManga = oldManga))
+                screenModel.showMigration(oldManga, it)
             }
             BrowseSourceContent(
                 source = screenModel.source,
@@ -108,23 +110,23 @@ data class MangaSourceSearchScreen(
             )
         }
 
-        val onDismissRequest = { screenModel.setDialog(null) }
         when (val dialog = state.dialog) {
             is BrowseMangaSourceScreenModel.Dialog.Filter -> {
                 SourceFilterMangaDialog(
-                    onDismissRequest = onDismissRequest,
-                    filters = state.filters,
-                    onReset = screenModel::resetFilters,
-                    onFilter = { screenModel.search(filters = state.filters) },
-                    onUpdate = screenModel::setFilters,
+                    onDismissRequest = { screenModel.dismissDialog(dialog) },
+                    filters = dialog.filters,
+                    onReset = { screenModel.resetFilters(dialog) },
+                    onFilter = { screenModel.applyFilters(dialog) },
+                    onUpdate = { screenModel.setFilters(dialog, it) },
                 )
             }
             is BrowseMangaSourceScreenModel.Dialog.Migrate -> {
                 MigrateMangaDialog(
                     oldManga = oldManga,
                     newManga = dialog.newManga,
-                    screenModel = rememberScreenModel { MigrateMangaDialogScreenModel() },
-                    onDismissRequest = onDismissRequest,
+                    entry = dialog.entry,
+                    screenModel = rememberScreenModel(tag = dialog.entry?.id) { MigrateMangaDialogScreenModel() },
+                    onDismissRequest = { screenModel.dismissDialog(dialog) },
                     onClickTitle = { navigator.push(MangaScreen(dialog.newManga.id)) },
                     onPopScreen = {
                         scope.launch {

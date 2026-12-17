@@ -27,9 +27,9 @@ import java.time.LocalDate
 fun MangaHistoryScreen(
     state: MangaHistoryScreenModel.State,
     snackbarHostState: SnackbarHostState,
-    onClickCover: (mangaId: Long) -> Unit,
+    onClickCover: (MangaHistoryWithRelations) -> Unit,
     onClickResume: (mangaId: Long, chapterId: Long) -> Unit,
-    onClickFavorite: (mangaId: Long) -> Unit,
+    onClickFavorite: (MangaHistoryWithRelations) -> Unit,
     onDialogChange: (MangaHistoryScreenModel.Dialog?) -> Unit,
     searchQuery: String? = null,
 ) {
@@ -53,10 +53,10 @@ fun MangaHistoryScreen(
                 MangaHistoryScreenContent(
                     history = it,
                     contentPadding = contentPadding,
-                    onClickCover = { history -> onClickCover(history.mangaId) },
+                    onClickCover = { history -> onClickCover(history) },
                     onClickResume = { history -> onClickResume(history.mangaId, history.chapterId) },
                     onClickDelete = { item -> onDialogChange(MangaHistoryScreenModel.Dialog.Delete(item)) },
-                    onClickFavorite = { history -> onClickFavorite(history.mangaId) },
+                    onClickFavorite = { history -> onClickFavorite(history) },
                 )
             }
         }
@@ -110,7 +110,7 @@ private fun MangaHistoryScreenContent(
 
 sealed interface MangaHistoryUiModel {
     data class Header(val date: LocalDate) : MangaHistoryUiModel
-    data class Item(val item: MangaHistoryWithRelations) : MangaHistoryUiModel
+    data class Item(val item: MangaHistoryWithRelations, val observation: Any? = null) : MangaHistoryUiModel
 }
 
 @PreviewLightDark

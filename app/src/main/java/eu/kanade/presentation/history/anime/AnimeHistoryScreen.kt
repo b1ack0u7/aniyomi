@@ -28,9 +28,9 @@ import java.time.LocalDate
 fun AnimeHistoryScreen(
     state: AnimeHistoryScreenModel.State,
     snackbarHostState: SnackbarHostState,
-    onClickCover: (animeId: Long) -> Unit,
+    onClickCover: (AnimeHistoryWithRelations) -> Unit,
     onClickResume: (animeId: Long, episodeId: Long) -> Unit,
-    onClickFavorite: (animeId: Long) -> Unit,
+    onClickFavorite: (AnimeHistoryWithRelations) -> Unit,
     onDialogChange: (AnimeHistoryScreenModel.Dialog?) -> Unit,
     searchQuery: String? = null,
 ) {
@@ -54,10 +54,10 @@ fun AnimeHistoryScreen(
                 AnimeHistoryScreenContent(
                     history = it,
                     contentPadding = contentPadding,
-                    onClickCover = { history -> onClickCover(history.animeId) },
+                    onClickCover = { history -> onClickCover(history) },
                     onClickResume = { history -> onClickResume(history.animeId, history.episodeId) },
                     onClickDelete = { item -> onDialogChange(AnimeHistoryScreenModel.Dialog.Delete(item)) },
-                    onClickFavorite = { history -> onClickFavorite(history.animeId) },
+                    onClickFavorite = { history -> onClickFavorite(history) },
                 )
             }
         }
@@ -111,7 +111,7 @@ private fun AnimeHistoryScreenContent(
 
 sealed interface AnimeHistoryUiModel {
     data class Header(val date: LocalDate) : AnimeHistoryUiModel
-    data class Item(val item: AnimeHistoryWithRelations) : AnimeHistoryUiModel
+    data class Item(val item: AnimeHistoryWithRelations, val observation: Any? = null) : AnimeHistoryUiModel
 }
 
 @PreviewLightDark

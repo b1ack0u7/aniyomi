@@ -50,17 +50,14 @@ import eu.kanade.tachiyomi.core.common.Constants
 import eu.kanade.tachiyomi.source.CatalogueSource
 import eu.kanade.tachiyomi.source.online.HttpSource
 import eu.kanade.tachiyomi.ui.browse.manga.extension.details.MangaSourcePreferencesScreen
-import eu.kanade.tachiyomi.ui.browse.manga.migration.search.MigrateMangaDialog
-import eu.kanade.tachiyomi.ui.browse.manga.migration.search.MigrateMangaDialogScreenModel
 import eu.kanade.tachiyomi.ui.browse.manga.source.browse.BrowseMangaSourceScreenModel.Listing
 import eu.kanade.tachiyomi.ui.category.CategoriesTab
-import eu.kanade.tachiyomi.ui.entries.manga.MangaScreen
 import eu.kanade.tachiyomi.ui.webview.WebViewScreen
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.launch
 import mihon.presentation.core.util.collectAsLazyPagingItems
-import tachiyomi.core.common.util.lang.launchIO
 import tachiyomi.domain.source.manga.model.StubMangaSource
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.components.material.Scaffold
@@ -68,6 +65,7 @@ import tachiyomi.presentation.core.components.material.padding
 import tachiyomi.presentation.core.i18n.stringResource
 import tachiyomi.presentation.core.screens.LoadingScreen
 import tachiyomi.source.local.entries.manga.LocalMangaSource
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class BrowseMangaSourceScreen(
     val sourceId: Long,
@@ -107,6 +105,7 @@ data class BrowseMangaSourceScreen(
         }
 
         val scope = rememberCoroutineScope()
+        val navigating = remember { AtomicBoolean(false) }
         val haptic = LocalHapticFeedback.current
         val uriHandler = LocalUriHandler.current
         val snackbarHostState = remember { SnackbarHostState() }
@@ -114,13 +113,22 @@ data class BrowseMangaSourceScreen(
         val onHelpClick = { uriHandler.openUri(LocalMangaSource.HELP_URL) }
         val onWebViewClick = f@{
             val source = screenModel.source as? HttpSource ?: return@f
-            navigator.push(
-                WebViewScreen(
-                    url = source.getHomeUrl(),
-                    initialTitle = source.name,
-                    sourceId = source.id,
-                ),
-            )
+            val host = navigator.lastItem
+            if (host == this@BrowseMangaSourceScreen && navigating.compareAndSet(false, true)) {
+                try {
+                    if (navigator.lastItem == host) {
+                        navigator.push(
+                            WebViewScreen(
+                                url = source.getHomeUrl(),
+                                initialTitle = source.name,
+                                sourceId = source.id,
+                            ),
+                        )
+                    }
+                } finally {
+                    navigating.set(false)
+                }
+            }
         }
 
         LaunchedEffect(screenModel.source) {
@@ -144,7 +152,18 @@ data class BrowseMangaSourceScreen(
                         navigateUp = navigateUp,
                         onWebViewClick = onWebViewClick,
                         onHelpClick = onHelpClick,
-                        onSettingsClick = { navigator.push(MangaSourcePreferencesScreen(sourceId)) },
+                        onSettingsClick = {
+                            val host = navigator.lastItem
+                            if (host == this@BrowseMangaSourceScreen && navigating.compareAndSet(false, true)) {
+                                try {
+                                    if (navigator.lastItem == host) {
+                                        navigator.push(MangaSourcePreferencesScreen(sourceId))
+                                    }
+                                } finally {
+                                    navigating.set(false)
+                                }
+                            }
+                        },
                         onSearch = screenModel::search,
                     )
 
@@ -228,86 +247,95 @@ data class BrowseMangaSourceScreen(
                 onWebViewClick = onWebViewClick,
                 onHelpClick = { uriHandler.openUri(Constants.URL_HELP) },
                 onLocalSourceHelpClick = onHelpClick,
-                onMangaClick = { navigator.push((MangaScreen(it.id, true))) },
-                onMangaLongClick = { manga ->
-                    scope.launchIO {
-                        val duplicateManga = screenModel.getDuplicateLibraryManga(manga)
-                        when {
-                            manga.favorite -> screenModel.setDialog(
-                                BrowseMangaSourceScreenModel.Dialog.RemoveManga(manga),
-                            )
-                            duplicateManga != null -> screenModel.setDialog(
-                                BrowseMangaSourceScreenModel.Dialog.AddDuplicateManga(
-                                    manga,
-                                    duplicateManga,
-                                ),
-                            )
-                            else -> screenModel.addFavorite(manga)
+                onMangaClick = { parent ->
+                    val host = navigator.lastItem
+                    if (host == this@BrowseMangaSourceScreen && navigating.compareAndSet(false, true)) {
+                        scope.launch {
+                            try {
+                                val destination = screenModel.navigation(parent)
+                                if (destination != null && navigator.lastItem == host) {
+                                    navigator.push(destination)
+                                }
+                            } finally {
+                                navigating.set(false)
+                            }
                         }
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     }
+                },
+                onMangaLongClick = { entry ->
+                    screenModel.favoriteClicked(entry)
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                 },
             )
         }
 
-        val onDismissRequest = { screenModel.setDialog(null) }
         when (val dialog = state.dialog) {
             is BrowseMangaSourceScreenModel.Dialog.Filter -> {
                 SourceFilterMangaDialog(
-                    onDismissRequest = onDismissRequest,
-                    filters = state.filters,
-                    onReset = screenModel::resetFilters,
-                    onFilter = { screenModel.search(filters = state.filters) },
-                    onUpdate = screenModel::setFilters,
+                    onDismissRequest = { screenModel.dismissDialog(dialog) },
+                    filters = dialog.filters,
+                    onReset = { screenModel.resetFilters(dialog) },
+                    onFilter = { screenModel.applyFilters(dialog) },
+                    onUpdate = { screenModel.setFilters(dialog, it) },
                 )
             }
             is BrowseMangaSourceScreenModel.Dialog.AddDuplicateManga -> {
                 DuplicateMangaDialog(
-                    onDismissRequest = onDismissRequest,
-                    onConfirm = { screenModel.addFavorite(dialog.manga) },
-                    onOpenManga = { navigator.push(MangaScreen(dialog.duplicate.id)) },
-                    onMigrate = {
-                        screenModel.setDialog(
-                            BrowseMangaSourceScreenModel.Dialog.Migrate(dialog.manga, dialog.duplicate),
-                        )
+                    onDismissRequest = { screenModel.dismissDialog(dialog) },
+                    dismissOnAction = false,
+                    onConfirm = { screenModel.confirmDuplicate(dialog) },
+                    onOpenManga = {
+                        screenModel.openDuplicate(dialog) {
+                            navigator.push(eu.kanade.tachiyomi.ui.entries.manga.MangaScreen(dialog.duplicate.id))
+                        }
                     },
+                    onMigrate = { screenModel.showMigrateDialog(dialog) },
                 )
             }
 
             is BrowseMangaSourceScreenModel.Dialog.Migrate -> {
-                MigrateMangaDialog(
+                eu.kanade.tachiyomi.ui.browse.manga.migration.search.MigrateMangaDialog(
                     oldManga = dialog.oldManga,
                     newManga = dialog.newManga,
-                    screenModel = MigrateMangaDialogScreenModel(),
-                    onDismissRequest = onDismissRequest,
-                    onClickTitle = { navigator.push(MangaScreen(dialog.oldManga.id)) },
+                    entry = dialog.entry,
+                    screenModel = rememberScreenModel(tag = dialog.entry?.id) {
+                        eu.kanade.tachiyomi.ui.browse.manga.migration.search.MigrateMangaDialogScreenModel()
+                    },
+                    onDismissRequest = { screenModel.dismissDialog(dialog) },
+                    onClickTitle = {
+                        navigator.push(eu.kanade.tachiyomi.ui.entries.manga.MangaScreen(dialog.oldManga.id))
+                    },
                     onPopScreen = {
-                        onDismissRequest()
+                        screenModel.dismissDialog(dialog)
+                        navigator.push(eu.kanade.tachiyomi.ui.entries.manga.MangaScreen(dialog.newManga.id))
                     },
                 )
             }
+
             is BrowseMangaSourceScreenModel.Dialog.RemoveManga -> {
                 RemoveEntryDialog(
-                    onDismissRequest = onDismissRequest,
-                    onConfirm = {
-                        screenModel.changeMangaFavorite(dialog.manga)
-                    },
+                    onDismissRequest = { screenModel.dismissDialog(dialog) },
+                    dismissOnAction = false,
+                    onConfirm = { screenModel.confirmRemoval(dialog) },
                     entryToRemove = dialog.manga.title,
                 )
             }
             is BrowseMangaSourceScreenModel.Dialog.ChangeMangaCategory -> {
-                ChangeCategoryDialog(
-                    initialSelection = dialog.initialSelection,
-                    onDismissRequest = onDismissRequest,
-                    onEditCategories = {
-                        navigator.push(CategoriesTab)
-                        CategoriesTab.showMangaCategory()
-                    },
-                    onConfirm = { include, _ ->
-                        screenModel.changeMangaFavorite(dialog.manga)
-                        screenModel.moveMangaToCategories(dialog.manga, include)
-                    },
-                )
+                androidx.compose.runtime.key(dialog.action) {
+                    ChangeCategoryDialog(
+                        initialSelection = dialog.initialSelection,
+                        onDismissRequest = { screenModel.dismissDialog(dialog) },
+                        allowEmptySelection = true,
+                        dismissOnAction = false,
+                        onEditCategories = {
+                            screenModel.leaveForCategories(dialog) {
+                                navigator.push(CategoriesTab)
+                                CategoriesTab.showMangaCategory()
+                            }
+                        },
+                        onConfirm = { include, _ -> screenModel.confirmCategories(dialog, include) },
+                    )
+                }
             }
             else -> {}
         }
