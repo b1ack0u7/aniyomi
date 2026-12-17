@@ -6,8 +6,20 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.core.net.toUri
+import aniyomi.domain.sync.causal.SecondaryContentIdentity
+import aniyomi.domain.sync.causal.Stack
+import eu.kanade.domain.source.anime.interactor.GetAnimeIncognitoState
+import eu.kanade.domain.source.manga.interactor.GetMangaIncognitoState
+import eu.kanade.domain.sync.NotificationCaptureBoundary
+import eu.kanade.domain.sync.NotificationMutationOrigins
+import eu.kanade.domain.sync.NotificationNavigation
+import eu.kanade.domain.sync.PublicNotificationActions
+import eu.kanade.domain.sync.SecondaryContentRows
+import eu.kanade.domain.sync.showNotificationActionBlocked
 import eu.kanade.tachiyomi.core.common.Constants
 import eu.kanade.tachiyomi.data.backup.restore.BackupRestoreJob
+import eu.kanade.tachiyomi.data.backup.restore.ReviewedBackupRestoreJob
+import eu.kanade.tachiyomi.data.download.NotificationDownloadProof
 import eu.kanade.tachiyomi.data.download.anime.AnimeDownloadManager
 import eu.kanade.tachiyomi.data.download.manga.MangaDownloadManager
 import eu.kanade.tachiyomi.data.library.LibraryUpdateType
@@ -15,15 +27,11 @@ import eu.kanade.tachiyomi.data.library.anime.AnimeLibraryUpdateJob
 import eu.kanade.tachiyomi.data.library.manga.MangaLibraryUpdateJob
 import eu.kanade.tachiyomi.data.updater.AppUpdateDownloadJob
 import eu.kanade.tachiyomi.ui.main.MainActivity
-import eu.kanade.tachiyomi.ui.player.PlayerActivity
-import eu.kanade.tachiyomi.ui.reader.ReaderActivity
 import eu.kanade.tachiyomi.util.system.cancelNotification
 import eu.kanade.tachiyomi.util.system.getParcelableExtraCompat
 import eu.kanade.tachiyomi.util.system.notificationManager
 import eu.kanade.tachiyomi.util.system.toShareIntent
-import eu.kanade.tachiyomi.util.system.toast
 import kotlinx.coroutines.runBlocking
-import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.util.lang.launchIO
 import tachiyomi.domain.download.service.DownloadPreferences
 import tachiyomi.domain.entries.anime.interactor.GetAnime
@@ -31,16 +39,11 @@ import tachiyomi.domain.entries.anime.model.Anime
 import tachiyomi.domain.entries.manga.interactor.GetManga
 import tachiyomi.domain.entries.manga.model.Manga
 import tachiyomi.domain.items.chapter.interactor.GetChapter
-import tachiyomi.domain.items.chapter.interactor.UpdateChapter
 import tachiyomi.domain.items.chapter.model.Chapter
-import tachiyomi.domain.items.chapter.model.toChapterUpdate
 import tachiyomi.domain.items.episode.interactor.GetEpisode
-import tachiyomi.domain.items.episode.interactor.UpdateEpisode
 import tachiyomi.domain.items.episode.model.Episode
-import tachiyomi.domain.items.episode.model.toEpisodeUpdate
 import tachiyomi.domain.source.anime.service.AnimeSourceManager
 import tachiyomi.domain.source.manga.service.MangaSourceManager
-import tachiyomi.i18n.aniyomi.AYMR
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import uy.kohesive.injekt.injectLazy
@@ -57,13 +60,32 @@ class NotificationReceiver : BroadcastReceiver() {
     private val getAnime: GetAnime by injectLazy()
     private val getChapter: GetChapter by injectLazy()
     private val getEpisode: GetEpisode by injectLazy()
-    private val updateChapter: UpdateChapter by injectLazy()
-    private val updateEpisode: UpdateEpisode by injectLazy()
     private val mangaDownloadManager: MangaDownloadManager by injectLazy()
     private val animeDownloadManager: AnimeDownloadManager by injectLazy()
 
     override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action in setOf(
+                ACTION_MARK_AS_READ,
+                ACTION_MARK_AS_SEEN,
+                ACTION_DOWNLOAD_CHAPTER,
+                ACTION_DOWNLOAD_EPISODE,
+            )
+        ) {
+            val token = intent.getStringExtra(EXTRA_MUTATION_ORIGIN)
+            val urls = intent.getStringArrayExtra(EXTRA_CHAPTER_URL)
+            if (token == null ||
+                intent.data != "aniyomi://secondary-action/$token".toUri() ||
+                urls == null ||
+                urls.isEmpty() ||
+                urls.size != urls.toSet().size
+            ) {
+                showNotificationActionBlocked()
+                return
+            }
+        }
         when (intent.action) {
+            ACTION_CANCEL_CONTENT_ORIGINS -> intent.getStringArrayExtra(EXTRA_CANCEL_ORIGINS)
+                ?.forEach(NotificationMutationOrigins.actions::cancel)
             // Dismiss notification
             ACTION_DISMISS_NOTIFICATION -> dismissNotification(
                 context,
@@ -101,88 +123,53 @@ class NotificationReceiver : BroadcastReceiver() {
             ACTION_START_APP_UPDATE -> startDownloadAppUpdate(context, intent)
             // Cancel downloading app update
             ACTION_CANCEL_APP_UPDATE_DOWNLOAD -> cancelDownloadAppUpdate(context)
-            // Open reader activity
-            ACTION_OPEN_CHAPTER -> {
-                openChapter(
-                    context,
-                    intent.getLongExtra(EXTRA_MANGA_ID, -1),
-                    intent.getLongExtra(EXTRA_CHAPTER_ID, -1),
-                )
-            }
-            // Open player activity
-            ACTION_OPEN_EPISODE -> {
-                openEpisode(
-                    context,
-                    intent.getLongExtra(EXTRA_MANGA_ID, -1),
-                    intent.getLongExtra(EXTRA_CHAPTER_ID, -1),
-                )
-            }
+            ACTION_OPEN_CHAPTER, ACTION_OPEN_EPISODE -> showNotificationActionBlocked()
             // Mark updated manga chapters as read
             ACTION_MARK_AS_READ -> {
-                val notificationId = intent.getIntExtra(EXTRA_NOTIFICATION_ID, -1)
-                if (notificationId > -1) {
-                    dismissNotification(
-                        context,
-                        notificationId,
-                        intent.getIntExtra(EXTRA_GROUP_ID, 0),
-                        intent.getStringExtra(EXTRA_NOTIFICATION_TAG),
-                    )
+                if (intent.getStringExtra(EXTRA_MUTATION_ORIGIN) == null) {
+                    showNotificationActionBlocked()
+                    return
                 }
                 val urls = intent.getStringArrayExtra(EXTRA_CHAPTER_URL) ?: return
                 val mangaId = intent.getLongExtra(EXTRA_MANGA_ID, -1)
                 if (mangaId > -1) {
-                    markAsRead(urls, mangaId)
+                    markAsRead(intent.getStringExtra(EXTRA_MUTATION_ORIGIN), urls, mangaId)
                 }
             }
             // Mark updated anime episodes as seen
             ACTION_MARK_AS_SEEN -> {
-                val notificationId = intent.getIntExtra(EXTRA_NOTIFICATION_ID, -1)
-                if (notificationId > -1) {
-                    dismissNotification(
-                        context,
-                        notificationId,
-                        intent.getIntExtra(EXTRA_GROUP_ID, 0),
-                        intent.getStringExtra(EXTRA_NOTIFICATION_TAG),
-                    )
+                if (intent.getStringExtra(EXTRA_MUTATION_ORIGIN) == null) {
+                    showNotificationActionBlocked()
+                    return
                 }
                 val urls = intent.getStringArrayExtra(EXTRA_CHAPTER_URL) ?: return
                 val animeId = intent.getLongExtra(EXTRA_MANGA_ID, -1)
                 if (animeId > -1) {
-                    markAsSeen(urls, animeId)
+                    markAsSeen(intent.getStringExtra(EXTRA_MUTATION_ORIGIN), urls, animeId)
                 }
             }
             // Download manga chapters
             ACTION_DOWNLOAD_CHAPTER -> {
-                val notificationId = intent.getIntExtra(EXTRA_NOTIFICATION_ID, -1)
-                if (notificationId > -1) {
-                    dismissNotification(
-                        context,
-                        notificationId,
-                        intent.getIntExtra(EXTRA_GROUP_ID, 0),
-                        intent.getStringExtra(EXTRA_NOTIFICATION_TAG),
-                    )
+                if (intent.getStringExtra(EXTRA_MUTATION_ORIGIN) == null) {
+                    showNotificationActionBlocked()
+                    return
                 }
                 val urls = intent.getStringArrayExtra(EXTRA_CHAPTER_URL) ?: return
                 val mangaId = intent.getLongExtra(EXTRA_MANGA_ID, -1)
                 if (mangaId > -1) {
-                    downloadChapters(urls, mangaId)
+                    downloadChapters(intent.getStringExtra(EXTRA_MUTATION_ORIGIN), urls, mangaId)
                 }
             }
             // Download anime episodes
             ACTION_DOWNLOAD_EPISODE -> {
-                val notificationId = intent.getIntExtra(EXTRA_NOTIFICATION_ID, -1)
-                if (notificationId > -1) {
-                    dismissNotification(
-                        context,
-                        notificationId,
-                        intent.getIntExtra(EXTRA_GROUP_ID, 0),
-                        intent.getStringExtra(EXTRA_NOTIFICATION_TAG),
-                    )
+                if (intent.getStringExtra(EXTRA_MUTATION_ORIGIN) == null) {
+                    showNotificationActionBlocked()
+                    return
                 }
                 val urls = intent.getStringArrayExtra(EXTRA_CHAPTER_URL) ?: return
                 val animeId = intent.getLongExtra(EXTRA_MANGA_ID, -1)
                 if (animeId > -1) {
-                    downloadEpisodes(urls, animeId)
+                    downloadEpisodes(intent.getStringExtra(EXTRA_MUTATION_ORIGIN), urls, animeId)
                 }
             }
         }
@@ -219,52 +206,13 @@ class NotificationReceiver : BroadcastReceiver() {
     }
 
     /**
-     * Starts reader activity
-     *
-     * @param context context of application
-     * @param mangaId id of manga
-     * @param chapterId id of chapter
-     */
-    private fun openChapter(context: Context, mangaId: Long, chapterId: Long) {
-        val manga = runBlocking { getManga.await(mangaId) }
-        val chapter = runBlocking { getChapter.await(chapterId) }
-        if (manga != null && chapter != null) {
-            val intent = ReaderActivity.newIntent(context, manga.id, chapter.id).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            }
-            context.startActivity(intent)
-        } else {
-            context.toast(context.stringResource(AYMR.strings.download_error))
-        }
-    }
-
-    /**
-     * Starts player activity
-     *
-     * @param context context of application
-     * @param animeId id of anime
-     * @param episodeId id of episode
-     */
-    private fun openEpisode(context: Context, animeId: Long, episodeId: Long) {
-        val anime = runBlocking { getAnime.await(animeId) }
-        val episode = runBlocking { getEpisode.await(episodeId) }
-        if (anime != null && episode != null) {
-            val intent = PlayerActivity.newIntent(context, anime.id, episode.id).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            }
-            context.startActivity(intent)
-        } else {
-            context.toast(context.stringResource(AYMR.strings.download_error))
-        }
-    }
-
-    /**
      * Method called when user wants to stop a backup restore job.
      *
      * @param context context of application
      */
     private fun cancelRestore(context: Context) {
         BackupRestoreJob.stop(context)
+        ReviewedBackupRestoreJob.stop(context)
     }
 
     /**
@@ -300,26 +248,107 @@ class NotificationReceiver : BroadcastReceiver() {
      * @param chapterUrls URLs of chapter to mark as read
      * @param mangaId id of manga
      */
-    private fun markAsRead(chapterUrls: Array<String>, mangaId: Long) {
+    private fun markAsRead(token: String?, urls: Array<String>, mangaId: Long) {
+        val origin = NotificationMutationOrigins.actions.take(
+            token,
+            Stack.MANGA,
+            mangaId,
+            urls.toSet(),
+            ACTION_MARK_AS_READ,
+        )
+        if (origin == null || origin.context == null || origin.selection == null) {
+            origin?.close()
+            showNotificationActionBlocked()
+            return
+        }
         val downloadPreferences: DownloadPreferences = Injekt.get()
         val sourceManager: MangaSourceManager = Injekt.get()
-
         launchIO {
-            val toUpdate = chapterUrls.mapNotNull { getChapter.await(it, mangaId) }
-                .map {
-                    val chapter = it.copy(read = true)
-                    if (downloadPreferences.removeAfterMarkedAsRead().get()) {
-                        val manga = getManga.await(mangaId)
-                        if (manga != null) {
-                            val source = sourceManager.get(manga.source)
-                            if (source != null) {
-                                mangaDownloadManager.deleteChapters(listOf(it), manga, source)
+            try {
+                val parent = getManga.await(mangaId) ?: return@launchIO
+                if (parent.source != origin.source || parent.url != origin.url) {
+                    origin.close()
+                    showNotificationActionBlocked()
+                    return@launchIO
+                }
+                val selected = urls.toSet().mapNotNull { getChapter.await(it, mangaId) }
+                if (selected.size != origin.itemUrls.size || !origin.validate()) {
+                    showNotificationActionBlocked()
+                    return@launchIO
+                }
+                if (origin.selection != null &&
+                    selected.map { it.id to it.url }.toSet() !=
+                    origin.selection.identities.map { it.itemId to it.itemUrl }.toSet()
+                ) {
+                    showNotificationActionBlocked()
+                    return@launchIO
+                }
+                val items = selected.filterNot { it.read }
+                if (items.isEmpty()) return@launchIO
+                val batch = origin.complete(
+                    origin.selection.identities.filter { identity -> items.any { it.id == identity.itemId } },
+                ) ?: return@launchIO
+                origin.commit(
+                    write = {
+                        val currentParent = getManga.await(mangaId)
+                        check(
+                            currentParent != null &&
+                                currentParent.source == origin.source &&
+                                currentParent.url == origin.url,
+                        ) {
+                            "Notification parent identity changed"
+                        }
+                        items.forEach { expected ->
+                            val current = getChapter.await(expected.id)
+                            check(current != null && current.mangaId == mangaId && current.url == expected.url) {
+                                "Notification child identity changed"
                             }
                         }
-                    }
-                    chapter.toChapterUpdate()
-                }
-            updateChapter.awaitAll(toUpdate)
+                        check(origin.gate.allow()) { "Notification origin closed" }
+                        check(origin.context.commit(batch))
+                    },
+                    effects = effects@{
+                        if (!downloadPreferences.removeAfterMarkedAsRead().get()) return@effects
+                        val currentParent = getManga.await(mangaId)
+                        if (!origin.gate.allow()) return@effects
+                        if (currentParent == null ||
+                            currentParent.source != origin.source ||
+                            currentParent.url != origin.url
+                        ) {
+                            return@effects
+                        }
+                        if (!origin.validate()) return@effects
+                        val completed = mutableListOf<Chapter>()
+                        items.forEach { expected ->
+                            val current = getChapter.await(expected.id)
+                            if (!origin.gate.allow()) return@effects
+                            if (current == null || current.mangaId != mangaId || current.url != expected.url) {
+                                return@effects
+                            }
+                            val identity = origin.selection.identities.singleOrNull { it.itemId == expected.id }
+                            if (current.read && (identity != null && batch.permitsEffects(identity))) {
+                                completed += current
+                            }
+                        }
+                        if (completed.isEmpty() || !origin.gate.allow()) return@effects
+                        val effectIdentities = origin.selection.identities.filter { identity ->
+                            completed.any { it.id == identity.itemId }
+                        }
+                        val source = sourceManager.get(currentParent.source) ?: return@effects
+                        mangaDownloadManager.deleteChapters(
+                            completed,
+                            currentParent,
+                            source,
+                            isCurrent = { origin.gate.allow() && batch.isCurrentContext },
+                            validate = { origin.validate() && effectIdentities.all(batch::permitsEffects) },
+                        ).join()
+                    },
+                )
+            } catch (_: Exception) {
+                showNotificationActionBlocked()
+            } finally {
+                origin.close()
+            }
         }
     }
 
@@ -329,26 +358,107 @@ class NotificationReceiver : BroadcastReceiver() {
      * @param episodeUrls URLs of episodes to mark as seen
      * @param animeId id of anime
      */
-    private fun markAsSeen(episodeUrls: Array<String>, animeId: Long) {
+    private fun markAsSeen(token: String?, urls: Array<String>, animeId: Long) {
+        val origin = NotificationMutationOrigins.actions.take(
+            token,
+            Stack.ANIME,
+            animeId,
+            urls.toSet(),
+            ACTION_MARK_AS_SEEN,
+        )
+        if (origin == null || origin.context == null || origin.selection == null) {
+            origin?.close()
+            showNotificationActionBlocked()
+            return
+        }
         val downloadPreferences: DownloadPreferences = Injekt.get()
         val sourceManager: AnimeSourceManager = Injekt.get()
-
         launchIO {
-            val toUpdate = episodeUrls.mapNotNull { getEpisode.await(it, animeId) }
-                .map {
-                    val episode = it.copy(seen = true)
-                    if (downloadPreferences.removeAfterMarkedAsRead().get()) {
-                        val anime = getAnime.await(animeId)
-                        if (anime != null) {
-                            val source = sourceManager.get(anime.source)
-                            if (source != null) {
-                                animeDownloadManager.deleteEpisodes(listOf(it), anime, source)
+            try {
+                val parent = getAnime.await(animeId) ?: return@launchIO
+                if (parent.source != origin.source || parent.url != origin.url) {
+                    origin.close()
+                    showNotificationActionBlocked()
+                    return@launchIO
+                }
+                val selected = urls.toSet().mapNotNull { getEpisode.await(it, animeId) }
+                if (selected.size != origin.itemUrls.size || !origin.validate()) {
+                    showNotificationActionBlocked()
+                    return@launchIO
+                }
+                if (origin.selection != null &&
+                    selected.map { it.id to it.url }.toSet() !=
+                    origin.selection.identities.map { it.itemId to it.itemUrl }.toSet()
+                ) {
+                    showNotificationActionBlocked()
+                    return@launchIO
+                }
+                val items = selected.filterNot { it.seen }
+                if (items.isEmpty()) return@launchIO
+                val batch = origin.complete(
+                    origin.selection.identities.filter { identity -> items.any { it.id == identity.itemId } },
+                ) ?: return@launchIO
+                origin.commit(
+                    write = {
+                        val currentParent = getAnime.await(animeId)
+                        check(
+                            currentParent != null &&
+                                currentParent.source == origin.source &&
+                                currentParent.url == origin.url,
+                        ) {
+                            "Notification parent identity changed"
+                        }
+                        items.forEach { expected ->
+                            val current = getEpisode.await(expected.id)
+                            check(current != null && current.animeId == animeId && current.url == expected.url) {
+                                "Notification child identity changed"
                             }
                         }
-                    }
-                    episode.toEpisodeUpdate()
-                }
-            updateEpisode.awaitAll(toUpdate)
+                        check(origin.gate.allow()) { "Notification origin closed" }
+                        check(origin.context.commit(batch))
+                    },
+                    effects = effects@{
+                        if (!downloadPreferences.removeAfterMarkedAsRead().get()) return@effects
+                        val currentParent = getAnime.await(animeId)
+                        if (!origin.gate.allow()) return@effects
+                        if (currentParent == null ||
+                            currentParent.source != origin.source ||
+                            currentParent.url != origin.url
+                        ) {
+                            return@effects
+                        }
+                        if (!origin.validate()) return@effects
+                        val completed = mutableListOf<Episode>()
+                        items.forEach { expected ->
+                            val current = getEpisode.await(expected.id)
+                            if (!origin.gate.allow()) return@effects
+                            if (current == null || current.animeId != animeId || current.url != expected.url) {
+                                return@effects
+                            }
+                            val identity = origin.selection.identities.singleOrNull { it.itemId == expected.id }
+                            if (current.seen && (identity != null && batch.permitsEffects(identity))) {
+                                completed += current
+                            }
+                        }
+                        if (completed.isEmpty() || !origin.gate.allow()) return@effects
+                        val effectIdentities = origin.selection.identities.filter { identity ->
+                            completed.any { it.id == identity.itemId }
+                        }
+                        val source = sourceManager.get(currentParent.source) ?: return@effects
+                        animeDownloadManager.deleteEpisodes(
+                            completed,
+                            currentParent,
+                            source,
+                            isCurrent = { origin.gate.allow() && batch.isCurrentContext },
+                            validate = { origin.validate() && effectIdentities.all(batch::permitsEffects) },
+                        ).join()
+                    },
+                )
+            } catch (_: Exception) {
+                showNotificationActionBlocked()
+            } finally {
+                origin.close()
+            }
         }
     }
 
@@ -358,11 +468,54 @@ class NotificationReceiver : BroadcastReceiver() {
      * @param chapterUrls URLs of chapter to download
      * @param mangaId id of manga
      */
-    private fun downloadChapters(chapterUrls: Array<String>, mangaId: Long) {
+    private fun downloadChapters(token: String?, urls: Array<String>, mangaId: Long) {
+        val origin = NotificationMutationOrigins.actions.take(
+            token,
+            Stack.MANGA,
+            mangaId,
+            urls.toSet(),
+            ACTION_DOWNLOAD_CHAPTER,
+        )
+        if (origin == null || origin.context == null || origin.selection == null) {
+            origin?.close()
+            showNotificationActionBlocked()
+            return
+        }
         launchIO {
-            val manga = getManga.await(mangaId) ?: return@launchIO
-            val chapters = chapterUrls.mapNotNull { getChapter.await(it, mangaId) }
-            mangaDownloadManager.downloadChapters(manga, chapters)
+            try {
+                val parent = getManga.await(mangaId) ?: return@launchIO
+                if (parent.source != origin.source || parent.url != origin.url) {
+                    showNotificationActionBlocked()
+                    return@launchIO
+                }
+                val items = urls.toSet().mapNotNull { getChapter.await(it, mangaId) }
+                if (items.size != origin.itemUrls.size || !origin.validate()) {
+                    showNotificationActionBlocked()
+                    return@launchIO
+                }
+                if (origin.selection != null &&
+                    items.map { it.id to it.url }.toSet() !=
+                    origin.selection.identities.map { it.itemId to it.itemUrl }.toSet()
+                ) {
+                    showNotificationActionBlocked()
+                    return@launchIO
+                }
+                val proofs = NotificationDownloadProof.capture(origin)
+                if (proofs == null) {
+                    showNotificationActionBlocked()
+                    return@launchIO
+                }
+                mangaDownloadManager.downloadChapters(
+                    parent,
+                    items,
+                    isCurrent = { runBlocking { origin.validate() } },
+                    notificationProofs = proofs,
+                )
+            } catch (_: Exception) {
+                showNotificationActionBlocked()
+            } finally {
+                origin.close()
+            }
         }
     }
 
@@ -372,16 +525,204 @@ class NotificationReceiver : BroadcastReceiver() {
      * @param episodeUrls URLs of episode to download
      * @param animeId id of manga
      */
-    private fun downloadEpisodes(episodeUrls: Array<String>, animeId: Long) {
+    private fun downloadEpisodes(token: String?, urls: Array<String>, animeId: Long) {
+        val origin = NotificationMutationOrigins.actions.take(
+            token,
+            Stack.ANIME,
+            animeId,
+            urls.toSet(),
+            ACTION_DOWNLOAD_EPISODE,
+        )
+        if (origin == null || origin.context == null || origin.selection == null) {
+            origin?.close()
+            showNotificationActionBlocked()
+            return
+        }
         launchIO {
-            val anime = getAnime.await(animeId) ?: return@launchIO
-            val episodes = episodeUrls.mapNotNull { getEpisode.await(it, animeId) }
-            animeDownloadManager.downloadEpisodes(anime, episodes)
+            try {
+                val parent = getAnime.await(animeId) ?: return@launchIO
+                if (parent.source != origin.source || parent.url != origin.url) {
+                    showNotificationActionBlocked()
+                    return@launchIO
+                }
+                val items = urls.toSet().mapNotNull { getEpisode.await(it, animeId) }
+                if (items.size != origin.itemUrls.size || !origin.validate()) {
+                    showNotificationActionBlocked()
+                    return@launchIO
+                }
+                if (origin.selection != null &&
+                    items.map { it.id to it.url }.toSet() !=
+                    origin.selection.identities.map { it.itemId to it.itemUrl }.toSet()
+                ) {
+                    showNotificationActionBlocked()
+                    return@launchIO
+                }
+                val proofs = NotificationDownloadProof.capture(origin)
+                if (proofs == null) {
+                    showNotificationActionBlocked()
+                    return@launchIO
+                }
+                animeDownloadManager.downloadEpisodes(
+                    parent,
+                    items,
+                    isCurrent = { runBlocking { origin.validate() } },
+                    notificationProofs = proofs,
+                )
+            } catch (_: Exception) {
+                showNotificationActionBlocked()
+            } finally {
+                origin.close()
+            }
         }
     }
 
     companion object {
+        internal suspend fun observedNotificationRows(
+            stack: Stack,
+            requested: List<SecondaryContentIdentity>,
+            owner: PublicNotificationActions.NotificationOwner?,
+        ): List<SecondaryContentIdentity>? {
+            val catalogItems = owner?.catalogItems ?: return SecondaryContentRows.identities(stack, requested)
+            if (owner.stack != stack || requested.any { it.editionId != owner.parentId }) return null
+            val observed = requested.map { target ->
+                val item = catalogItems.firstOrNull {
+                    it.editionId == target.editionId &&
+                        it.sourceId == target.sourceId &&
+                        it.url == target.url &&
+                        (target.itemId == -1L || it.itemId == target.itemId && it.itemUrl == target.itemUrl)
+                } ?: return null
+                if (target.itemId == -1L) {
+                    item.copy(itemId = -1L, itemUrl = null, itemGeneration = null, itemBindings = null)
+                } else {
+                    item
+                }
+            }
+            return observed.takeIf { it.isNotEmpty() && SecondaryContentRows.current(stack, it) }
+        }
+
+        private fun captureContentOrigin(
+            stack: Stack,
+            parentId: Long,
+            source: Long,
+            url: String,
+            privateNow: () -> Boolean,
+            changes: kotlinx.coroutines.flow.Flow<Boolean>,
+            items: List<SecondaryContentIdentity>,
+            action: String,
+            notificationOwner: PublicNotificationActions.NotificationOwner?,
+        ): String? = runBlocking {
+            val boundary = NotificationCaptureBoundary(privateNow)
+            fun current() = boundary.current() &&
+                (notificationOwner == null || NotificationMutationOrigins.actions.current(notificationOwner))
+            if (!current()) return@runBlocking null
+            if (!boundary.observeTargets(stack, items)) return@runBlocking null
+            try {
+                val identities = observedNotificationRows(stack, items, notificationOwner) ?: return@runBlocking null
+                if (!current() || !boundary.validate()) return@runBlocking null
+                val token = NotificationMutationOrigins.actions.captureContent(
+                    stack, parentId, source, url, privateNow, changes, NotificationMutationOrigins.scope,
+                    identities, action, captureCurrent = ::current,
+                )
+                if (current() && boundary.validate()) {
+                    token
+                } else {
+                    NotificationMutationOrigins.actions.cancel(token)
+                    null
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        private fun navigationPendingActivity(
+            context: Context,
+            stack: Stack,
+            identity: SecondaryContentIdentity,
+            groupId: Int,
+            owner: PublicNotificationActions.NotificationOwner?,
+        ): PendingIntent {
+            val action = if (identity.itemId == -1L) {
+                NotificationNavigation.OPEN_TITLE
+            } else {
+                NotificationNavigation.OPEN_ITEM
+            }
+            val token = runCatching {
+                runBlocking {
+                    val privateNow: () -> Boolean
+                    val changes: kotlinx.coroutines.flow.Flow<Boolean>
+                    when (stack) {
+                        Stack.MANGA -> {
+                            val incognito: GetMangaIncognitoState = Injekt.get()
+                            privateNow = { incognito.await(identity.sourceId) }
+                            changes = incognito.subscribe(identity.sourceId)
+                        }
+                        Stack.ANIME -> {
+                            val incognito: GetAnimeIncognitoState = Injekt.get()
+                            privateNow = { incognito.await(identity.sourceId) }
+                            changes = incognito.subscribe(identity.sourceId)
+                        }
+                    }
+                    val boundary = NotificationCaptureBoundary(privateNow)
+                    fun current() = boundary.current() &&
+                        (owner == null || NotificationMutationOrigins.actions.current(owner))
+                    if (!current() || !boundary.observeTargets(stack, listOf(identity))) return@runBlocking null
+                    try {
+                        val physical = observedNotificationRows(stack, listOf(identity), owner)?.single()
+                            ?: return@runBlocking null
+                        if (!current() || !boundary.validate()) return@runBlocking null
+                        val captured = NotificationMutationOrigins.actions.captureNavigation(
+                            stack, identity.editionId, identity.sourceId, identity.url, privateNow, changes,
+                            NotificationMutationOrigins.scope, physical, action, groupId, ::current,
+                        )
+                        if (current() && boundary.validate()) {
+                            captured
+                        } else {
+                            NotificationMutationOrigins.actions.cancel(captured)
+                            null
+                        }
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+            }.getOrNull()
+            val intent = Intent(context, NotificationNavigationActivity::class.java)
+                .setAction(action)
+                .setData("aniyomi://secondary-navigation/${token ?: java.util.UUID.randomUUID()}".toUri())
+            return PendingIntent.getActivity(
+                context,
+                intent.data.hashCode(),
+                intent,
+                PendingIntent.FLAG_IMMUTABLE,
+            )
+        }
+
+        @JvmOverloads
+        internal fun contentNotificationDismissPendingBroadcast(
+            context: Context,
+            stack: Stack,
+            parentId: Long,
+            owner: PublicNotificationActions.NotificationOwner? = null,
+        ): PendingIntent {
+            val intent = Intent(context, NotificationReceiver::class.java).apply {
+                action = ACTION_CANCEL_CONTENT_ORIGINS
+                putExtra(
+                    EXTRA_CANCEL_ORIGINS,
+                    NotificationMutationOrigins.actions.currentTokens(stack, parentId, owner),
+                )
+                data = "aniyomi://secondary-dismiss/${java.util.UUID.randomUUID()}".toUri()
+            }
+            return PendingIntent.getBroadcast(
+                context,
+                intent.data.hashCode(),
+                intent,
+                PendingIntent.FLAG_IMMUTABLE,
+            )
+        }
+
         private const val NAME = "NotificationReceiver"
+        private const val EXTRA_MUTATION_ORIGIN = "secondary_mutation_origin"
+        private const val EXTRA_CANCEL_ORIGINS = "secondary_cancel_origins"
+        private const val ACTION_CANCEL_CONTENT_ORIGINS = "$ID.$NAME.CANCEL_CONTENT_ORIGINS"
 
         private const val ACTION_SHARE_IMAGE = "$ID.$NAME.SHARE_IMAGE"
 
@@ -621,16 +962,19 @@ class NotificationReceiver : BroadcastReceiver() {
          * @param anime anime of episode
          * @param episode episode that needs to be opened
          */
-        internal fun openEpisodePendingActivity(context: Context, anime: Anime, episode: Episode): PendingIntent {
-            val newIntent = PlayerActivity.newIntent(context, anime.id, episode.id)
-                .setData("aniyomi://library-update/${LibraryUpdateType.ANIME.notificationTag(anime.id)}".toUri())
-            return PendingIntent.getActivity(
-                context,
-                anime.id.hashCode(),
-                newIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
-        }
+        @JvmOverloads
+        internal fun openEpisodePendingActivity(
+            context: Context,
+            anime: Anime,
+            episode: Episode,
+            notificationOwner: PublicNotificationActions.NotificationOwner? = null,
+        ): PendingIntent = navigationPendingActivity(
+            context,
+            Stack.ANIME,
+            SecondaryContentIdentity(anime.id, anime.source, anime.url, episode.id, episode.url),
+            0,
+            notificationOwner,
+        )
 
         /**
          * Returns [PendingIntent] that opens the anime info controller.
@@ -638,22 +982,19 @@ class NotificationReceiver : BroadcastReceiver() {
          * @param context context of application
          * @param anime anime of episode
          */
-        internal fun openEpisodePendingActivity(context: Context, anime: Anime, groupId: Int): PendingIntent {
-            val newIntent =
-                Intent(context, MainActivity::class.java).setAction(Constants.SHORTCUT_ANIME)
-                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                    .putExtra(Constants.ANIME_EXTRA, anime.id)
-                    .putExtra("notificationId", anime.id.hashCode())
-                    .putExtra(EXTRA_NOTIFICATION_TAG, LibraryUpdateType.ANIME.notificationTag(anime.id))
-                    .setData("aniyomi://library-update/${LibraryUpdateType.ANIME.notificationTag(anime.id)}".toUri())
-                    .putExtra("groupId", groupId)
-            return PendingIntent.getActivity(
-                context,
-                anime.id.hashCode(),
-                newIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
-        }
+        @JvmOverloads
+        internal fun openEpisodePendingActivity(
+            context: Context,
+            anime: Anime,
+            groupId: Int,
+            notificationOwner: PublicNotificationActions.NotificationOwner? = null,
+        ): PendingIntent = navigationPendingActivity(
+            context,
+            Stack.ANIME,
+            SecondaryContentIdentity(anime.id, anime.source, anime.url),
+            groupId,
+            notificationOwner,
+        )
 
         /**
          * Returns [PendingIntent] that marks an episode as seen and deletes it if preferred
@@ -661,24 +1002,42 @@ class NotificationReceiver : BroadcastReceiver() {
          * @param context context of application
          * @param anime anime of episode
          */
+        @JvmOverloads
         internal fun markAsViewedPendingBroadcast(
             context: Context,
             anime: Anime,
             episodes: Array<Episode>,
             groupId: Int,
+            notificationOwner: PublicNotificationActions.NotificationOwner? = null,
         ): PendingIntent {
+            val incognito: GetAnimeIncognitoState = Injekt.get()
+            val urls = episodes.map { it.url }.toSet()
+            val token = captureContentOrigin(
+                Stack.ANIME,
+                anime.id,
+                anime.source,
+                anime.url,
+                { incognito.await(anime.source) },
+                incognito.subscribe(anime.source),
+                episodes.map { SecondaryContentIdentity(anime.id, anime.source, anime.url, it.id, it.url) },
+                ACTION_MARK_AS_SEEN,
+                notificationOwner,
+            )
             val newIntent = Intent(context, NotificationReceiver::class.java).apply {
                 action = ACTION_MARK_AS_SEEN
-                putExtra(EXTRA_CHAPTER_URL, episodes.map { it.url }.toTypedArray())
-                putExtra(EXTRA_MANGA_ID, anime.id)
-                putExtra(EXTRA_NOTIFICATION_ID, anime.id.hashCode())
-                putExtra(EXTRA_NOTIFICATION_TAG, LibraryUpdateType.ANIME.notificationTag(anime.id))
-                data = "aniyomi://library-update/${LibraryUpdateType.ANIME.notificationTag(anime.id)}".toUri()
-                putExtra(EXTRA_GROUP_ID, groupId)
+                if (token != null) {
+                    putExtra(EXTRA_MUTATION_ORIGIN, token)
+                    putExtra(EXTRA_CHAPTER_URL, urls.toTypedArray())
+                    putExtra(EXTRA_MANGA_ID, anime.id)
+                    putExtra(EXTRA_NOTIFICATION_ID, anime.id.hashCode())
+                    putExtra(EXTRA_NOTIFICATION_TAG, LibraryUpdateType.ANIME.notificationTag(anime.id))
+                    putExtra(EXTRA_GROUP_ID, groupId)
+                }
+                data = "aniyomi://secondary-action/${token ?: java.util.UUID.randomUUID()}".toUri()
             }
             return PendingIntent.getBroadcast(
                 context,
-                anime.id.hashCode(),
+                newIntent.data.hashCode(),
                 newIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
@@ -691,16 +1050,19 @@ class NotificationReceiver : BroadcastReceiver() {
          * @param manga manga of chapter
          * @param chapter chapter that needs to be opened
          */
-        internal fun openChapterPendingActivity(context: Context, manga: Manga, chapter: Chapter): PendingIntent {
-            val newIntent = ReaderActivity.newIntent(context, manga.id, chapter.id)
-                .setData("aniyomi://library-update/${LibraryUpdateType.MANGA.notificationTag(manga.id)}".toUri())
-            return PendingIntent.getActivity(
-                context,
-                manga.id.hashCode(),
-                newIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
-        }
+        @JvmOverloads
+        internal fun openChapterPendingActivity(
+            context: Context,
+            manga: Manga,
+            chapter: Chapter,
+            notificationOwner: PublicNotificationActions.NotificationOwner? = null,
+        ): PendingIntent = navigationPendingActivity(
+            context,
+            Stack.MANGA,
+            SecondaryContentIdentity(manga.id, manga.source, manga.url, chapter.id, chapter.url),
+            0,
+            notificationOwner,
+        )
 
         /**
          * Returns [PendingIntent] that opens the manga info controller.
@@ -708,22 +1070,19 @@ class NotificationReceiver : BroadcastReceiver() {
          * @param context context of application
          * @param manga manga of chapter
          */
-        internal fun openChapterPendingActivity(context: Context, manga: Manga, groupId: Int): PendingIntent {
-            val newIntent =
-                Intent(context, MainActivity::class.java).setAction(Constants.SHORTCUT_MANGA)
-                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                    .putExtra(Constants.MANGA_EXTRA, manga.id)
-                    .putExtra("notificationId", manga.id.hashCode())
-                    .putExtra(EXTRA_NOTIFICATION_TAG, LibraryUpdateType.MANGA.notificationTag(manga.id))
-                    .setData("aniyomi://library-update/${LibraryUpdateType.MANGA.notificationTag(manga.id)}".toUri())
-                    .putExtra("groupId", groupId)
-            return PendingIntent.getActivity(
-                context,
-                manga.id.hashCode(),
-                newIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
-        }
+        @JvmOverloads
+        internal fun openChapterPendingActivity(
+            context: Context,
+            manga: Manga,
+            groupId: Int,
+            notificationOwner: PublicNotificationActions.NotificationOwner? = null,
+        ): PendingIntent = navigationPendingActivity(
+            context,
+            Stack.MANGA,
+            SecondaryContentIdentity(manga.id, manga.source, manga.url),
+            groupId,
+            notificationOwner,
+        )
 
         /**
          * Returns [PendingIntent] that marks a chapter as read and deletes it if preferred
@@ -731,24 +1090,42 @@ class NotificationReceiver : BroadcastReceiver() {
          * @param context context of application
          * @param manga manga of chapter
          */
+        @JvmOverloads
         internal fun markAsViewedPendingBroadcast(
             context: Context,
             manga: Manga,
             chapters: Array<Chapter>,
             groupId: Int,
+            notificationOwner: PublicNotificationActions.NotificationOwner? = null,
         ): PendingIntent {
+            val incognito: GetMangaIncognitoState = Injekt.get()
+            val urls = chapters.map { it.url }.toSet()
+            val token = captureContentOrigin(
+                Stack.MANGA,
+                manga.id,
+                manga.source,
+                manga.url,
+                { incognito.await(manga.source) },
+                incognito.subscribe(manga.source),
+                chapters.map { SecondaryContentIdentity(manga.id, manga.source, manga.url, it.id, it.url) },
+                ACTION_MARK_AS_READ,
+                notificationOwner,
+            )
             val newIntent = Intent(context, NotificationReceiver::class.java).apply {
                 action = ACTION_MARK_AS_READ
-                putExtra(EXTRA_CHAPTER_URL, chapters.map { it.url }.toTypedArray())
-                putExtra(EXTRA_MANGA_ID, manga.id)
-                putExtra(EXTRA_NOTIFICATION_ID, manga.id.hashCode())
-                putExtra(EXTRA_NOTIFICATION_TAG, LibraryUpdateType.MANGA.notificationTag(manga.id))
-                data = "aniyomi://library-update/${LibraryUpdateType.MANGA.notificationTag(manga.id)}".toUri()
-                putExtra(EXTRA_GROUP_ID, groupId)
+                if (token != null) {
+                    putExtra(EXTRA_MUTATION_ORIGIN, token)
+                    putExtra(EXTRA_CHAPTER_URL, urls.toTypedArray())
+                    putExtra(EXTRA_MANGA_ID, manga.id)
+                    putExtra(EXTRA_NOTIFICATION_ID, manga.id.hashCode())
+                    putExtra(EXTRA_NOTIFICATION_TAG, LibraryUpdateType.MANGA.notificationTag(manga.id))
+                    putExtra(EXTRA_GROUP_ID, groupId)
+                }
+                data = "aniyomi://secondary-action/${token ?: java.util.UUID.randomUUID()}".toUri()
             }
             return PendingIntent.getBroadcast(
                 context,
-                manga.id.hashCode(),
+                newIntent.data.hashCode(),
                 newIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
@@ -760,24 +1137,42 @@ class NotificationReceiver : BroadcastReceiver() {
          * @param context context of application
          * @param manga manga of chapter
          */
+        @JvmOverloads
         internal fun downloadChaptersPendingBroadcast(
             context: Context,
             manga: Manga,
             chapters: Array<Chapter>,
             groupId: Int,
+            notificationOwner: PublicNotificationActions.NotificationOwner? = null,
         ): PendingIntent {
+            val incognito: GetMangaIncognitoState = Injekt.get()
+            val urls = chapters.map { it.url }.toSet()
+            val token = captureContentOrigin(
+                Stack.MANGA,
+                manga.id,
+                manga.source,
+                manga.url,
+                { incognito.await(manga.source) },
+                incognito.subscribe(manga.source),
+                chapters.map { SecondaryContentIdentity(manga.id, manga.source, manga.url, it.id, it.url) },
+                ACTION_DOWNLOAD_CHAPTER,
+                notificationOwner,
+            )
             val newIntent = Intent(context, NotificationReceiver::class.java).apply {
                 action = ACTION_DOWNLOAD_CHAPTER
-                putExtra(EXTRA_CHAPTER_URL, chapters.map { it.url }.toTypedArray())
-                putExtra(EXTRA_MANGA_ID, manga.id)
-                putExtra(EXTRA_NOTIFICATION_ID, manga.id.hashCode())
-                putExtra(EXTRA_NOTIFICATION_TAG, LibraryUpdateType.MANGA.notificationTag(manga.id))
-                data = "aniyomi://library-update/${LibraryUpdateType.MANGA.notificationTag(manga.id)}".toUri()
-                putExtra(EXTRA_GROUP_ID, groupId)
+                if (token != null) {
+                    putExtra(EXTRA_MUTATION_ORIGIN, token)
+                    putExtra(EXTRA_CHAPTER_URL, urls.toTypedArray())
+                    putExtra(EXTRA_MANGA_ID, manga.id)
+                    putExtra(EXTRA_NOTIFICATION_ID, manga.id.hashCode())
+                    putExtra(EXTRA_NOTIFICATION_TAG, LibraryUpdateType.MANGA.notificationTag(manga.id))
+                    putExtra(EXTRA_GROUP_ID, groupId)
+                }
+                data = "aniyomi://secondary-action/${token ?: java.util.UUID.randomUUID()}".toUri()
             }
             return PendingIntent.getBroadcast(
                 context,
-                manga.id.hashCode(),
+                newIntent.data.hashCode(),
                 newIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
@@ -789,24 +1184,42 @@ class NotificationReceiver : BroadcastReceiver() {
          * @param context context of application
          * @param anime anime of episode
          */
+        @JvmOverloads
         internal fun downloadEpisodesPendingBroadcast(
             context: Context,
             anime: Anime,
             episodes: Array<Episode>,
             groupId: Int,
+            notificationOwner: PublicNotificationActions.NotificationOwner? = null,
         ): PendingIntent {
+            val incognito: GetAnimeIncognitoState = Injekt.get()
+            val urls = episodes.map { it.url }.toSet()
+            val token = captureContentOrigin(
+                Stack.ANIME,
+                anime.id,
+                anime.source,
+                anime.url,
+                { incognito.await(anime.source) },
+                incognito.subscribe(anime.source),
+                episodes.map { SecondaryContentIdentity(anime.id, anime.source, anime.url, it.id, it.url) },
+                ACTION_DOWNLOAD_EPISODE,
+                notificationOwner,
+            )
             val newIntent = Intent(context, NotificationReceiver::class.java).apply {
                 action = ACTION_DOWNLOAD_EPISODE
-                putExtra(EXTRA_CHAPTER_URL, episodes.map { it.url }.toTypedArray())
-                putExtra(EXTRA_MANGA_ID, anime.id)
-                putExtra(EXTRA_NOTIFICATION_ID, anime.id.hashCode())
-                putExtra(EXTRA_NOTIFICATION_TAG, LibraryUpdateType.ANIME.notificationTag(anime.id))
-                data = "aniyomi://library-update/${LibraryUpdateType.ANIME.notificationTag(anime.id)}".toUri()
-                putExtra(EXTRA_GROUP_ID, groupId)
+                if (token != null) {
+                    putExtra(EXTRA_MUTATION_ORIGIN, token)
+                    putExtra(EXTRA_CHAPTER_URL, urls.toTypedArray())
+                    putExtra(EXTRA_MANGA_ID, anime.id)
+                    putExtra(EXTRA_NOTIFICATION_ID, anime.id.hashCode())
+                    putExtra(EXTRA_NOTIFICATION_TAG, LibraryUpdateType.ANIME.notificationTag(anime.id))
+                    putExtra(EXTRA_GROUP_ID, groupId)
+                }
+                data = "aniyomi://secondary-action/${token ?: java.util.UUID.randomUUID()}".toUri()
             }
             return PendingIntent.getBroadcast(
                 context,
-                anime.id.hashCode(),
+                newIntent.data.hashCode(),
                 newIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )

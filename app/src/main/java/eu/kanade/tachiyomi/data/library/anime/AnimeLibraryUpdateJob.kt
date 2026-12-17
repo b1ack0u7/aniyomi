@@ -14,15 +14,33 @@ import androidx.work.WorkInfo
 import androidx.work.WorkQuery
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import aniyomi.domain.sync.causal.CatalogMutationPolicy
+import aniyomi.domain.sync.causal.Stack
+import eu.kanade.domain.base.BasePreferences
 import eu.kanade.domain.entries.anime.interactor.UpdateAnime
+import eu.kanade.domain.entries.anime.model.isInitialCatalogHydration
 import eu.kanade.domain.entries.anime.model.toSAnime
 import eu.kanade.domain.items.episode.interactor.SyncEpisodesWithSource
+import eu.kanade.domain.source.anime.interactor.GetAnimeIncognitoState
+import eu.kanade.domain.sync.AnimeCatalogRefresh
+import eu.kanade.domain.sync.CatalogRefreshExpired
+import eu.kanade.domain.sync.CatalogRefreshResult
+import eu.kanade.domain.sync.CatalogUpdateRestrictions
+import eu.kanade.domain.sync.CategoryReferenceUse
+import eu.kanade.domain.sync.LocalCategoryReferences
 import eu.kanade.presentation.util.formattedMessage
 import eu.kanade.tachiyomi.animesource.model.AnimeUpdateStrategy
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.data.cache.AnimeBackgroundCache
 import eu.kanade.tachiyomi.data.cache.AnimeCoverCache
 import eu.kanade.tachiyomi.data.download.anime.AnimeDownloadManager
+import eu.kanade.tachiyomi.data.library.CategoryReferencesPending
+import eu.kanade.tachiyomi.data.library.CategoryUpdateOrigin
+import eu.kanade.tachiyomi.data.library.CategoryUpdateRequest
+import eu.kanade.tachiyomi.data.library.CategoryUpdateRequestExpired
+import eu.kanade.tachiyomi.data.library.HYDRATION_BATCH_LIMIT
+import eu.kanade.tachiyomi.data.library.HYDRATION_CONCURRENCY
+import eu.kanade.tachiyomi.data.library.HYDRATION_NEXT_BATCH_DELAY_SECONDS
 import eu.kanade.tachiyomi.data.library.LibraryUpdateProgress
 import eu.kanade.tachiyomi.data.library.LibraryUpdateRetryController
 import eu.kanade.tachiyomi.data.library.LibraryUpdateRetryJob
@@ -30,7 +48,11 @@ import eu.kanade.tachiyomi.data.library.LibraryUpdateRetryStore
 import eu.kanade.tachiyomi.data.library.LibraryUpdateRun
 import eu.kanade.tachiyomi.data.library.LibraryUpdateSummary
 import eu.kanade.tachiyomi.data.library.LibraryUpdateType
+import eu.kanade.tachiyomi.data.library.PublicLibraryUpdateTracker
+import eu.kanade.tachiyomi.data.library.filterPublicLibraryItems
+import eu.kanade.tachiyomi.data.library.hydrationLibraryUpdateConstraints
 import eu.kanade.tachiyomi.data.library.libraryUpdateConstraints
+import eu.kanade.tachiyomi.data.library.selectHydrationBatch
 import eu.kanade.tachiyomi.data.notification.Notifications
 import eu.kanade.tachiyomi.network.SourceRequestCoordinator
 import eu.kanade.tachiyomi.util.storage.getUriCompat
@@ -61,6 +83,7 @@ import mihon.domain.items.episode.interactor.FilterEpisodesForDownload
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.util.lang.withIOContext
 import tachiyomi.core.common.util.system.logcat
+import tachiyomi.domain.category.anime.interactor.GetAnimeCategories
 import tachiyomi.domain.category.model.Category
 import tachiyomi.domain.entries.anime.interactor.AnimeFetchInterval
 import tachiyomi.domain.entries.anime.interactor.GetAnime
@@ -95,11 +118,13 @@ import java.util.concurrent.atomic.AtomicInteger
 class AnimeLibraryUpdateJob(private val context: Context, workerParams: WorkerParameters) :
     CoroutineWorker(context, workerParams) {
 
+    private val catalogPolicy = CatalogMutationPolicy.capture()
     private val sourceManager: AnimeSourceManager by injectLazy()
     private val libraryPreferences: LibraryPreferences by injectLazy()
     private val downloadManager: AnimeDownloadManager by injectLazy()
     private val coverCache: AnimeCoverCache by injectLazy()
     private val backgroundCache: AnimeBackgroundCache by injectLazy()
+    private val getCategories: GetAnimeCategories by injectLazy()
     private val getLibraryAnime: GetLibraryAnime by injectLazy()
     private val getAnime: GetAnime by injectLazy()
     private val updateAnime: UpdateAnime by injectLazy()
@@ -107,6 +132,9 @@ class AnimeLibraryUpdateJob(private val context: Context, workerParams: WorkerPa
     private val animeFetchInterval: AnimeFetchInterval by injectLazy()
     private val filterEpisodesForDownload: FilterEpisodesForDownload by injectLazy()
     private val getAnimeSeasonsByParentId: GetAnimeSeasonsByParentId by injectLazy()
+    private val getIncognitoState: GetAnimeIncognitoState by injectLazy()
+
+    private fun isSourceIncognito(sourceId: Long): Boolean = getIncognitoState.await(sourceId)
 
     private val sourceRequests: SourceRequestCoordinator by injectLazy()
     private val retries by lazy {
@@ -115,22 +143,38 @@ class AnimeLibraryUpdateJob(private val context: Context, workerParams: WorkerPa
 
     private val notifier by lazy { AnimeLibraryUpdateNotifier(context) }
 
+    private val hydrationOnly: Boolean
+        get() = inputData.getBoolean(KEY_HYDRATION_ONLY, false)
+
+    private var categoryReferences: CategoryReferenceUse? = null
+    private var categoryRequest: CategoryUpdateRequest? = null
+
     private var animeToUpdate: List<LibraryAnime> = mutableListOf()
+    private var hasMoreToHydrate: Boolean = false
+    private var hydratedCount: Int = 0
 
     override suspend fun doWork(): Result {
         if (!Injekt.get<DatabaseInitializer>().awaitReadyOrFailure()) return Result.retry()
         sourceManager.isInitialized.first { it }
         if (!runLock.tryLock()) return Result.retry()
-        return try {
+        val result = try {
             updateLibrary()
         } finally {
             runLock.unlock()
             retries.schedule()
         }
+        if (hydrationOnly && result == Result.success() && hasMoreToHydrate && hydratedCount > 0) {
+            startHydration(
+                context = context,
+                initialDelaySeconds = HYDRATION_NEXT_BATCH_DELAY_SECONDS,
+                append = true,
+            )
+        }
+        return result
     }
 
     private suspend fun updateLibrary(): Result {
-        if (tags.contains(WORK_NAME_AUTO) || inputData.getBoolean(KEY_RETRY, false)) {
+        if (tags.contains(WORK_NAME_AUTO) || inputData.getBoolean(KEY_RETRY, false) || hydrationOnly) {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) {
                 val preferences = Injekt.get<LibraryPreferences>()
                 val restrictions = preferences.autoUpdateDeviceRestrictions().get()
@@ -145,22 +189,49 @@ class AnimeLibraryUpdateJob(private val context: Context, workerParams: WorkerPa
             }
         }
 
-        try {
-            setForeground(getForegroundInfo())
-        } catch (e: IllegalStateException) {
-            logcat(LogPriority.ERROR, e) { "Not allowed to set foreground job" }
-        }
-
         return withIOContext {
             try {
-                LibraryUpdateRun(downloadManager::startDownloadsAutomatically) {
-                    libraryPreferences.animeLastUpdatedTimestamp().set(Instant.now().toEpochMilli())
-                }.execute {
-                    val categoryId = inputData.getLong(KEY_CATEGORY, -1L)
+                if (!hydrationOnly) {
+                    readCategoryRequest(CategoryUpdateRequest.readCategoryId(inputData, Stack.ANIME))
+                }
+                val summary = LibraryUpdateRun(
+                    startDownloads = { downloadManager.startDownloadsAutomatically() },
+                    onSuccess = {
+                        requireCategoryRequestCurrent()
+                        if (!hydrationOnly) {
+                            libraryPreferences.animeLastUpdatedTimestamp().set(Instant.now().toEpochMilli())
+                        }
+                    },
+                    canDownload = {
+                        !hydrationOnly && categoryRequestCurrent() && catalogPolicy.permitsAutomaticDownloads
+                    },
+                ).execute {
+                    val categoryId = if (hydrationOnly) {
+                        -1L
+                    } else {
+                        CategoryUpdateRequest.readCategoryId(inputData, Stack.ANIME)
+                    }
                     addAnimeToQueue(categoryId)
+                    if (!hydrationOnly &&
+                        filterPublicLibraryItems(animeToUpdate, { it.anime.source }, ::isSourceIncognito).isNotEmpty()
+                    ) {
+                        try {
+                            setForeground(getForegroundInfo())
+                        } catch (e: IllegalStateException) {
+                            logcat(LogPriority.ERROR, e) { "Not allowed to set foreground job" }
+                        }
+                    }
                     updateEpisodeList(this)
                 }
-                Result.success()
+                if (summary.categoryExpired || summary.referenceReviewRequired) Result.failure() else Result.success()
+            } catch (_: CategoryReferencesPending) {
+                summaryChannel.tryEmit(LibraryUpdateSummary(0, 0, referenceReviewRequired = true))
+                notifier.showCategoryReferencesPending()
+                Result.failure()
+            } catch (_: CategoryUpdateRequestExpired) {
+                summaryChannel.tryEmit(LibraryUpdateSummary(0, 0, categoryExpired = true))
+                notifier.showCategoryRequestExpired()
+                Result.failure()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -193,7 +264,52 @@ class AnimeLibraryUpdateJob(private val context: Context, workerParams: WorkerPa
      * @param categoryId the ID of the category to update, or -1 if no category specified.
      */
     private suspend fun addAnimeToQueue(categoryId: Long) {
+        if (hydrationOnly) {
+            val libraryAnime = getLibraryAnime.await()
+            val expanded = selectAnimeForLibraryUpdate(
+                libraryAnime = libraryAnime,
+                includeSeasons = true,
+                retryIds = null,
+                getSeasons = getAnimeSeasonsByParentId::await,
+            )
+            val incognitoBySource = HashMap<Long, Boolean>()
+            val selection = selectHydrationBatch(
+                candidates = expanded,
+                limit = HYDRATION_BATCH_LIMIT,
+                idOf = { it.anime.id },
+                sourceIdOf = { it.anime.source },
+                titleOf = { it.anime.title },
+                isEligible = { entry ->
+                    val anime = entry.anime
+                    anime.isInitialCatalogHydration() &&
+                        anime.updateStrategy == AnimeUpdateStrategy.ALWAYS_UPDATE &&
+                        !incognitoBySource.getOrPut(anime.source) { isSourceIncognito(anime.source) } &&
+                        sourceManager.get(anime.source) != null
+                },
+            )
+            animeToUpdate = selection.batch
+            hasMoreToHydrate = selection.hasMore
+            return
+        }
+        if (categoryId != CategoryUpdateRequest.readCategoryId(inputData, Stack.ANIME)) {
+            throw CategoryUpdateRequestExpired()
+        }
+        val request = readCategoryRequest(categoryId)
+        if (!LocalCategoryReferences.refresh(Stack.ANIME)) throw CategoryReferencesPending()
+        val references = CategoryReferenceUse.capture(Stack.ANIME) ?: throw CategoryReferencesPending()
+        categoryReferences = references
+        if (request != null) {
+            val category = getCategories.awaitOne(categoryId)
+            if (!request.matches(category) ||
+                !request.isCurrent(Injekt.get<BasePreferences>().incognitoMode().get())
+            ) {
+                throw CategoryUpdateRequestExpired()
+            }
+            categoryRequest = request
+            requireCategoryRequestCurrent()
+        }
         val libraryAnime = getLibraryAnime.await()
+        requireCategoryRequestCurrent()
 
         val retryIds = if (inputData.getBoolean(KEY_RETRY, false)) retries.dueIds() else null
         val listToUpdate = if (retryIds != null) {
@@ -227,6 +343,8 @@ class AnimeLibraryUpdateJob(private val context: Context, workerParams: WorkerPa
                         false
                     }
 
+                    !it.anime.initialized -> true
+
                     ENTRY_NON_COMPLETED in restrictions && it.anime.status.toInt() == SAnime.COMPLETED -> {
                         skippedUpdates.add(
                             it.anime to context.stringResource(MR.strings.skipped_reason_completed),
@@ -259,17 +377,26 @@ class AnimeLibraryUpdateJob(private val context: Context, workerParams: WorkerPa
             }
             .sortedBy { it.anime.title }
 
+        requireCategoryRequestCurrent()
+
         if (retryIds != null) {
             val queuedIds = animeToUpdate.mapTo(mutableSetOf()) { it.anime.id }
             (retryIds - queuedIds).forEach(retries::completed)
         }
 
-        notifier.showQueueSizeWarningNotificationIfNeeded(animeToUpdate)
+        requireCategoryRequestCurrent()
+        if (tags.contains(WORK_NAME_MANUAL) && !inputData.getBoolean(KEY_RETRY, false)) {
+            sourceRequests.resumeChallenges(LibraryUpdateType.ANIME)
+        }
+        notifier.showQueueSizeWarningNotificationIfNeeded(
+            filterPublicLibraryItems(animeToUpdate, { it.anime.source }, ::isSourceIncognito),
+        )
 
-        if (skippedUpdates.isNotEmpty()) {
+        val publicSkipped = filterPublicLibraryItems(skippedUpdates, { it.first.source }, ::isSourceIncognito)
+        if (publicSkipped.isNotEmpty()) {
             // TODO: surface skipped reasons to user?
             logcat {
-                skippedUpdates
+                publicSkipped
                     .groupBy { it.second }
                     .map { (reason, entries) -> "$reason: [${entries.map { it.first.title }.sorted().joinToString()}]" }
                     .joinToString()
@@ -286,13 +413,30 @@ class AnimeLibraryUpdateJob(private val context: Context, workerParams: WorkerPa
      * @return an observable delivering the progress of each update.
      */
     private suspend fun updateEpisodeList(run: LibraryUpdateRun): LibraryUpdateSummary {
-        val semaphore = Semaphore(5)
-        val progressCount = AtomicInteger(0)
-        val currentlyUpdatingAnime = CopyOnWriteArrayList<Anime>()
-        val newUpdates = CopyOnWriteArrayList<Pair<Anime, Array<Episode>>>()
+        requireCategoryRequestCurrent()
+        if (hydrationOnly && animeToUpdate.isEmpty()) {
+            return LibraryUpdateSummary(newItems = 0, failed = 0)
+        }
+        val references = if (hydrationOnly) {
+            null
+        } else {
+            categoryReferences ?: throw CategoryReferencesPending()
+        }
+        val semaphore = Semaphore(if (hydrationOnly) HYDRATION_CONCURRENCY else 5)
+        val completedHydrations = AtomicInteger(0)
+        val visibility = PublicLibraryUpdateTracker(
+            items = animeToUpdate.map { it.anime },
+            hydrationOnly = hydrationOnly,
+            sourceIdOf = { it.source },
+            titleOf = { it.title },
+            isIncognito = ::isSourceIncognito,
+        )
+        val newUpdates = CopyOnWriteArrayList<Pair<Anime, CatalogRefreshResult<Episode>>>()
         val failedUpdates = CopyOnWriteArrayList<Pair<Anime, String?>>()
         val fetchWindow = animeFetchInterval.getWindow(ZonedDateTime.now())
-        progressChannel.value = LibraryUpdateProgress(current = 0, total = animeToUpdate.size)
+        if (visibility.hasPublicWork) {
+            progressChannel.value = LibraryUpdateProgress(current = 0, total = visibility.publicTotal)
+        }
 
         coroutineScope {
             animeToUpdate.groupBy { it.anime.source }.values
@@ -302,39 +446,70 @@ class AnimeLibraryUpdateJob(private val context: Context, workerParams: WorkerPa
                             animeInSource.forEach { libraryAnime ->
                                 val anime = libraryAnime.anime
                                 ensureActive()
+                                requireCategoryRequestCurrent()
+                                if (references != null && !references.isCurrent()) throw CategoryReferencesPending()
 
                                 // Don't continue to update if anime is not in library
-                                if (anime.parentId == null && getAnime.await(anime.id)?.favorite != true) {
+                                val stillFavorite = anime.parentId != null || getAnime.await(anime.id)?.favorite == true
+                                requireCategoryRequestCurrent()
+                                if (!stillFavorite) {
                                     retries.completed(anime.id)
                                     return@forEach
                                 }
 
                                 withUpdateNotification(
-                                    currentlyUpdatingAnime,
-                                    progressCount,
+                                    visibility,
                                     anime,
                                 ) {
                                     try {
-                                        val newEpisodes = updateAnime(anime, fetchWindow)
-                                            .sortedByDescending { it.sourceOrder }
+                                        requireCategoryRequestCurrent()
+                                        if (references != null && !references.isCurrent()) {
+                                            throw CategoryReferencesPending()
+                                        }
+                                        val (refresh, accepted) = updateAnime(anime, fetchWindow)
+                                            ?: return@withUpdateNotification
+                                        completedHydrations.incrementAndGet()
+                                        val newEpisodes = accepted.items.sortedByDescending { it.sourceOrder }
+                                        requireCategoryRequestCurrent()
                                         retries.completed(anime.id)
 
-                                        if (newEpisodes.isNotEmpty()) {
+                                        if (newEpisodes.isNotEmpty() && !isSourceIncognito(anime.source)) {
                                             val episodesToDownload = filterEpisodesForDownload.await(anime, newEpisodes)
+                                            requireCategoryRequestCurrent()
 
-                                            if (episodesToDownload.isNotEmpty()) {
-                                                run.queueDownloads { downloadEpisodes(anime, episodesToDownload) }
+                                            if (episodesToDownload.isNotEmpty() && !isSourceIncognito(anime.source)) {
+                                                run.queueDownloads { isCurrent ->
+                                                    if (isSourceIncognito(anime.source)) return@queueDownloads false
+                                                    val selected = episodesToDownload.mapTo(HashSet()) { it.id }
+                                                    downloadManager.downloadNewEpisodes(
+                                                        anime,
+                                                        episodesToDownload,
+                                                        accepted.identities.filter { it.itemId in selected },
+                                                        isCurrent,
+                                                    ) { refresh.validateAtSink(this) }
+                                                }
                                             }
 
-                                            libraryPreferences.incrementNewAnimeUpdatesCount(newEpisodes.size)
+                                            requireCategoryRequestCurrent()
+                                            if (!isSourceIncognito(anime.source)) {
+                                                libraryPreferences.incrementNewAnimeUpdatesCount(newEpisodes.size)
 
-                                            // Convert to the anime that contains new episodes
-                                            newUpdates.add(anime to newEpisodes.toTypedArray())
+                                                // Convert to the anime that contains new episodes
+                                                newUpdates.add(anime to accepted.copy(items = newEpisodes))
+                                            }
                                         }
+                                    } catch (e: CategoryReferencesPending) {
+                                        throw e
+                                    } catch (e: CategoryUpdateRequestExpired) {
+                                        throw e
                                     } catch (e: CancellationException) {
                                         throw e
                                     } catch (e: Throwable) {
                                         ensureActive()
+                                        requireCategoryRequestCurrent()
+                                        if (hydrationOnly && e is AnimeSourceNotInstalledException) {
+                                            return@withUpdateNotification
+                                        }
                                         retries.failed(anime.id, anime.source, e)
                                         val errorMessage = when (e) {
                                             is NoEpisodesException -> context.stringResource(
@@ -356,116 +531,210 @@ class AnimeLibraryUpdateJob(private val context: Context, workerParams: WorkerPa
                 .awaitAll()
         }
 
+        hydratedCount = completedHydrations.get()
+        requireCategoryRequestCurrent()
         notifier.cancelProgressNotification()
 
-        if (newUpdates.isNotEmpty()) {
-            notifier.showUpdateNotifications(newUpdates)
+        val publicNewUpdates = filterPublicLibraryItems(newUpdates, { it.first.source }, ::isSourceIncognito)
+        if (publicNewUpdates.isNotEmpty()) {
+            notifier.showUpdateNotifications(publicNewUpdates)
         }
 
-        if (failedUpdates.isNotEmpty()) {
-            val errorFile = writeErrorFile(failedUpdates)
-            notifier.showUpdateErrorNotification(
-                failedUpdates.size,
-                errorFile.getUriCompat(context),
-            )
+        val publicFailedUpdates = filterPublicLibraryItems(failedUpdates, { it.first.source }, ::isSourceIncognito)
+        if (publicFailedUpdates.isNotEmpty()) {
+            if (hydrationOnly) {
+                logcat(LogPriority.WARN) {
+                    "Background anime catalog hydration skipped ${publicFailedUpdates.size} failed title(s)"
+                }
+            } else {
+                val errorFile = writeErrorFile(publicFailedUpdates)
+                requireCategoryRequestCurrent()
+                if (errorFile != null) {
+                    notifier.showUpdateErrorNotification(
+                        publicFailedUpdates.size,
+                        errorFile.getUriCompat(context),
+                    )
+                }
+            }
         }
 
+        requireCategoryRequestCurrent()
         return LibraryUpdateSummary(
-            newItems = newUpdates.sumOf { it.second.size },
-            failed = failedUpdates.size,
-        ).also { summaryChannel.tryEmit(it) }
+            newItems = publicNewUpdates.sumOf { it.second.items.size },
+            failed = publicFailedUpdates.size,
+        ).also {
+            if (!hydrationOnly) {
+                summaryChannel.tryEmit(it)
+            }
+        }
     }
 
-    private fun downloadEpisodes(anime: Anime, episodes: List<Episode>) {
-        // We don't want to start downloading while the library is updating, because websites
-        // may don't like it and they could ban the user.
-        downloadManager.downloadEpisodes(anime, episodes, false)
+    private fun readCategoryRequest(categoryId: Long): CategoryUpdateRequest? {
+        if (hydrationOnly || categoryId <= 0) return null
+        return CategoryUpdateRequest.fromData(inputData, Stack.ANIME, categoryId)
+            ?.takeIf { it.isCurrent(Injekt.get<BasePreferences>().incognitoMode().get()) }
+            ?: throw CategoryUpdateRequestExpired()
+    }
+
+    private fun categoryRequestCurrent(): Boolean {
+        if (hydrationOnly) return true
+        val categoryId = runCatching { CategoryUpdateRequest.readCategoryId(inputData, Stack.ANIME) }
+            .getOrNull() ?: return false
+        return (
+            categoryId <= 0 ||
+                categoryRequest?.isCurrent(Injekt.get<BasePreferences>().incognitoMode().get()) == true
+            ) &&
+            categoryReferences?.isCurrent() == true
+    }
+
+    private fun requireCategoryRequestCurrent() {
+        if (hydrationOnly) return
+        val categoryId = CategoryUpdateRequest.readCategoryId(inputData, Stack.ANIME)
+        if (categoryId > 0 && categoryRequest?.isCurrent(Injekt.get<BasePreferences>().incognitoMode().get()) != true) {
+            throw CategoryUpdateRequestExpired()
+        }
+        if (categoryReferences?.isCurrent() != true) throw CategoryReferencesPending()
     }
 
     /**
      * Updates the episodes for the given anime and adds them to the database.
      *
      * @param anime the anime to update.
-     * @return a pair of the inserted and removed episodes.
+     * @return the new episodes eligible for update reporting.
      */
-    private suspend fun updateAnime(anime: Anime, fetchWindow: Pair<Long, Long>): List<Episode> {
-        val source = sourceManager.getOrStub(anime.source)
-
-        val fetchMetadata = libraryPreferences.autoUpdateMetadata().get()
-        val fetchUpdate = suspend {
-            source.getAnimeUpdate(
-                anime = anime.toSAnime(),
-                episodes = emptyList(),
-                fetchDetails = fetchMetadata,
-                fetchEpisodes = true,
-            )
-        }
-        val animeUpdate = if (anime.isLocal()) {
-            fetchUpdate()
+    private suspend fun updateAnime(
+        anime: Anime,
+        fetchWindow: Pair<Long, Long>,
+    ): Pair<AnimeCatalogRefresh, CatalogRefreshResult<Episode>>? {
+        val source = if (hydrationOnly) {
+            sourceManager.get(anime.source) ?: return null
         } else {
-            sourceRequests.withRequest(LibraryUpdateType.ANIME, anime.source, fetchUpdate)
+            sourceManager.getOrStub(anime.source)
         }
+        val updateRestrictions = libraryPreferences.autoUpdateItemRestrictions().get().toSet()
+        val seasonEnabled = hydrationOnly ||
+            anime.favorite ||
+            anime.parentId == null ||
+            libraryPreferences.updateSeasonOnLibraryUpdate().get()
+        if (!seasonEnabled) return null
+        val refresh = AnimeCatalogRefresh.observe(
+            anime,
+            isCurrent = {
+                val seasonAllowed = hydrationOnly ||
+                    anime.favorite ||
+                    anime.parentId == null ||
+                    libraryPreferences.updateSeasonOnLibraryUpdate().get()
+                seasonAllowed &&
+                    categoryRequestCurrent() &&
+                    libraryPreferences.autoUpdateItemRestrictions().get() == updateRestrictions
+            },
+            libraryUpdate = true,
+            eligibleCategories = ::catalogCategoryEligible,
+            requestedCategory = categoryRequest?.let { it.localId to it.referenceIdentity },
+            restrictions = CatalogUpdateRestrictions(updateRestrictions, fetchWindow.second),
+        ) ?: return null
 
-        // Update anime metadata if needed
-        if (fetchMetadata) {
-            updateAnime.awaitUpdateFromSource(
-                anime,
-                animeUpdate.anime,
-                manualFetch = false,
-                coverCache,
-                backgroundCache,
+        return try {
+            val initialHydration = anime.isInitialCatalogHydration()
+            val fetchMetadata = libraryPreferences.autoUpdateMetadata().get() || !anime.initialized
+            val fetchUpdate = suspend {
+                refresh.write { Unit }
+                requireCategoryRequestCurrent()
+                source.getAnimeUpdate(
+                    anime = anime.toSAnime(),
+                    episodes = emptyList(),
+                    fetchDetails = fetchMetadata,
+                    fetchEpisodes = true,
+                )
+            }
+            val animeUpdate = if (anime.isLocal()) {
+                fetchUpdate()
+            } else {
+                sourceRequests.withRequest(LibraryUpdateType.ANIME, anime.source, fetchUpdate)
+            }
+            requireCategoryRequestCurrent()
+            val current = refresh.write {
+                val metadataEdition = checkNotNull(getAnime.await(anime.id))
+                if (fetchMetadata) {
+                    check(
+                        updateAnime.awaitUpdateFromSource(
+                            metadataEdition,
+                            animeUpdate.anime,
+                            manualFetch = false,
+                            coverCache,
+                            backgroundCache,
+                        ),
+                    )
+                }
+                checkNotNull(getAnime.await(anime.id))
+            }
+
+            requireCategoryRequestCurrent()
+            val result = syncEpisodesWithSource.awaitRefresh(
+                animeUpdate.episodes,
+                current,
+                source,
+                false,
+                fetchWindow,
+                refresh,
+                initialHydration = initialHydration,
             )
+            val reported = if (initialHydration) CatalogRefreshResult(emptyList(), emptyList()) else result
+            refresh to reported
+        } catch (_: CatalogRefreshExpired) {
+            null
         }
+    }
 
-        val episodes = animeUpdate.episodes
-
-        // Get anime from database to account for if it was removed during the update and
-        // to get latest data so it doesn't get overwritten later on
-        val dbAnime = getAnime.await(anime.id)?.takeIf { it.parentId != null || it.favorite } ?: return emptyList()
-
-        return syncEpisodesWithSource.await(episodes, dbAnime, source, false, fetchWindow)
+    private fun catalogCategoryEligible(categories: Set<Long>): Boolean {
+        if (hydrationOnly || inputData.getBoolean(KEY_RETRY, false)) return true
+        val categoryId = CategoryUpdateRequest.readCategoryId(inputData, Stack.ANIME)
+        if (categoryId != -1L) return categoryId in categories
+        val included = libraryPreferences.animeUpdateCategories().get().map { it.toLong() }
+        val excluded = libraryPreferences.animeUpdateCategoriesExclude().get().map { it.toLong() }
+        return (included.isEmpty() || categories.any { it in included }) && categories.none { it in excluded }
     }
 
     private suspend fun withUpdateNotification(
-        updatingAnime: CopyOnWriteArrayList<Anime>,
-        completed: AtomicInteger,
+        visibility: PublicLibraryUpdateTracker<Anime>,
         anime: Anime,
         block: suspend () -> Unit,
     ) = coroutineScope {
         ensureActive()
 
-        updatingAnime.add(anime)
-        progressChannel.value = LibraryUpdateProgress(completed.get(), animeToUpdate.size, anime.title)
-        notifier.showProgressNotification(
-            updatingAnime,
-            completed.get(),
-            animeToUpdate.size,
+        val visibleAtStart = visibility.onStart(
+            item = anime,
+            onProgress = { current, total, title ->
+                progressChannel.value = LibraryUpdateProgress(current, total, title)
+            },
+            onNotify = { items, current, total ->
+                notifier.showProgressNotification(items, current, total)
+            },
         )
 
         block()
 
         ensureActive()
 
-        updatingAnime.remove(anime)
-        completed.getAndIncrement()
-        progressChannel.value = LibraryUpdateProgress(
-            completed.get(),
-            animeToUpdate.size,
-            updatingAnime.firstOrNull()?.title,
-        )
-        notifier.showProgressNotification(
-            updatingAnime,
-            completed.get(),
-            animeToUpdate.size,
+        visibility.onFinish(
+            item = anime,
+            visibleAtStart = visibleAtStart,
+            onProgress = { current, total, title ->
+                progressChannel.value = LibraryUpdateProgress(current, total, title)
+            },
+            onNotify = { items, current, total ->
+                notifier.showProgressNotification(items, current, total)
+            },
         )
     }
 
     /**
      * Writes basic file of update errors to cache dir.
      */
-    private fun writeErrorFile(errors: List<Pair<Anime, String?>>): File {
+    private fun writeErrorFile(errors: List<Pair<Anime, String?>>): File? {
         try {
-            if (errors.isNotEmpty()) {
+            val visibleErrors = filterPublicLibraryItems(errors, { it.first.source }, ::isSourceIncognito)
+            if (visibleErrors.isNotEmpty()) {
                 val file = LibraryUpdateType.ANIME.createErrorFile(
                     context.externalCacheDir ?: context.cacheDir,
                 )
@@ -477,7 +746,7 @@ class AnimeLibraryUpdateJob(private val context: Context, workerParams: WorkerPa
                     // ! Error
                     //   # Source
                     //     - Anime
-                    errors.groupBy({ it.second }, { it.first }).forEach { (error, animes) ->
+                    visibleErrors.groupBy({ it.second }, { it.first }).forEach { (error, animes) ->
                         out.write("\n! ${error}\n")
                         animes.groupBy { it.source }.forEach { (srcId, animes) ->
                             val source = sourceManager.getOrStub(srcId)
@@ -491,13 +760,20 @@ class AnimeLibraryUpdateJob(private val context: Context, workerParams: WorkerPa
                 return file
             }
         } catch (_: Exception) {}
-        return File("")
+        return null
+    }
+
+    enum class StartResult {
+        Started,
+        AlreadyRunning,
+        CategoryExpired,
     }
 
     companion object {
         private const val TAG = "AnimeLibraryUpdate"
         private const val WORK_NAME_AUTO = "AnimeLibraryUpdate-auto"
         private const val WORK_NAME_MANUAL = "AnimeLibraryUpdate-manual"
+        internal const val WORK_NAME_HYDRATION = "AnimeLibraryUpdate-hydration"
 
         private const val ERROR_LOG_HELP_URL = "https://aniyomi.org/docs/guides/troubleshooting/"
 
@@ -505,6 +781,7 @@ class AnimeLibraryUpdateJob(private val context: Context, workerParams: WorkerPa
          * Key for category to update.
          */
         private const val KEY_RETRY = "retry"
+        internal const val KEY_HYDRATION_ONLY = "hydrationOnly"
         private val runLock = Mutex()
 
         private const val KEY_CATEGORY = "animeCategory"
@@ -568,28 +845,90 @@ class AnimeLibraryUpdateJob(private val context: Context, workerParams: WorkerPa
                 context.workManager.cancelUniqueWork(WORK_NAME_AUTO)
             }
         }
+
         fun startNow(
             context: Context,
             category: Category? = null,
-        ): Boolean {
+            origin: CategoryUpdateOrigin? = null,
+        ): Boolean = startNowResult(context, category, origin) == StartResult.Started
+
+        fun startNowResult(
+            context: Context,
+            category: Category? = null,
+            origin: CategoryUpdateOrigin? = null,
+        ): StartResult {
+            val seal = if (category != null && category.id > 0) origin?.seal(category) else null
+            if (category != null && category.id > 0 && (origin?.isCurrent() != true || seal == null)) {
+                return StartResult.CategoryExpired
+            }
             val wm = context.workManager
             if (wm.isRunning(TAG)) {
                 // Already running either as a scheduled or manual job
-                return false
+                return StartResult.AlreadyRunning
             }
 
-            Injekt.get<SourceRequestCoordinator>().resumeChallenges(LibraryUpdateType.ANIME)
+            if (seal != null &&
+                (origin?.isCurrent() != true || !seal.isCurrent(Injekt.get<BasePreferences>().incognitoMode().get()))
+            ) {
+                return StartResult.CategoryExpired
+            }
 
-            val inputData = workDataOf(
-                KEY_CATEGORY to category?.id,
-            )
+            val categoryData = workDataOf(KEY_CATEGORY to category?.id)
+            val inputData = seal?.attachTo(categoryData) ?: categoryData
             val request = OneTimeWorkRequestBuilder<AnimeLibraryUpdateJob>()
                 .addTag(TAG)
                 .addTag(WORK_NAME_MANUAL)
                 .setInputData(inputData)
                 .build()
+            if (seal != null &&
+                (origin?.isCurrent() != true || !seal.isCurrent(Injekt.get<BasePreferences>().incognitoMode().get()))
+            ) {
+                return StartResult.CategoryExpired
+            }
             wm.enqueueUniqueWork(WORK_NAME_MANUAL, ExistingWorkPolicy.KEEP, request)
 
+            return StartResult.Started
+        }
+
+        fun startHydration(
+            context: Context,
+            initialDelaySeconds: Long = 0L,
+            append: Boolean = false,
+        ): Boolean = startHydration(
+            context = context,
+            restrictions = Injekt.get<LibraryPreferences>().autoUpdateDeviceRestrictions().get(),
+            initialDelaySeconds = initialDelaySeconds,
+            append = append,
+        )
+
+        internal fun startHydration(
+            context: Context,
+            restrictions: Set<String>,
+            initialDelaySeconds: Long = 0L,
+            append: Boolean = false,
+        ): Boolean {
+            val wm = context.workManager
+            if (!append) {
+                val active = runCatching {
+                    wm.getWorkInfosForUniqueWork(WORK_NAME_HYDRATION).get().any { info ->
+                        info.state == WorkInfo.State.RUNNING || info.state == WorkInfo.State.ENQUEUED
+                    }
+                }.getOrDefault(false)
+                if (active) return false
+            }
+            val request = OneTimeWorkRequestBuilder<AnimeLibraryUpdateJob>()
+                .addTag(TAG)
+                .addTag(WORK_NAME_HYDRATION)
+                .setInputData(workDataOf(KEY_HYDRATION_ONLY to true))
+                .setConstraints(hydrationLibraryUpdateConstraints(restrictions))
+                .apply {
+                    if (initialDelaySeconds > 0L) {
+                        setInitialDelay(initialDelaySeconds, TimeUnit.SECONDS)
+                    }
+                }
+                .build()
+            val policy = if (append) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.KEEP
+            wm.enqueueUniqueWork(WORK_NAME_HYDRATION, policy, request)
             return true
         }
 

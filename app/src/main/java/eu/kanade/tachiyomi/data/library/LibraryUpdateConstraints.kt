@@ -27,3 +27,6 @@ internal fun libraryUpdateConstraints(restrictions: Set<String>): Constraints {
         setRequiresBatteryNotLow(true)
     }.build()
 }
+
+internal fun hydrationLibraryUpdateConstraints(restrictions: Set<String>): Constraints =
+    libraryUpdateConstraints(restrictions - DEVICE_CHARGING)

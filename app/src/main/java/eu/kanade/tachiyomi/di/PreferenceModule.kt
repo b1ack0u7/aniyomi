@@ -4,6 +4,7 @@ import android.app.Application
 import aniyomi.core.common.torrent.TorrentPreferences
 import eu.kanade.domain.base.BasePreferences
 import eu.kanade.domain.source.service.SourcePreferences
+import eu.kanade.domain.sync.LibrarySyncPlatform
 import eu.kanade.domain.track.service.TrackPreferences
 import eu.kanade.domain.ui.UiPreferences
 import eu.kanade.tachiyomi.core.security.SecurityPreferences
@@ -31,7 +32,7 @@ import uy.kohesive.injekt.api.get
 class PreferenceModule(val app: Application) : InjektModule {
     override fun InjektRegistrar.registerInjectables() {
         addSingletonFactory<PreferenceStore> {
-            AndroidPreferenceStore(app)
+            LibrarySyncPlatform.preferences(app)?.let { AndroidPreferenceStore(app, it) } ?: AndroidPreferenceStore(app)
         }
         addSingletonFactory {
             NetworkPreferences(

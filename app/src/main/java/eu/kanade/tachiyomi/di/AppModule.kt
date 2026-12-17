@@ -11,6 +11,7 @@ import data.History
 import data.Manga
 import dataanime.Anime
 import dataanime.Anime_history
+import eu.kanade.domain.sync.LibrarySyncPlatform
 import eu.kanade.domain.track.anime.store.DelayedAnimeTrackingStore
 import eu.kanade.domain.track.manga.store.DelayedMangaTrackingStore
 import eu.kanade.tachiyomi.BuildConfig
@@ -24,6 +25,7 @@ import eu.kanade.tachiyomi.data.download.anime.AnimeDownloadProvider
 import eu.kanade.tachiyomi.data.download.manga.MangaDownloadCache
 import eu.kanade.tachiyomi.data.download.manga.MangaDownloadManager
 import eu.kanade.tachiyomi.data.download.manga.MangaDownloadProvider
+import eu.kanade.tachiyomi.data.library.SyncCatalogHydrationObserver
 import eu.kanade.tachiyomi.data.saver.ImageSaver
 import eu.kanade.tachiyomi.data.suggestions.SuggestionCoordinator
 import eu.kanade.tachiyomi.data.suggestions.anime.AnimeSearchFallbackEngine
@@ -89,7 +91,7 @@ class AppModule(val app: Application) : InjektModule {
         val sqlDriverManga = AndroidSqliteDriver(
             schema = Database.Schema,
             context = app,
-            name = "tachiyomi.db",
+            name = LibrarySyncPlatform.databaseName("tachiyomi.db"),
             factory = if (BuildConfig.DEBUG && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 // Support database inspector in Android Studio
                 FrameworkSQLiteOpenHelperFactory()
@@ -102,7 +104,7 @@ class AppModule(val app: Application) : InjektModule {
         val sqlDriverAnime = AndroidSqliteDriver(
             schema = AnimeDatabase.Schema,
             context = app,
-            name = "tachiyomi.animedb",
+            name = LibrarySyncPlatform.databaseName("tachiyomi.animedb"),
             factory = if (BuildConfig.DEBUG && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 // Support database inspector in Android Studio
                 FrameworkSQLiteOpenHelperFactory()
@@ -195,8 +197,14 @@ class AppModule(val app: Application) : InjektModule {
         addSingletonFactory { NetworkHelper(app, get()) }
         addSingletonFactory {
             SourceRequestCoordinator(
-                app.getSharedPreferences("smart_manga_downloads", Application.MODE_PRIVATE),
-                app.getSharedPreferences("anime_source_requests", Application.MODE_PRIVATE),
+                app.getSharedPreferences(
+                    LibrarySyncPlatform.privateStoreName("smart_manga_downloads"),
+                    Application.MODE_PRIVATE,
+                ),
+                app.getSharedPreferences(
+                    LibrarySyncPlatform.privateStoreName("anime_source_requests"),
+                    Application.MODE_PRIVATE,
+                ),
                 get(),
             )
         }
@@ -243,6 +251,17 @@ class AppModule(val app: Application) : InjektModule {
         addSingletonFactory { SuggestionCoordinator() }
         addSingletonFactory { AnimeSearchFallbackEngine() }
         addSingletonFactory { MangaSearchFallbackEngine() }
+        addSingletonFactory {
+            SyncCatalogHydrationObserver(
+                context = app,
+                databaseInitializer = databaseInitializer,
+                mangaSourceManager = get(),
+                animeSourceManager = get(),
+                getLibraryManga = get(),
+                getLibraryAnime = get(),
+                getAnimeSeasonsByParentId = get(),
+            )
+        }
 
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
             databaseInitializer.awaitReady()
@@ -256,6 +275,8 @@ class AppModule(val app: Application) : InjektModule {
 
             get<MangaDownloadManager>()
             get<AnimeDownloadManager>()
+
+            get<SyncCatalogHydrationObserver>().start(this)
         }
     }
 }

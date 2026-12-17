@@ -9,11 +9,15 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import aniyomi.domain.sync.causal.Stack
 import coil3.asDrawable
 import coil3.imageLoader
 import coil3.request.ImageRequest
 import coil3.request.transformations
 import coil3.transform.CircleCropTransformation
+import eu.kanade.domain.sync.CatalogRefreshResult
+import eu.kanade.domain.sync.NotificationMutationOrigins
+import eu.kanade.domain.sync.PublicNotificationActions
 import eu.kanade.presentation.util.formatEpisodeNumber
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.core.common.Constants
@@ -172,6 +176,30 @@ class AnimeLibraryUpdateNotifier(
         }
     }
 
+    fun showCategoryReferencesPending() {
+        context.notify(Notifications.ID_ANIME_LIBRARY_ERROR, Notifications.CHANNEL_LIBRARY_ERROR) {
+            val message = context.stringResource(AYMR.strings.sync_reference_update_pending)
+            setContentTitle(context.stringResource(MR.strings.label_warning))
+            setContentText(message)
+            setStyle(NotificationCompat.BigTextStyle().bigText(message))
+            setSmallIcon(R.drawable.ic_ani)
+            setContentIntent(getCategoryReferenceReviewIntent())
+            setAutoCancel(true)
+        }
+    }
+
+    fun showCategoryRequestExpired() {
+        context.notify(Notifications.ID_ANIME_LIBRARY_ERROR, Notifications.CHANNEL_LIBRARY_ERROR) {
+            val message = context.stringResource(AYMR.strings.sync_reference_category_changed)
+            setContentTitle(context.stringResource(MR.strings.label_warning))
+            setContentText(message)
+            setStyle(NotificationCompat.BigTextStyle().bigText(message))
+            setSmallIcon(R.drawable.ic_ani)
+            setContentIntent(getLibraryIntent())
+            setAutoCancel(true)
+        }
+    }
+
     /**
      * Shows notification containing update entries that failed with action to open full log.
      *
@@ -200,7 +228,7 @@ class AnimeLibraryUpdateNotifier(
      *
      * @param updates a list of anime with new updates.
      */
-    fun showUpdateNotifications(updates: List<Pair<Anime, Array<Episode>>>) {
+    fun showUpdateNotifications(updates: List<Pair<Anime, CatalogRefreshResult<Episode>>>) {
         // Parent group notification
         context.notify(
             Notifications.ID_NEW_EPISODES,
@@ -245,11 +273,11 @@ class AnimeLibraryUpdateNotifier(
         if (!securityPreferences.hideNotificationContent().get()) {
             launchUI {
                 context.notify(
-                    updates.map { (anime, episodes) ->
+                    updates.map { (anime, result) ->
                         NotificationManagerCompat.NotificationWithIdAndTag(
                             LibraryUpdateType.ANIME.notificationTag(anime.id),
                             anime.id.hashCode(),
-                            createNewEpisodesNotification(anime, episodes),
+                            createNewEpisodesNotification(anime, result),
                         )
                     },
                 )
@@ -257,7 +285,12 @@ class AnimeLibraryUpdateNotifier(
         }
     }
 
-    private suspend fun createNewEpisodesNotification(anime: Anime, episodes: Array<Episode>): Notification {
+    private suspend fun createNewEpisodesNotification(
+        anime: Anime,
+        result: CatalogRefreshResult<Episode>,
+    ): Notification {
+        val episodes = result.items.toTypedArray()
+        val owner = NotificationMutationOrigins.actions.beginNotification(Stack.ANIME, anime.id, result.identities)
         val icon = getAnimeIcon(anime)
         return context.notificationBuilder(Notifications.CHANNEL_NEW_CHAPTERS_EPISODES) {
             setContentTitle(anime.title)
@@ -278,7 +311,7 @@ class AnimeLibraryUpdateNotifier(
 
             // Open first episode on tap
             setContentIntent(
-                NotificationReceiver.openEpisodePendingActivity(context, anime, episodes.first()),
+                NotificationReceiver.openEpisodePendingActivity(context, anime, episodes.first(), owner),
             )
             setAutoCancel(true)
 
@@ -291,6 +324,7 @@ class AnimeLibraryUpdateNotifier(
                     anime,
                     episodes,
                     Notifications.ID_NEW_EPISODES,
+                    notificationOwner = owner,
                 ),
             )
             // View episodes action
@@ -301,6 +335,7 @@ class AnimeLibraryUpdateNotifier(
                     context,
                     anime,
                     Notifications.ID_NEW_EPISODES,
+                    notificationOwner = owner,
                 ),
             )
             // Download chapters action
@@ -309,14 +344,26 @@ class AnimeLibraryUpdateNotifier(
                 addAction(
                     android.R.drawable.stat_sys_download_done,
                     context.stringResource(MR.strings.action_download),
-                    downloadEpisodesIntent(anime, episodes),
+                    downloadEpisodesIntent(anime, episodes, owner),
                 )
             }
+            setDeleteIntent(
+                NotificationReceiver.contentNotificationDismissPendingBroadcast(context, Stack.ANIME, anime.id, owner),
+            )
         }.build()
     }
 
-    internal fun downloadEpisodesIntent(anime: Anime, episodes: Array<Episode>): PendingIntent =
-        NotificationReceiver.downloadEpisodesPendingBroadcast(context, anime, episodes, Notifications.ID_NEW_EPISODES)
+    internal fun downloadEpisodesIntent(
+        anime: Anime,
+        episodes: Array<Episode>,
+        owner: PublicNotificationActions.NotificationOwner? = null,
+    ): PendingIntent = NotificationReceiver.downloadEpisodesPendingBroadcast(
+        context,
+        anime,
+        episodes,
+        Notifications.ID_NEW_EPISODES,
+        owner,
+    )
 
     /**
      * Cancels the progress notification.
@@ -412,6 +459,33 @@ class AnimeLibraryUpdateNotifier(
         )
     }
 
+    private fun getCategoryReferenceReviewIntent(): PendingIntent {
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            action = MainActivity.SHORTCUT_CATEGORY_REFERENCE_REVIEW
+            putExtra(MainActivity.EXTRA_CATEGORY_REFERENCE_STACK, Stack.ANIME.name)
+        }
+        return PendingIntent.getActivity(
+            context,
+            REQUEST_CODE_CATEGORY_REFERENCE_REVIEW,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    private fun getLibraryIntent(): PendingIntent {
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            action = Constants.SHORTCUT_ANIMELIB
+        }
+        return PendingIntent.getActivity(
+            context,
+            REQUEST_CODE_LIBRARY,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
     companion object {
         const val HELP_WARNING_URL =
             "https://aniyomi.org/docs/faq/library#why-am-i-warned-about-large-bulk-updates-and-downloads"
@@ -423,3 +497,5 @@ private const val NOTIF_MAX_EPISODES = 5
 private const val NOTIF_TITLE_MAX_LEN = 45
 private const val NOTIF_ICON_SIZE = 192
 private const val ANIME_PER_SOURCE_QUEUE_WARNING_THRESHOLD = 60
+private const val REQUEST_CODE_CATEGORY_REFERENCE_REVIEW = 11021
+private const val REQUEST_CODE_LIBRARY = 11022

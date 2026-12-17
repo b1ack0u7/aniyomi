@@ -7,31 +7,47 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.service.notification.StatusBarNotification
+import androidx.core.app.NotificationCompat
+import aniyomi.domain.sync.causal.SecondaryContentIdentity
+import aniyomi.domain.sync.causal.Stack
+import eu.kanade.domain.sync.PublicNotificationActions
+import eu.kanade.domain.sync.SecondaryContentRows
+import eu.kanade.tachiyomi.core.common.Constants
 import eu.kanade.tachiyomi.data.library.LibraryUpdateType
 import eu.kanade.tachiyomi.data.library.anime.AnimeLibraryUpdateNotifier
 import eu.kanade.tachiyomi.data.library.manga.MangaLibraryUpdateNotifier
-import eu.kanade.tachiyomi.ui.reader.ReaderActivity
+import eu.kanade.tachiyomi.ui.main.MainActivity
 import eu.kanade.tachiyomi.util.system.cancelNotification
 import eu.kanade.tachiyomi.util.system.notificationManager
 import eu.kanade.tachiyomi.util.system.notify
 import io.kotest.matchers.shouldBe
 import io.mockk.Runs
+import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.just
 import io.mockk.mockk
+import io.mockk.mockkConstructor
 import io.mockk.mockkObject
 import io.mockk.mockkStatic
 import io.mockk.slot
+import io.mockk.unmockkConstructor
 import io.mockk.unmockkObject
 import io.mockk.unmockkStatic
 import io.mockk.verify
+import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.params.ParameterizedTest
+import org.junit.jupiter.params.provider.EnumSource
+import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.domain.entries.anime.model.Anime
 import tachiyomi.domain.entries.manga.model.Manga
 import tachiyomi.domain.items.chapter.model.Chapter
 import tachiyomi.domain.items.episode.model.Episode
+import tachiyomi.i18n.MR
+import tachiyomi.i18n.aniyomi.AYMR
 
 class LibraryUpdateNotificationTest {
 
@@ -172,22 +188,45 @@ class LibraryUpdateNotificationTest {
         }
     }
 
+    @ParameterizedTest
+    @EnumSource(Stack::class)
+    fun `a delayed library notification keeps the catalog row lives for every action`(
+        stack: Stack,
+    ) = runBlocking<Unit> {
+        val parent = SecondaryContentIdentity(5, 9, "/title")
+        val child = parent.copy(itemId = 8, itemUrl = "/item")
+        val edition = parent.copy(editionGeneration = 17, editionBindings = emptySet())
+        val inserted = edition.copy(itemId = 8, itemUrl = "/item", itemGeneration = 18, itemBindings = emptySet())
+        val owner = PublicNotificationActions().beginNotification(stack, 5, listOf(inserted))
+        mockkObject(SecondaryContentRows)
+        try {
+            coEvery { SecondaryContentRows.current(stack, listOf(edition)) } returns true
+            coEvery { SecondaryContentRows.current(stack, listOf(inserted)) } returns true
+            NotificationReceiver.observedNotificationRows(stack, listOf(parent), owner) shouldBe listOf(edition)
+            NotificationReceiver.observedNotificationRows(stack, listOf(child), owner) shouldBe listOf(inserted)
+
+            coEvery { SecondaryContentRows.current(stack, listOf(edition)) } returns false
+            coEvery { SecondaryContentRows.current(stack, listOf(inserted)) } returns false
+            NotificationReceiver.observedNotificationRows(stack, listOf(parent), owner) shouldBe null
+            NotificationReceiver.observedNotificationRows(stack, listOf(child), owner) shouldBe null
+            coVerify(exactly = 0) { SecondaryContentRows.identities(any(), any()) }
+        } finally {
+            unmockkObject(SecondaryContentRows)
+        }
+    }
+
     @Test
-    fun `reader pending intents distinguish full ids when request codes collide`() {
-        mockkObject(ReaderActivity)
+    fun `reader pending intents remain distinct and opaque when parent request codes collide`() {
+        mockkConstructor(Intent::class)
         mockkStatic(PendingIntent::class, Uri::class)
         try {
             val firstId = 1L
             val secondId = 1L shl 32
             firstId.hashCode() shouldBe secondId.hashCode()
-            val firstIntent = mockk<Intent>()
-            val secondIntent = mockk<Intent>()
-            val firstData = slot<Uri>()
-            val secondData = slot<Uri>()
-            every { firstIntent.setData(capture(firstData)) } returns firstIntent
-            every { secondIntent.setData(capture(secondData)) } returns secondIntent
-            every { ReaderActivity.newIntent(context, firstId, any()) } returns firstIntent
-            every { ReaderActivity.newIntent(context, secondId, any()) } returns secondIntent
+            val assignedData = mutableListOf<Uri>()
+            every { anyConstructed<Intent>().setAction(any()) } answers { self as Intent }
+            every { anyConstructed<Intent>().setData(capture(assignedData)) } answers { self as Intent }
+            every { anyConstructed<Intent>().data } answers { assignedData.lastOrNull() }
             val firstUri = mockk<Uri>()
             val secondUri = mockk<Uri>()
             val parsedValues = mutableListOf<String>()
@@ -198,15 +237,86 @@ class LibraryUpdateNotificationTest {
             NotificationReceiver.openChapterPendingActivity(context, Manga.create().copy(id = firstId), chapter)
             NotificationReceiver.openChapterPendingActivity(context, Manga.create().copy(id = secondId), chapter)
 
-            firstData.captured shouldBe firstUri
-            secondData.captured shouldBe secondUri
-            parsedValues shouldBe listOf(
-                "aniyomi://library-update/${LibraryUpdateType.MANGA.notificationTag(firstId)}",
-                "aniyomi://library-update/${LibraryUpdateType.MANGA.notificationTag(secondId)}",
-            )
+            assignedData shouldBe listOf(firstUri, secondUri)
+            parsedValues.size shouldBe 2
+            parsedValues.distinct().size shouldBe 2
+            parsedValues.forEach {
+                it.startsWith("aniyomi://secondary-navigation/") shouldBe true
+                java.util.UUID.fromString(it.substringAfterLast('/')).toString() shouldBe it.substringAfterLast('/')
+            }
+            verify(exactly = 2) {
+                PendingIntent.getActivity(
+                    context,
+                    any(),
+                    any(),
+                    PendingIntent.FLAG_IMMUTABLE,
+                )
+            }
+            verify(exactly = 0) { anyConstructed<Intent>().putExtra(any<String>(), any<Long>()) }
+            verify(exactly = 0) { anyConstructed<Intent>().putExtra(any<String>(), any<String>()) }
         } finally {
-            unmockkObject(ReaderActivity)
+            unmockkConstructor(Intent::class)
             unmockkStatic(PendingIntent::class, Uri::class)
+        }
+    }
+
+    @Test
+    fun `category warning notifications attach actionable intents auto cancel and big text style`() {
+        mockkConstructor(Intent::class)
+        mockkStatic(PendingIntent::class)
+        mockkStatic("tachiyomi.core.common.i18n.LocalizeKt")
+        try {
+            val actions = mutableListOf<String>()
+            val stackExtras = mutableListOf<String>()
+            every { anyConstructed<Intent>().setFlags(any()) } answers { self as Intent }
+            every { anyConstructed<Intent>().setAction(capture(actions)) } answers { self as Intent }
+            every {
+                anyConstructed<Intent>().putExtra(MainActivity.EXTRA_CATEGORY_REFERENCE_STACK, capture(stackExtras))
+            } answers { self as Intent }
+            val pendingIntent = mockk<PendingIntent>()
+            every {
+                PendingIntent.getActivity(
+                    context,
+                    any(),
+                    any(),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+            } returns pendingIntent
+            every { context.stringResource(MR.strings.label_warning) } returns "Warning"
+            every { context.stringResource(AYMR.strings.sync_reference_update_pending) } returns "Pending"
+            every { context.stringResource(AYMR.strings.sync_reference_category_changed) } returns "Expired"
+
+            val blockSlot = slot<NotificationCompat.Builder.() -> Unit>()
+            every { context.notify(any(), Notifications.CHANNEL_LIBRARY_ERROR, capture(blockSlot)) } just Runs
+
+            val animeNotifier = AnimeLibraryUpdateNotifier(context, mockk(), mockk())
+            val mangaNotifier = MangaLibraryUpdateNotifier(context, mockk(), mockk())
+
+            fun verifyBuilder(call: () -> Unit) {
+                val builder = mockk<NotificationCompat.Builder>(relaxed = true)
+                call()
+                blockSlot.captured.invoke(builder)
+                verify(exactly = 1) { builder.setContentIntent(pendingIntent) }
+                verify(exactly = 1) { builder.setAutoCancel(true) }
+                verify(exactly = 1) { builder.setStyle(any<NotificationCompat.BigTextStyle>()) }
+            }
+
+            verifyBuilder { animeNotifier.showCategoryReferencesPending() }
+            verifyBuilder { mangaNotifier.showCategoryReferencesPending() }
+            verifyBuilder { animeNotifier.showCategoryRequestExpired() }
+            verifyBuilder { mangaNotifier.showCategoryRequestExpired() }
+
+            actions shouldBe listOf(
+                MainActivity.SHORTCUT_CATEGORY_REFERENCE_REVIEW,
+                MainActivity.SHORTCUT_CATEGORY_REFERENCE_REVIEW,
+                Constants.SHORTCUT_ANIMELIB,
+                Constants.SHORTCUT_LIBRARY,
+            )
+            stackExtras shouldBe listOf(Stack.ANIME.name, Stack.MANGA.name)
+        } finally {
+            unmockkConstructor(Intent::class)
+            unmockkStatic(PendingIntent::class)
+            unmockkStatic("tachiyomi.core.common.i18n.LocalizeKt")
         }
     }
 

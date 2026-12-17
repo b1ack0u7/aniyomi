@@ -1,5 +1,8 @@
 package eu.kanade.tachiyomi.data.library
 
+import aniyomi.domain.sync.causal.CatalogMutationPolicy
+import aniyomi.domain.sync.causal.ContentSessions
+import aniyomi.domain.sync.causal.ContentSyncProvider
 import io.kotest.matchers.shouldBe
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
@@ -9,10 +12,94 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
-import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Test
 
 class LibraryUpdateRunTest {
+
+    @Test
+    fun `integration installed before the update cannot start a previously populated queue`() = runTest {
+        val previousProvider = ContentSessions.provider
+        try {
+            ContentSessions.provider = ContentSyncProvider { _, _, _ -> null }
+            val policy = CatalogMutationPolicy.capture()
+            var enqueueAttempts = 0
+            var starts = 0
+            val run = LibraryUpdateRun(
+                startDownloads = { starts++ },
+                onSuccess = {},
+                canDownload = { policy.permitsAutomaticDownloads },
+            )
+            run.execute {
+                queueDownloads {
+                    enqueueAttempts++
+                    true
+                }
+                LibraryUpdateSummary(1, 0)
+            }
+
+            enqueueAttempts shouldBe 0
+            starts shouldBe 0
+        } finally {
+            ContentSessions.provider = previousProvider
+        }
+    }
+
+    @Test
+    fun `provider ABA during enqueue expires the sink and prevents automatic start`() = runTest {
+        val previousProvider = ContentSessions.provider
+        try {
+            ContentSessions.provider = null
+            val policy = CatalogMutationPolicy.capture()
+            var inserted = 0
+            var starts = 0
+            val run = LibraryUpdateRun(
+                startDownloads = { starts++ },
+                onSuccess = {},
+                canDownload = { policy.permitsAutomaticDownloads },
+            )
+            run.execute {
+                queueDownloads { isCurrent ->
+                    isCurrent().also { if (it) inserted++ }
+                }
+                queueDownloads { isCurrent ->
+                    ContentSessions.provider = ContentSyncProvider { _, _, _ -> null }
+                    ContentSessions.provider = null
+                    isCurrent().also { if (it) inserted++ }
+                }
+                LibraryUpdateSummary(2, 0)
+            }
+
+            inserted shouldBe 1
+            starts shouldBe 0
+        } finally {
+            ContentSessions.provider = previousProvider
+        }
+    }
+
+    @Test
+    fun `expired category context at the sink denies insertion and starting a previously populated queue`() = runTest {
+        var categoryCurrent = true
+        var inserted = 0
+        var starts = 0
+        val run = LibraryUpdateRun(
+            startDownloads = { starts++ },
+            onSuccess = {},
+            canDownload = { categoryCurrent },
+        )
+        run.execute {
+            queueDownloads { isCurrent ->
+                isCurrent().also { if (it) inserted++ }
+            }
+            queueDownloads { isCurrent ->
+                categoryCurrent = false
+                isCurrent().also { if (it) inserted++ }
+            }
+            LibraryUpdateSummary(2, 0)
+        }
+
+        inserted shouldBe 1
+        starts shouldBe 0
+    }
 
     @Test
     fun `cancellation during synchronous finalization does not record success`() = runTest {
@@ -21,7 +108,7 @@ class LibraryUpdateRunTest {
         val run = LibraryUpdateRun({ downloadsStarted++ }, { successfulRuns++ })
         val worker = launch {
             run.execute {
-                queueDownloads {}
+                queueDownloads { true }
                 currentCoroutineContext().cancel()
                 LibraryUpdateSummary(1, 0)
             }
@@ -93,7 +180,12 @@ class LibraryUpdateRunTest {
         val summary = run.execute {
             coroutineScope {
                 repeat(5) {
-                    launch { queueDownloads { queued++ } }
+                    launch {
+                        queueDownloads {
+                            queued++
+                            true
+                        }
+                    }
                 }
             }
             downloadsStarted shouldBe 0
@@ -112,7 +204,7 @@ class LibraryUpdateRunTest {
         val run = LibraryUpdateRun({ downloadsStarted++ }, { successfulRuns++ })
 
         run.execute {
-            queueDownloads {}
+            queueDownloads { true }
             LibraryUpdateSummary(2, 1)
         }
 
@@ -128,7 +220,7 @@ class LibraryUpdateRunTest {
 
         val error = runCatching {
             run.execute {
-                queueDownloads {}
+                queueDownloads { true }
                 throw IllegalStateException("notification failed")
             }
         }.exceptionOrNull()
@@ -155,10 +247,10 @@ class LibraryUpdateRunTest {
         var downloadsStarted = 0
         val run = LibraryUpdateRun({ downloadsStarted++ }, {})
 
-        assertThrows(IllegalStateException::class.java) {
-            run.queueDownloads { throw IllegalStateException("enqueue failed") }
+        run.execute {
+            queueDownloads { false }
+            LibraryUpdateSummary(0, 1)
         }
-        run.execute { LibraryUpdateSummary(0, 1) }
 
         downloadsStarted shouldBe 0
     }

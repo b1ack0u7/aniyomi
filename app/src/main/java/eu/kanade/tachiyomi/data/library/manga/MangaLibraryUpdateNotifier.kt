@@ -9,11 +9,14 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import aniyomi.domain.sync.causal.Stack
 import coil3.asDrawable
 import coil3.imageLoader
 import coil3.request.ImageRequest
 import coil3.request.transformations
 import coil3.transform.CircleCropTransformation
+import eu.kanade.domain.sync.CatalogRefreshResult
+import eu.kanade.domain.sync.NotificationMutationOrigins
 import eu.kanade.presentation.util.formatChapterNumber
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.core.common.Constants
@@ -37,6 +40,7 @@ import tachiyomi.domain.items.chapter.model.Chapter
 import tachiyomi.domain.library.manga.LibraryManga
 import tachiyomi.domain.source.manga.service.MangaSourceManager
 import tachiyomi.i18n.MR
+import tachiyomi.i18n.aniyomi.AYMR
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import java.math.RoundingMode
@@ -154,6 +158,30 @@ class MangaLibraryUpdateNotifier(
         }
     }
 
+    fun showCategoryReferencesPending() {
+        context.notify(Notifications.ID_LIBRARY_ERROR, Notifications.CHANNEL_LIBRARY_ERROR) {
+            val message = context.stringResource(AYMR.strings.sync_reference_update_pending)
+            setContentTitle(context.stringResource(MR.strings.label_warning))
+            setContentText(message)
+            setStyle(NotificationCompat.BigTextStyle().bigText(message))
+            setSmallIcon(R.drawable.ic_ani)
+            setContentIntent(getCategoryReferenceReviewIntent())
+            setAutoCancel(true)
+        }
+    }
+
+    fun showCategoryRequestExpired() {
+        context.notify(Notifications.ID_LIBRARY_ERROR, Notifications.CHANNEL_LIBRARY_ERROR) {
+            val message = context.stringResource(AYMR.strings.sync_reference_category_changed)
+            setContentTitle(context.stringResource(MR.strings.label_warning))
+            setContentText(message)
+            setStyle(NotificationCompat.BigTextStyle().bigText(message))
+            setSmallIcon(R.drawable.ic_ani)
+            setContentIntent(getLibraryIntent())
+            setAutoCancel(true)
+        }
+    }
+
     /**
      * Shows notification containing update entries that failed with action to open full log.
      *
@@ -182,7 +210,7 @@ class MangaLibraryUpdateNotifier(
      *
      * @param updates a list of manga with new updates.
      */
-    fun showUpdateNotifications(updates: List<Pair<Manga, Array<Chapter>>>) {
+    fun showUpdateNotifications(updates: List<Pair<Manga, CatalogRefreshResult<Chapter>>>) {
         // Parent group notification
         context.notify(
             Notifications.ID_NEW_CHAPTERS,
@@ -227,11 +255,11 @@ class MangaLibraryUpdateNotifier(
         if (!securityPreferences.hideNotificationContent().get()) {
             launchUI {
                 context.notify(
-                    updates.map { (manga, chapters) ->
+                    updates.map { (manga, result) ->
                         NotificationManagerCompat.NotificationWithIdAndTag(
                             LibraryUpdateType.MANGA.notificationTag(manga.id),
                             manga.id.hashCode(),
-                            createNewChaptersNotification(manga, chapters),
+                            createNewChaptersNotification(manga, result),
                         )
                     },
                 )
@@ -239,7 +267,12 @@ class MangaLibraryUpdateNotifier(
         }
     }
 
-    private suspend fun createNewChaptersNotification(manga: Manga, chapters: Array<Chapter>): Notification {
+    private suspend fun createNewChaptersNotification(
+        manga: Manga,
+        result: CatalogRefreshResult<Chapter>,
+    ): Notification {
+        val chapters = result.items.toTypedArray()
+        val owner = NotificationMutationOrigins.actions.beginNotification(Stack.MANGA, manga.id, result.identities)
         val icon = getMangaIcon(manga)
         return context.notificationBuilder(Notifications.CHANNEL_NEW_CHAPTERS_EPISODES) {
             setContentTitle(manga.title)
@@ -264,6 +297,7 @@ class MangaLibraryUpdateNotifier(
                     context,
                     manga,
                     chapters.first(),
+                    notificationOwner = owner,
                 ),
             )
             setAutoCancel(true)
@@ -277,6 +311,7 @@ class MangaLibraryUpdateNotifier(
                     manga,
                     chapters,
                     Notifications.ID_NEW_CHAPTERS,
+                    notificationOwner = owner,
                 ),
             )
             // View chapters action
@@ -287,6 +322,7 @@ class MangaLibraryUpdateNotifier(
                     context,
                     manga,
                     Notifications.ID_NEW_CHAPTERS,
+                    notificationOwner = owner,
                 ),
             )
             // Download chapters action
@@ -300,9 +336,13 @@ class MangaLibraryUpdateNotifier(
                         manga,
                         chapters,
                         Notifications.ID_NEW_CHAPTERS,
+                        notificationOwner = owner,
                     ),
                 )
             }
+            setDeleteIntent(
+                NotificationReceiver.contentNotificationDismissPendingBroadcast(context, Stack.MANGA, manga.id, owner),
+            )
         }.build()
     }
 
@@ -400,6 +440,33 @@ class MangaLibraryUpdateNotifier(
         )
     }
 
+    private fun getCategoryReferenceReviewIntent(): PendingIntent {
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            action = MainActivity.SHORTCUT_CATEGORY_REFERENCE_REVIEW
+            putExtra(MainActivity.EXTRA_CATEGORY_REFERENCE_STACK, Stack.MANGA.name)
+        }
+        return PendingIntent.getActivity(
+            context,
+            REQUEST_CODE_CATEGORY_REFERENCE_REVIEW,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    private fun getLibraryIntent(): PendingIntent {
+        val intent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            action = Constants.SHORTCUT_LIBRARY
+        }
+        return PendingIntent.getActivity(
+            context,
+            REQUEST_CODE_LIBRARY,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
     companion object {
         // TODO: Change when implemented on Aniyomi website
         const val HELP_WARNING_URL =
@@ -412,3 +479,5 @@ private const val NOTIF_MAX_CHAPTERS = 5
 private const val NOTIF_TITLE_MAX_LEN = 45
 private const val NOTIF_ICON_SIZE = 192
 private const val MANGA_PER_SOURCE_QUEUE_WARNING_THRESHOLD = 60
+private const val REQUEST_CODE_CATEGORY_REFERENCE_REVIEW = 1021
+private const val REQUEST_CODE_LIBRARY = 1022

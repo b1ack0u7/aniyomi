@@ -7,4 +7,6 @@ package eu.kanade.tachiyomi.data.library
 data class LibraryUpdateSummary(
     val newItems: Int,
     val failed: Int,
+    val categoryExpired: Boolean = false,
+    val referenceReviewRequired: Boolean = false,
 )
