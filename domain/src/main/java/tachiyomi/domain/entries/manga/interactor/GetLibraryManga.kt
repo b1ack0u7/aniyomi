@@ -18,6 +18,8 @@ class GetLibraryManga(
         return mangaRepository.getLibraryManga()
     }
 
+    fun changes(): Flow<Unit> = mangaRepository.getLibraryMangaChanges()
+
     fun subscribe(): Flow<List<LibraryManga>> {
         return mangaRepository.getLibraryMangaAsFlow()
             .retry {

@@ -18,6 +18,8 @@ class GetLibraryAnime(
         return animeRepository.getLibraryAnime()
     }
 
+    fun changes(): Flow<Unit> = animeRepository.getLibraryAnimeChanges()
+
     fun subscribe(): Flow<List<LibraryAnime>> {
         return animeRepository.getLibraryAnimeAsFlow()
             .retry {

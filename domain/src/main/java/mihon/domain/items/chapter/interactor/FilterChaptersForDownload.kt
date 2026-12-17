@@ -1,5 +1,8 @@
 package mihon.domain.items.chapter.interactor
 
+import aniyomi.domain.sync.causal.CatalogMutationPolicy
+import aniyomi.domain.sync.causal.CategoryReferenceSafety
+import aniyomi.domain.sync.causal.Stack
 import tachiyomi.domain.category.manga.interactor.GetMangaCategories
 import tachiyomi.domain.download.service.DownloadPreferences
 import tachiyomi.domain.entries.manga.model.Manga
@@ -27,6 +30,12 @@ class FilterChaptersForDownload(
      * @return A list of chapters that should be downloaded
      */
     suspend fun await(manga: Manga, newChapters: List<Chapter>): List<Chapter> {
+        val policy = CatalogMutationPolicy.capture()
+        val references = CategoryReferenceSafety.token(Stack.MANGA)
+        fun isCurrent() = policy.permitsAutomaticDownloads &&
+            CategoryReferenceSafety.allowed(Stack.MANGA) &&
+            references == CategoryReferenceSafety.token(Stack.MANGA)
+        if (!isCurrent()) return emptyList()
         if (
             newChapters.isEmpty() ||
             !downloadPreferences.downloadNewChapters().get() ||
@@ -34,13 +43,21 @@ class FilterChaptersForDownload(
         ) {
             return emptyList()
         }
-        if (!downloadPreferences.downloadNewUnreadChaptersOnly().get()) return newChapters
-        val readChapterNumbers = getChaptersByMangaId.await(manga.id)
-            .asSequence()
-            .filter { it.read && it.isRecognizedNumber }
-            .map { it.chapterNumber }
-            .toSet()
-        return newChapters.filterNot { it.chapterNumber in readChapterNumbers }
+        if (!isCurrent()) return emptyList()
+        val selected = if (downloadPreferences.downloadNewUnreadChaptersOnly().get()) {
+            val readChapterNumbers = getChaptersByMangaId.await(manga.id)
+                .asSequence()
+                .filter { it.read && it.isRecognizedNumber }
+                .map { it.chapterNumber }
+                .toSet()
+            newChapters.filterNot { it.chapterNumber in readChapterNumbers }
+        } else {
+            newChapters
+        }
+        if (selected.isEmpty() || !isCurrent() || getChaptersByMangaId.isLegacyCatalogProtected(manga.id)) {
+            return emptyList()
+        }
+        return selected.takeIf { isCurrent() }.orEmpty()
     }
 
     /**

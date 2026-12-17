@@ -1,5 +1,8 @@
 package mihon.domain.items.episode.interactor
 
+import aniyomi.domain.sync.causal.CatalogMutationPolicy
+import aniyomi.domain.sync.causal.CategoryReferenceSafety
+import aniyomi.domain.sync.causal.Stack
 import tachiyomi.domain.category.anime.interactor.GetAnimeCategories
 import tachiyomi.domain.download.service.DownloadPreferences
 import tachiyomi.domain.entries.anime.model.Anime
@@ -27,6 +30,12 @@ class FilterEpisodesForDownload(
      * @return A list of episodes that should be downloaded
      */
     suspend fun await(anime: Anime, newEpisodes: List<Episode>): List<Episode> {
+        val policy = CatalogMutationPolicy.capture()
+        val references = CategoryReferenceSafety.token(Stack.ANIME)
+        fun isCurrent() = policy.permitsAutomaticDownloads &&
+            CategoryReferenceSafety.allowed(Stack.ANIME) &&
+            references == CategoryReferenceSafety.token(Stack.ANIME)
+        if (!isCurrent()) return emptyList()
         if (
             newEpisodes.isEmpty() ||
             !downloadPreferences.downloadNewEpisodes().get() ||
@@ -34,13 +43,21 @@ class FilterEpisodesForDownload(
         ) {
             return emptyList()
         }
-        if (!downloadPreferences.downloadNewUnseenEpisodesOnly().get()) return newEpisodes
-        val seenEpisodeNumbers = getEpisodesByAnimeId.await(anime.id)
-            .asSequence()
-            .filter { it.seen && it.isRecognizedNumber }
-            .map { it.episodeNumber }
-            .toSet()
-        return newEpisodes.filterNot { it.episodeNumber in seenEpisodeNumbers }
+        if (!isCurrent()) return emptyList()
+        val selected = if (downloadPreferences.downloadNewUnseenEpisodesOnly().get()) {
+            val seenEpisodeNumbers = getEpisodesByAnimeId.await(anime.id)
+                .asSequence()
+                .filter { it.seen && it.isRecognizedNumber }
+                .map { it.episodeNumber }
+                .toSet()
+            newEpisodes.filterNot { it.episodeNumber in seenEpisodeNumbers }
+        } else {
+            newEpisodes
+        }
+        if (selected.isEmpty() || !isCurrent() || getEpisodesByAnimeId.isLegacyCatalogProtected(anime.id)) {
+            return emptyList()
+        }
+        return selected.takeIf { isCurrent() }.orEmpty()
     }
 
     /**

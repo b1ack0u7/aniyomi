@@ -1,6 +1,7 @@
 package tachiyomi.domain.entries.manga.repository
 
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 import tachiyomi.domain.entries.manga.model.Manga
 import tachiyomi.domain.entries.manga.model.MangaUpdate
 import tachiyomi.domain.library.manga.LibraryManga
@@ -32,6 +33,8 @@ interface MangaRepository {
 
     fun getLibraryMangaAsFlow(): Flow<List<LibraryManga>>
 
+    fun getLibraryMangaChanges(): Flow<Unit> = getLibraryMangaAsFlow().map { }
+
     fun getMangaFavoritesBySourceId(sourceId: Long): Flow<List<Manga>>
 
     suspend fun getDuplicateLibraryManga(id: Long, title: String): List<Manga>
@@ -41,6 +44,12 @@ interface MangaRepository {
     suspend fun resetMangaViewerFlags(): Boolean
 
     suspend fun setMangaCategories(mangaId: Long, categoryIds: List<Long>)
+
+    suspend fun setMangaCategories(
+        mangaId: Long,
+        categoryIds: List<Long>,
+        isCurrent: () -> Boolean,
+    ): Unit = error("Guarded category assignment is unavailable")
 
     suspend fun insertManga(manga: Manga): Long?
 

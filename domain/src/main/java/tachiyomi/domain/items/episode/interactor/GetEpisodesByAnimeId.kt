@@ -9,6 +9,9 @@ class GetEpisodesByAnimeId(
     private val episodeRepository: EpisodeRepository,
 ) {
 
+    suspend fun isLegacyCatalogProtected(editionId: Long): Boolean =
+        episodeRepository.isLegacyCatalogProtected(editionId)
+
     suspend fun await(animeId: Long): List<Episode> {
         return try {
             episodeRepository.getEpisodeByAnimeId(animeId)

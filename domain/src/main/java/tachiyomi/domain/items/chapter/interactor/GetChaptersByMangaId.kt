@@ -9,6 +9,9 @@ class GetChaptersByMangaId(
     private val chapterRepository: ChapterRepository,
 ) {
 
+    suspend fun isLegacyCatalogProtected(editionId: Long): Boolean =
+        chapterRepository.isLegacyCatalogProtected(editionId)
+
     suspend fun await(mangaId: Long, applyScanlatorFilter: Boolean = false): List<Chapter> {
         return try {
             chapterRepository.getChapterByMangaId(mangaId, applyScanlatorFilter)

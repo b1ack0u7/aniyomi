@@ -6,6 +6,8 @@ import tachiyomi.domain.items.chapter.model.ChapterUpdate
 
 interface ChapterRepository {
 
+    suspend fun isLegacyCatalogProtected(editionId: Long): Boolean
+
     suspend fun addAllChapters(chapters: List<Chapter>): List<Chapter>
 
     suspend fun syncChapters(

@@ -4,6 +4,7 @@ import aniyomi.domain.anime.SeasonAnime
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import tachiyomi.domain.entries.anime.model.Anime
+import tachiyomi.domain.entries.anime.model.ObservedAnime
 import tachiyomi.domain.entries.anime.repository.AnimeRepository
 import tachiyomi.domain.items.episode.model.Episode
 import tachiyomi.domain.items.episode.repository.EpisodeRepository
@@ -13,9 +14,9 @@ class GetAnimeWithEpisodesAndSeasons(
     private val episodeRepository: EpisodeRepository,
 ) {
 
-    suspend fun subscribe(id: Long): Flow<Triple<Anime, List<Episode>, List<SeasonAnime>>> {
+    suspend fun subscribe(id: Long): Flow<Triple<ObservedAnime, List<Episode>, List<SeasonAnime>>> {
         return combine(
-            animeRepository.getAnimeByIdAsFlow(id),
+            animeRepository.getObservedAnimeByIdAsFlow(id),
             episodeRepository.getEpisodeByAnimeIdAsFlow(id),
             animeRepository.getAnimeSeasonsByIdAsFlow(id),
         ) { anime, episodes, seasons ->

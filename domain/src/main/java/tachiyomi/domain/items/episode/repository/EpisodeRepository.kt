@@ -6,6 +6,8 @@ import tachiyomi.domain.items.episode.model.EpisodeUpdate
 
 interface EpisodeRepository {
 
+    suspend fun isLegacyCatalogProtected(editionId: Long): Boolean
+
     suspend fun addAllEpisodes(episodes: List<Episode>): List<Episode>
 
     suspend fun syncEpisodes(
