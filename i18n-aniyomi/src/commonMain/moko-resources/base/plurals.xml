@@ -76,4 +76,28 @@
         <item quantity="one">Library updated, %d new episode</item>
         <item quantity="other">Library updated, %d new episodes</item>
     </plurals>
+    <plurals name="sync_manage_settings_differences">
+        <item quantity="one">%d difference to review</item>
+        <item quantity="other">%d differences to review</item>
+    </plurals>
+    <plurals name="backup_sync_pending_count">
+        <item quantity="one">%1$d decision pending</item>
+        <item quantity="other">%1$d decisions pending</item>
+    </plurals>
+    <plurals name="import_batch_all_differences_title">
+        <item quantity="one">Apply to 1 difference</item>
+        <item quantity="other">Apply to all %1$d differences</item>
+    </plurals>
+    <plurals name="import_batch_confirm_body">
+        <item quantity="one">Set all %1$d differences to %2$s? This replaces %3$d existing choice.</item>
+        <item quantity="other">Set all %1$d differences to %2$s? This replaces %3$d existing choices.</item>
+    </plurals>
+    <plurals name="import_review_section_differences">
+        <item quantity="one">%1$d difference</item>
+        <item quantity="other">%1$d differences</item>
+    </plurals>
+    <plurals name="import_review_section_additions">
+        <item quantity="one">%1$d addition</item>
+        <item quantity="other">%1$d additions</item>
+    </plurals>
 </resources>

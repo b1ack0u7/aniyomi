@@ -95,4 +95,28 @@
         <item quantity="many">Biblioteca actualizada, %d episodios nuevos</item>
         <item quantity="other">Biblioteca actualizada, %d episodios nuevos</item>
     </plurals>
+    <plurals name="sync_manage_settings_differences">
+        <item quantity="one">%d diferencia por revisar</item>
+        <item quantity="other">%d diferencias por revisar</item>
+    </plurals>
+    <plurals name="backup_sync_pending_count">
+        <item quantity="one">%1$d decisión pendiente</item>
+        <item quantity="other">%1$d decisiones pendientes</item>
+    </plurals>
+    <plurals name="import_batch_all_differences_title">
+        <item quantity="one">Aplicar a 1 diferencia</item>
+        <item quantity="other">Aplicar a las %1$d diferencias</item>
+    </plurals>
+    <plurals name="import_batch_confirm_body">
+        <item quantity="one">¿Aplicar %2$s a las %1$d diferencias? Esto reemplazará %3$d decisión ya tomada.</item>
+        <item quantity="other">¿Aplicar %2$s a las %1$d diferencias? Esto reemplazará %3$d decisiones ya tomadas.</item>
+    </plurals>
+    <plurals name="import_review_section_differences">
+        <item quantity="one">%1$d diferencia</item>
+        <item quantity="other">%1$d diferencias</item>
+    </plurals>
+    <plurals name="import_review_section_additions">
+        <item quantity="one">%1$d adición</item>
+        <item quantity="other">%1$d adiciones</item>
+    </plurals>
 </resources>

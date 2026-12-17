@@ -1,6 +1,7 @@
 package eu.kanade.domain.source.service
 
 import eu.kanade.domain.source.interactor.SetMigrateSorting
+import eu.kanade.domain.sync.withContentPrivacyBoundary
 import eu.kanade.tachiyomi.util.system.LocaleHelper
 import tachiyomi.core.common.preference.Preference
 import tachiyomi.core.common.preference.PreferenceStore
@@ -61,8 +62,10 @@ class SourcePreferences(
     fun disabledAnimeSources() = preferenceStore.getStringSet("hidden_anime_catalogues", emptySet())
     fun disabledMangaSources() = preferenceStore.getStringSet("hidden_catalogues", emptySet())
 
-    fun incognitoAnimeExtensions() = preferenceStore.getStringSet("incognito_anime_extensions", emptySet())
-    fun incognitoMangaExtensions() = preferenceStore.getStringSet("incognito_manga_extensions", emptySet())
+    fun incognitoAnimeExtensions() = preferenceStore.getStringSet(INCOGNITO_ANIME_EXTENSIONS, emptySet())
+        .withContentPrivacyBoundary()
+    fun incognitoMangaExtensions() = preferenceStore.getStringSet(INCOGNITO_MANGA_EXTENSIONS, emptySet())
+        .withContentPrivacyBoundary()
 
     fun pinnedAnimeSources() = preferenceStore.getStringSet("pinned_anime_catalogues", emptySet())
     fun pinnedMangaSources() = preferenceStore.getStringSet("pinned_catalogues", emptySet())
@@ -76,8 +79,8 @@ class SourcePreferences(
         -1,
     )
 
-    fun animeExtensionUpdatesCount() = preferenceStore.getInt("animeext_updates_count", 0)
-    fun mangaExtensionUpdatesCount() = preferenceStore.getInt("ext_updates_count", 0)
+    fun animeExtensionUpdatesCount() = preferenceStore.getInt(Preference.appStateKey("animeext_updates_count"), 0)
+    fun mangaExtensionUpdatesCount() = preferenceStore.getInt(Preference.appStateKey("ext_updates_count"), 0)
 
     fun hideInAnimeLibraryItems() = preferenceStore.getBoolean(
         "browse_hide_in_anime_library_items",
@@ -129,4 +132,9 @@ class SourcePreferences(
         RESMUSH_IT,
     }
     // SY <--
+
+    internal companion object {
+        const val INCOGNITO_ANIME_EXTENSIONS = "incognito_anime_extensions"
+        const val INCOGNITO_MANGA_EXTENSIONS = "incognito_manga_extensions"
+    }
 }

@@ -3,6 +3,7 @@ package eu.kanade.domain.base
 import android.content.Context
 import android.content.pm.PackageManager
 import dev.icerock.moko.resources.StringResource
+import eu.kanade.domain.sync.withContentPrivacyBoundary
 import eu.kanade.tachiyomi.util.system.GLUtil
 import tachiyomi.core.common.preference.Preference
 import tachiyomi.core.common.preference.PreferenceStore
@@ -19,6 +20,7 @@ class BasePreferences(
     )
 
     fun incognitoMode() = preferenceStore.getBoolean(Preference.appStateKey("incognito_mode"), false)
+        .withContentPrivacyBoundary()
 
     fun extensionInstaller() = ExtensionInstallerPreference(context, preferenceStore)
 
