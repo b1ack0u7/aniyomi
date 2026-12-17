@@ -10,6 +10,7 @@ import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.QueryStats
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Storage
+import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.VideoSettings
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.runtime.Composable
@@ -41,6 +42,9 @@ fun MoreScreen(
     onClickAlt: () -> Unit,
     onClickDownloadQueue: () -> Unit,
     onClickCategories: () -> Unit,
+    showSync: Boolean,
+    syncSubtitle: String?,
+    onClickSync: () -> Unit,
     onClickStats: () -> Unit,
     onClickStorage: () -> Unit,
     onClickDataAndStorage: () -> Unit,
@@ -126,6 +130,16 @@ fun MoreScreen(
                     icon = Icons.AutoMirrored.Outlined.Label,
                     onPreferenceClick = onClickCategories,
                 )
+            }
+            if (showSync) {
+                item {
+                    TextPreferenceWidget(
+                        title = stringResource(AYMR.strings.sync_overhaul_title),
+                        subtitle = syncSubtitle,
+                        icon = Icons.Outlined.Sync,
+                        onPreferenceClick = onClickSync,
+                    )
+                }
             }
             item {
                 TextPreferenceWidget(

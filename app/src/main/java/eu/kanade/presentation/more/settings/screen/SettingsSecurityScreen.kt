@@ -14,6 +14,7 @@ import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableMap
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.i18n.MR
+import tachiyomi.i18n.aniyomi.AYMR
 import tachiyomi.presentation.core.i18n.pluralStringResource
 import tachiyomi.presentation.core.i18n.stringResource
 import tachiyomi.presentation.core.util.collectAsState
@@ -80,7 +81,7 @@ object SettingsSecurityScreen : SearchableSettings {
                     .toImmutableMap(),
                 title = stringResource(MR.strings.secure_screen),
             ),
-            Preference.PreferenceItem.InfoPreference(stringResource(MR.strings.secure_screen_summary)),
+            Preference.PreferenceItem.InfoPreference(stringResource(AYMR.strings.secure_screen_summary)),
         )
     }
 }

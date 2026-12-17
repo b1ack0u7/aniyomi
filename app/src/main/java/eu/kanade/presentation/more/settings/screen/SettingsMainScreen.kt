@@ -109,10 +109,12 @@ object SettingsMainScreen : Screen() {
                     items.indexOfFirst { it.screen::class == navigator.items.first()::class }
                         .also {
                             LaunchedEffect(Unit) {
-                                state.animateScrollToItem(it)
-                                if (it > 0) {
-                                    // Lift scroll
-                                    topBarState.contentOffset = topBarState.heightOffsetLimit
+                                if (it >= 0) {
+                                    state.animateScrollToItem(it)
+                                    if (it > 0) {
+                                        // Lift scroll
+                                        topBarState.contentOffset = topBarState.heightOffsetLimit
+                                    }
                                 }
                             }
                         }
@@ -220,7 +222,7 @@ object SettingsMainScreen : Screen() {
         ),
         Item(
             titleRes = MR.strings.label_data_storage,
-            subtitleRes = MR.strings.pref_backup_summary,
+            subtitleRes = AYMR.strings.sync_data_storage_summary,
             icon = Icons.Outlined.Storage,
             screen = SettingsDataScreen,
         ),

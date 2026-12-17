@@ -13,6 +13,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -28,16 +29,26 @@ import tachiyomi.presentation.core.screens.InfoScreen
 fun OnboardingScreen(
     onComplete: () -> Unit,
     onRestoreBackup: () -> Unit,
+    onRecoverSync: (() -> Unit)?,
 ) {
     val slideDistance = rememberSlideDistance()
 
     var currentStep by rememberSaveable { mutableIntStateOf(0) }
-    val steps = remember {
+    val restoreBackup by rememberUpdatedState(onRestoreBackup)
+    val recoverSync by rememberUpdatedState(onRecoverSync)
+    val steps = remember(onRecoverSync != null) {
         listOf(
             ThemeStep(),
             StorageStep(),
             PermissionStep(),
-            GuidesStep(onRestoreBackup = onRestoreBackup),
+            GuidesStep(
+                onRestoreBackup = { restoreBackup() },
+                onRecoverSync = if (onRecoverSync != null) {
+                    { recoverSync?.invoke() }
+                } else {
+                    null
+                },
+            ),
         )
     }
     val isLastStep = currentStep == steps.lastIndex
