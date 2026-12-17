@@ -16,64 +16,62 @@ The format is a modified version of [Keep a Changelog](https://keepachangelog.co
 - Support tracker `id:` searches for AniList, Bangumi, Kitsu and Shikimori in manga and anime, and decimal/base36 IDs for MangaUpdates in manga; adapted from Mihon snapshot [d001e6f21](https://github.com/mihonapp/mihon/commit/d001e6f21)
 - Add tracker profile refresh with loading and error feedback, separate display names, and cancellation when leaving settings or changing accounts; adapted from Mihon [01e3f8c60](https://github.com/mihonapp/mihon/commit/01e3f8c60)
 - Follow the Kitsu account's simple, regular or advanced rating system in manga and anime while preserving existing scores and backup compatibility; adapted from Mihon [a82baac3e](https://github.com/mihonapp/mihon/commit/a82baac3e) and [ec614bb4c](https://github.com/mihonapp/mihon/commit/ec614bb4c)
-
 - Support library search expressions with fields, comparisons, parentheses, negation and `&&`/`||` in manga and anime, including seen/unseen and episode-count aliases; adapted from Mihon [e7ec672c8](https://github.com/mihonapp/mihon/commit/e7ec672c8)
 - Add a Wi-Fi preference for full manga reader preloading, with bounded parallel page requests shared by source and cancellation when moving through a chapter; adapted from Mihon [3e5d593e2](https://github.com/mihonapp/mihon/commit/3e5d593e2)
 
 ### Improved
 
+- Rebuild manga and anime databases with unique identities, safe duplicate merging and faster library queries without multiplying entries by category; adapted from Mihon PRs [#3805](https://github.com/mihonapp/mihon/pull/3805) and [#4022](https://github.com/mihonapp/mihon/pull/4022), preserving fork-specific backup and season data
+- Show database migration progress and copyable errors with retry during startup, preserving the previous database when incompatible anime season relationships prevent migration (exporting a `.tachibk` backup before updating is recommended)
 - Stream manga and anime backup creation, validation and restoration, with batched queries and compatibility with existing backup formats; adapted from Mihon [771ba33a3](https://github.com/mihonapp/mihon/commit/771ba33a3)
-
-- Add missing Spanish text for reader preloading, extension load errors and WebView renderer exits
-
 - Initialize anime and manga extensions in the background, wait for their sources before using them, show copyable load errors and reload when trust or adult-content settings change; adapted from Mihon PRs [#3788](https://github.com/mihonapp/mihon/pull/3788), [#3841](https://github.com/mihonapp/mihon/pull/3841), [#3953](https://github.com/mihonapp/mihon/pull/3953) and [#3954](https://github.com/mihonapp/mihon/pull/3954)
 - Select extension updates from repositories with matching signing keys and verify the downloaded APK signature, package and offered version before installation in both stacks; adapted from Mihon [093841105](https://github.com/mihonapp/mihon/commit/093841105)
-
 - Subscribe to manga and anime library tracks only while tracker filters or score sorting need them, and reuse source lookups per library update; adapted from Mihon [940272f75](https://github.com/mihonapp/mihon/commit/940272f75) and [f027de8c2](https://github.com/mihonapp/mihon/commit/f027de8c2)
 - Read queued and downloaded chapter/episode states in batches when opening title details, and snapshot queued downloads for update lists; adapted from Mihon [fb8e640d6](https://github.com/mihonapp/mihon/commit/fb8e640d6)
-
 - Add an optional playback buffer target and coordinate progressive filling, seeks and manual pauses with the player watchdog
 - Bound automatic server alternatives with a configurable per-episode budget shared by resolution, opening, EOF and stall failures, while keeping manual selection available
-
 - Remember Pinned/All and Has results when reopening anime or manga search; opening a link limited to one extension preserves the saved source selection
 - Retry empty anime and manga searches once with normalized punctuation and spacing, preserving other sources' results and using the successful query for source navigation and pagination
 - Explain empty global searches, missing enabled or pinned sources, and errors hidden by the results filter, with recovery actions for anime and manga
 - Release search request resources and observers from previous queries, and bound simultaneous global source requests on both sides; adapted from Mihon [a4780e4ed](https://github.com/mihonapp/mihon/commit/a4780e4ed) and [2d1d2e4ca](https://github.com/mihonapp/mihon/commit/2d1d2e4cabc404461b3346b31b71c16cbca3be7b)
+- Add missing Spanish text for reader preloading, extension load errors and WebView renderer exits
 
 ### Fixed
 
-- Prevent canceled reader preload plans and evicted cache entries from bypassing transfer admission, and show source access warnings for visible image failures even when the page list is cached
-
-- Show shared HTTP 429, HTTP 403 and combined source warnings in manga information and the reader, with a live countdown and explicit retry that preserves access-denied pauses until confirmed after the wait
-
-- Allow explicitly resuming an HTTP 403 source pause from the manga reader with an empty download queue, keeping other source pauses and timed cooldowns intact
-
-- Bound manga reader preloading, preserve active transfers across page changes and require explicit retries for failed pages; coordinate manga and anime source suggestion searches and stop remaining queries after access denial or rate limiting
-
-- Pause manga source requests after HTTP 403 until downloads are manually resumed, stop image retries and queued chapters even without smart pacing, and share reader/download HTTP 429 cooldowns without slowing normal reader requests
-
+- Recover manga and anime history without backing up reading or playback progress, keep historical titles outside the library in subsequent backups, and report older history entries that cannot be matched safely
+- Preserve hidden manga and anime categories in backups, retaining local visibility when older backups omit it
+- Allow backups containing only extension APKs and reject exports with no selected content available
+- Include app and source preference failures in the restore error report without exposing preference values
+- Prevent concurrent manga and anime progress notifications from interrupting partially completed restores
+- Restore manga and anime category preferences using their respective backup categories
+- Combine categories of repeated titles within older backups without mixing categories from different restores
+- Preserve progress, marks and history when restoring older manga and anime backups with duplicate chapters or episodes; adapted from Mihon [6ee529c5a](https://github.com/mihonapp/mihon/commit/6ee529c5a) and [306befb21](https://github.com/mihonapp/mihon/commit/306befb21)
+- Preserve pending manga and anime downloads when database migration merges duplicate titles or items, and keep each download queue separate
+- Merge manga memo keys and recover non-empty metadata from duplicate records during database migration
+- Preserve categories of titles outside the library during database migration; adapted from Mihon [93cc07511](https://github.com/mihonapp/mihon/commit/93cc07511)
+- Keep pending manga and anime workers from opening databases before startup migration succeeds, and retry pending updates after a migration failure
+- Keep external player results pending through database initialization failures and activity recreation while allowing startup recovery
+- Isolate pending manga and anime tracker updates, bind them to their original links and recorded logins, and preserve ambiguous legacy entries
+- Retry failed anime tracker updates, including returns from external players
+- Preserve tracker start-date timestamps across time zones for anime and manga; adapted from Mihon [ee5939454](https://github.com/mihonapp/mihon/commit/ee5939454)
+- Preserve the range selection anchor when deselecting titles, selecting all or inverting selection in manga and anime libraries
+- Pause manga source requests after HTTP 403 until manually resumed (including from the reader with an empty download queue), stop image retries and queued chapters even without smart pacing, share reader/download HTTP 429 cooldowns without slowing normal reads, and show live countdown warnings with explicit retry in manga details and the reader even when page lists are cached
+- Bound manga reader preloading, preserve active transfers across page changes, require explicit retries for failed pages, and prevent canceled preload plans or evicted cache entries from bypassing transfer admission
+- Coordinate manga and anime source suggestion searches and stop remaining queries after access denial or rate limiting
 - Keep library filters and other adaptive dialogs fully visible around system bars and display cutouts in anime and manga
-
 - Draw static webtoon pages in bounded immutable strips, release large pages offscreen and reload safely without replacing the existing reader or its SSIV fallback; adapted from Mihon [b5856135c](https://github.com/mihonapp/mihon/commit/b5856135c)
-
+- Wire the paged reader split and invert controls to their own preferences, keep the same page when adjacent chapters load, and separate preprocessed split pages by chapter; adapted from Mihon [51b61a36e](https://github.com/mihonapp/mihon/commit/51b61a36e) and [3156b4a1c](https://github.com/mihonapp/mihon/commit/3156b4a1c)
 - Coordinate concurrent Cloudflare challenges by host, cancel waiting requests cleanly, and solve non-GET challenges from the site root while retrying the original request; adapted from Mihon [5a5ff22c3](https://github.com/mihonapp/mihon/commit/5a5ff22c3) and [7ae858e60](https://github.com/mihonapp/mihon/commit/7ae858e60)
 - Filter unsafe WebView headers including Origin, restrict source headers to their host in anime and manga, and recover from renderer exits in visible and Cloudflare WebViews; adapted from Mihon [5f63c983d](https://github.com/mihonapp/mihon/commit/5f63c983d), [a01867dc3](https://github.com/mihonapp/mihon/commit/a01867dc3) and [649fc83ff](https://github.com/mihonapp/mihon/commit/649fc83ff)
 - Tolerate invalid extension filters, cancel only the requested extension installation, and fail safely when system installation confirmation is unavailable in anime and manga; adapted from Mihon [c9e1b6e96](https://github.com/mihonapp/mihon/commit/c9e1b6e96), [ae749bb4f](https://github.com/mihonapp/mihon/commit/ae749bb4f), [07b9fb695](https://github.com/mihonapp/mihon/commit/07b9fb695) and [2df48e19a](https://github.com/mihonapp/mihon/commit/2df48e19a)
-- Preserve tracker start-date timestamps across time zones for anime and manga; adapted from Mihon [ee5939454](https://github.com/mihonapp/mihon/commit/ee5939454)
-- Wire the paged reader split and invert controls to their own preferences, keep the same page when adjacent chapters load, and separate preprocessed split pages by chapter; adapted from Mihon [51b61a36e](https://github.com/mihonapp/mihon/commit/51b61a36e) and [3156b4a1c](https://github.com/mihonapp/mihon/commit/3156b4a1c)
-
 - Prevent a crash when Android saves the player settings screen after the app goes into the background
-
 - Keep player buffering and recovery sliders compact by separating their descriptions from the value badge
-
+- Respect disabled slider preferences in player and manga reader settings
 - Resume fallback playback after a stream ends without meaningful progress, preserving explicit pauses instead of inheriting mpv’s automatic EOF pause
-
 - Synchronize anime player MediaSession state, position, speed and duration with mpv, including pause, buffering, seeks and episode changes; stop playback when the system requests Stop
-
 - Wait for an attached player surface before loading videos, preserving pending load options and rejecting stale episode or server results
 - Keep reverse landscape playback horizontal, restore saved video aspect on load and resize, and calculate Stretch from the player surface
 - Respect the disabled PiP preference for automatic entry, refresh PiP video dimensions safely, and honor the video cutout preference while keeping controls clear of cutouts
-- Respect disabled slider preferences in player and manga reader settings
 - Keep CPU debanding and software YUV conversion in one player filter chain, preserve the hardware YUV guard, and tolerate unknown decoder values
 - Close mpv script, script-option, shader and font streams after copying; apply player cutout attributes and read the status-bar preference when showing controls
 - Preserve episode progress when an external player returns no usable playback times, and accept integer or long result extras
@@ -85,6 +83,7 @@ The format is a modified version of [Keep a Changelog](https://keepachangelog.co
 ### Other
 
 - Update Okio, Jsoup, Conscrypt and compatible AndroidX libraries, plus MockK and Spotless
+- Resolve FlexibleAdapter 5.1.0 from Maven Central instead of the unavailable JitPack snapshot; adapted from Mihon [737fdbfbf](https://github.com/mihonapp/mihon/commit/737fdbfbf0e4d401e0c5331c507267ae20e1ad24)
 - Log source IDs and error types for failed video resolution without exposing exception messages, video URLs or credentials
 - Add regression coverage for search cancellation, concurrent results, normalized retries, filters, pagination, empty states, and source suggestion caching
 

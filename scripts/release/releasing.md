@@ -117,14 +117,14 @@ only after uninstalling, which is exactly what this build is meant to catch earl
 ## Cutting a release
 
 Task PRs land on `dev`; only a release PR from this repository's `dev` branch reaches
-`main`. See [CONTRIBUTING.md](../../CONTRIBUTING.md) for local work on `dev`, Codex Cloud
-task branches and handoffs.
+`main`. See [AGENTS.md](../../AGENTS.md) for local work on `dev`, task branches
+and handoffs.
 The developer or another release maintainer can perform the following steps once authorized.
 
 ### Prepare the version through dev
 
 Prepare and review local changes on `dev` by default; use a separate branch when the
-user requests it or when working in Codex Cloud. Once the release-preparation PR is
+user requests it or when working in an isolated workspace. Once the release-preparation PR is
 authorized, transfer that work to a task branch for publication.
 
 The commands below cover that authorized publication step, starting from an updated,
@@ -137,7 +137,7 @@ them on the preparation branch first if needed. The script creates a commit and
 git fetch origin
 git switch dev
 git merge --ff-only origin/dev
-git switch -c codex/release-1.1.0
+git switch -c agy/release-1.1.0
 python3 scripts/release/release.py 1.1.0 --no-tag --date YYYY-MM-DD --dry-run
 python3 scripts/release/release.py 1.1.0 --no-tag --date YYYY-MM-DD --push
 ```
@@ -152,7 +152,7 @@ passed on that code, and must be disclosed in the PR. Always use `--no-tag` in t
 Write `/tmp/release-preparation.md` with the proposed version, notes and validation, then:
 
 ```sh
-gh pr create --repo b1ack0u7/aniyomi --base dev --head codex/release-1.1.0 --title "chore: Prepare v1.1.0" --body-file /tmp/release-preparation.md
+gh pr create --repo b1ack0u7/aniyomi --base dev --head agy/release-1.1.0 --title "chore: Prepare v1.1.0" --body-file /tmp/release-preparation.md
 ```
 
 Wait for `CI / PR checks` and merge the preparation PR into `dev`. Freeze further changes
