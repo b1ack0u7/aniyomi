@@ -50,7 +50,9 @@ class PackageInstallerInstallerTest {
         every { anyConstructed<PackageInstaller.SessionParams>().setSize(any()) } returns Unit
         every { anyConstructed<PackageInstaller.SessionParams>().setRequireUserAction(any()) } returns Unit
         every { LocalBroadcastManager.getInstance(service) } returns mockk(relaxed = true)
-        every { ContextCompat.registerReceiver(service, capture(receiver), any(), any()) } returns null
+        every {
+            ContextCompat.registerReceiver(service, capture(receiver), any(), ContextCompat.RECEIVER_NOT_EXPORTED)
+        } returns null
         every { service.packageManager.packageInstaller } returns packageInstaller
         every { service.getUriSize(uri) } returns 1L
         every { service.contentResolver.openInputStream(uri) } answers { ByteArrayInputStream(byteArrayOf(0)) }
@@ -85,6 +87,9 @@ class PackageInstallerInstallerTest {
             val installer = PackageInstallerInstallerManga(service)
             installer.addToQueue(1, uri)
             installer.addToQueue(2, uri)
+        }
+        verify(exactly = 1) {
+            ContextCompat.registerReceiver(service, any(), any(), ContextCompat.RECEIVER_NOT_EXPORTED)
         }
         verify(exactly = 1) { packageInstaller.createSession(any()) }
 
