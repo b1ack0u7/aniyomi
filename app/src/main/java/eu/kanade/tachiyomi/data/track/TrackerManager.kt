@@ -43,9 +43,11 @@ class TrackerManager(context: Context) {
 
     fun loggedInTrackers() = trackers.filter { it.isLoggedIn }
 
-    fun loggedInTrackersFlow() = combine(trackers.map { it.isLoggedInFlow }) {
+    fun loggedInTrackersFlow() = observeTrackers(trackers)
+
+    private fun observeTrackers(services: List<BaseTracker>) = combine(services.map { it.isLoggedInFlow }) {
         it.mapIndexedNotNull { index, isLoggedIn ->
-            if (isLoggedIn) trackers[index] else null
+            if (isLoggedIn) services[index] else null
         }
     }
 
