@@ -27,13 +27,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.util.fastMap
+import aniyomi.domain.sync.causal.Stack
+import cafe.adriel.voyager.navigator.LocalNavigator
+import cafe.adriel.voyager.navigator.currentOrThrow
 import eu.kanade.domain.base.BasePreferences
 import eu.kanade.presentation.category.visualName
 import eu.kanade.presentation.more.settings.Preference
 import eu.kanade.presentation.more.settings.widget.BasePreferenceWidget
 import eu.kanade.presentation.more.settings.widget.PrefsHorizontalPadding
-import eu.kanade.presentation.more.settings.widget.TriStateListDialog
+import eu.kanade.tachiyomi.ui.category.CategoryReferenceReviewScreen
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
@@ -379,13 +381,25 @@ object SettingsDownloadScreen : SearchableSettings {
     private fun getExcludedCategoriesPreference(
         downloadPreferences: DownloadPreferences,
         categories: () -> List<Category>,
-    ): Preference.PreferenceItem.MultiSelectListPreference {
-        return Preference.PreferenceItem.MultiSelectListPreference(
-            preference = downloadPreferences.removeExcludeCategories(),
-            entries = categories()
-                .associate { it.id.toString() to it.visualName }
-                .toImmutableMap(),
+    ): Preference.PreferenceItem.TextPreference {
+        val navigator = LocalNavigator.currentOrThrow
+        val excluded by downloadPreferences.removeExcludeCategories().collectAsState()
+        val selectedNames = categories()
+            .filter { it.id.toString() in excluded }
+            .sortedBy { it.order }
+            .map { it.visualName }
+        return Preference.PreferenceItem.TextPreference(
             title = stringResource(AYMR.strings.pref_remove_exclude_categories_manga),
+            subtitle = if (selectedNames.isEmpty()) {
+                stringResource(AYMR.strings.sync_reference_summary_none)
+            } else {
+                selectedNames.joinToString()
+            },
+            onClick = {
+                navigator.push(
+                    CategoryReferenceReviewScreen(Stack.MANGA, downloadPreferences.removeExcludeCategories().key()),
+                )
+            },
         )
     }
 
@@ -393,13 +407,28 @@ object SettingsDownloadScreen : SearchableSettings {
     private fun getExcludedAnimeCategoriesPreference(
         downloadPreferences: DownloadPreferences,
         categories: () -> List<Category>,
-    ): Preference.PreferenceItem.MultiSelectListPreference {
-        return Preference.PreferenceItem.MultiSelectListPreference(
-            preference = downloadPreferences.removeExcludeAnimeCategories(),
-            entries = categories()
-                .associate { it.id.toString() to it.visualName }
-                .toImmutableMap(),
+    ): Preference.PreferenceItem.TextPreference {
+        val navigator = LocalNavigator.currentOrThrow
+        val excluded by downloadPreferences.removeExcludeAnimeCategories().collectAsState()
+        val selectedNames = categories()
+            .filter { it.id.toString() in excluded }
+            .sortedBy { it.order }
+            .map { it.visualName }
+        return Preference.PreferenceItem.TextPreference(
             title = stringResource(AYMR.strings.pref_remove_exclude_categories_anime),
+            subtitle = if (selectedNames.isEmpty()) {
+                stringResource(AYMR.strings.sync_reference_summary_none)
+            } else {
+                selectedNames.joinToString()
+            },
+            onClick = {
+                navigator.push(
+                    CategoryReferenceReviewScreen(
+                        Stack.ANIME,
+                        downloadPreferences.removeExcludeAnimeCategories().key(),
+                    ),
+                )
+            },
         )
     }
 
@@ -409,6 +438,7 @@ object SettingsDownloadScreen : SearchableSettings {
         allAnimeCategories: ImmutableList<Category>,
         allMangaCategories: ImmutableList<Category>,
     ): Preference.PreferenceGroup {
+        val navigator = LocalNavigator.currentOrThrow
         val downloadNewEpisodesPref = downloadPreferences.downloadNewEpisodes()
         val downloadNewUnseenEpisodesOnlyPref = downloadPreferences.downloadNewUnseenEpisodesOnly()
         val downloadNewEpisodeCategoriesPref = downloadPreferences.downloadNewEpisodeCategories()
@@ -418,28 +448,6 @@ object SettingsDownloadScreen : SearchableSettings {
 
         val includedAnime by downloadNewEpisodeCategoriesPref.collectAsState()
         val excludedAnime by downloadNewEpisodeCategoriesExcludePref.collectAsState()
-        var showAnimeDialog by rememberSaveable { mutableStateOf(false) }
-        if (showAnimeDialog) {
-            TriStateListDialog(
-                title = stringResource(AYMR.strings.anime_categories),
-                message = stringResource(MR.strings.pref_download_new_categories_details),
-                items = allAnimeCategories,
-                initialChecked = includedAnime.mapNotNull { id -> allAnimeCategories.find { it.id.toString() == id } },
-                initialInversed = excludedAnime.mapNotNull { id -> allAnimeCategories.find { it.id.toString() == id } },
-                itemLabel = { it.visualName },
-                onDismissRequest = { showAnimeDialog = false },
-                onValueChanged = { newIncluded, newExcluded ->
-                    downloadNewEpisodeCategoriesPref.set(
-                        newIncluded.fastMap { it.id.toString() }.toSet(),
-                    )
-                    downloadNewEpisodeCategoriesExcludePref.set(
-                        newExcluded.fastMap { it.id.toString() }.toSet(),
-                    )
-                    showAnimeDialog = false
-                },
-            )
-        }
-
         val downloadNewChaptersPref = downloadPreferences.downloadNewChapters()
         val downloadNewUnreadChaptersOnlyPref = downloadPreferences.downloadNewUnreadChaptersOnly()
         val downloadNewChapterCategoriesPref = downloadPreferences.downloadNewChapterCategories()
@@ -449,28 +457,6 @@ object SettingsDownloadScreen : SearchableSettings {
 
         val included by downloadNewChapterCategoriesPref.collectAsState()
         val excluded by downloadNewChapterCategoriesExcludePref.collectAsState()
-        var showDialog by rememberSaveable { mutableStateOf(false) }
-        if (showDialog) {
-            TriStateListDialog(
-                title = stringResource(AYMR.strings.manga_categories),
-                message = stringResource(MR.strings.pref_download_new_categories_details),
-                items = allMangaCategories,
-                initialChecked = included.mapNotNull { id -> allMangaCategories.find { it.id.toString() == id } },
-                initialInversed = excluded.mapNotNull { id -> allMangaCategories.find { it.id.toString() == id } },
-                itemLabel = { it.visualName },
-                onDismissRequest = { showDialog = false },
-                onValueChanged = { newIncluded, newExcluded ->
-                    downloadNewChapterCategoriesPref.set(
-                        newIncluded.fastMap { it.id.toString() }.toSet(),
-                    )
-                    downloadNewChapterCategoriesExcludePref.set(
-                        newExcluded.fastMap { it.id.toString() }.toSet(),
-                    )
-                    showDialog = false
-                },
-            )
-        }
-
         return Preference.PreferenceGroup(
             title = stringResource(MR.strings.pref_category_auto_download),
             preferenceItems = persistentListOf(
@@ -491,7 +477,11 @@ object SettingsDownloadScreen : SearchableSettings {
                         excluded = excludedAnime,
                     ),
                     enabled = downloadNewEpisodes,
-                    onClick = { showAnimeDialog = true },
+                    onClick = {
+                        navigator.push(
+                            CategoryReferenceReviewScreen(Stack.ANIME, downloadNewEpisodeCategoriesPref.key()),
+                        )
+                    },
                 ),
                 Preference.PreferenceItem.SwitchPreference(
                     preference = downloadNewChaptersPref,
@@ -510,7 +500,11 @@ object SettingsDownloadScreen : SearchableSettings {
                         excluded = excluded,
                     ),
                     enabled = downloadNewChapters,
-                    onClick = { showDialog = true },
+                    onClick = {
+                        navigator.push(
+                            CategoryReferenceReviewScreen(Stack.MANGA, downloadNewChapterCategoriesPref.key()),
+                        )
+                    },
                 ),
             ),
         )
