@@ -92,6 +92,10 @@ fun Manga.hasCustomCover(coverCache: MangaCoverCache = Injekt.get()): Boolean {
     return coverCache.getCustomCoverFile(id).exists()
 }
 
+fun Manga.isInitialCatalogHydration(): Boolean {
+    return favorite && !initialized && dateAdded == 0L && lastUpdate == 0L
+}
+
 /**
  * Creates a ComicInfo instance based on the manga and chapter metadata.
  */

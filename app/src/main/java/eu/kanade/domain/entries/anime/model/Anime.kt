@@ -113,3 +113,7 @@ fun Anime.hasCustomCover(coverCache: AnimeCoverCache = Injekt.get()): Boolean {
 fun Anime.hasCustomBackground(backgroundCache: AnimeBackgroundCache = Injekt.get()): Boolean {
     return backgroundCache.getCustomBackgroundFile(id).exists()
 }
+
+fun Anime.isInitialCatalogHydration(): Boolean {
+    return (favorite || parentId != null) && !initialized && dateAdded == 0L && lastUpdate == 0L
+}

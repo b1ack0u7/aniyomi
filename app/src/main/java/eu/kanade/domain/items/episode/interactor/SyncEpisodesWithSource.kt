@@ -1,14 +1,24 @@
 package eu.kanade.domain.items.episode.interactor
 
+import aniyomi.data.sync.causal.catalogItemIdentities
+import aniyomi.data.sync.causal.validateSecondaryPhysicalObservation
+import aniyomi.domain.sync.causal.CatalogMutationPolicy
+import aniyomi.domain.sync.causal.SecondaryContentIdentity
+import aniyomi.domain.sync.causal.trailingSlashAlternate
 import eu.kanade.domain.entries.anime.interactor.UpdateAnime
+import eu.kanade.domain.entries.anime.model.isInitialCatalogHydration
 import eu.kanade.domain.entries.anime.model.toSAnime
 import eu.kanade.domain.items.episode.model.copyFromSEpisode
 import eu.kanade.domain.items.episode.model.toSEpisode
+import eu.kanade.domain.sync.AnimeCatalogRefresh
+import eu.kanade.domain.sync.CatalogRefreshExpired
+import eu.kanade.domain.sync.CatalogRefreshResult
 import eu.kanade.tachiyomi.animesource.AnimeSource
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.data.download.anime.AnimeDownloadManager
 import eu.kanade.tachiyomi.data.download.anime.AnimeDownloadProvider
+import tachiyomi.data.entries.anime.AnimeMapper
 import tachiyomi.data.items.episode.EpisodeSanitizer
 import tachiyomi.domain.entries.anime.model.Anime
 import tachiyomi.domain.items.episode.interactor.GetEpisodesByAnimeId
@@ -48,7 +58,45 @@ class SyncEpisodesWithSource(
         source: AnimeSource,
         manualFetch: Boolean = false,
         fetchWindow: Pair<Long, Long> = Pair(0, 0),
-    ): List<Episode> {
+        initialHydration: Boolean = false,
+    ): List<Episode> = refreshCatalog(
+        rawSourceEpisodes,
+        anime,
+        source,
+        manualFetch,
+        fetchWindow,
+        null,
+        initialHydration,
+    ).items
+
+    suspend fun awaitRefresh(
+        rawSourceEpisodes: List<SEpisode>,
+        anime: Anime,
+        source: AnimeSource,
+        manualFetch: Boolean,
+        fetchWindow: Pair<Long, Long>,
+        refresh: AnimeCatalogRefresh,
+        initialHydration: Boolean = false,
+    ): CatalogRefreshResult<Episode> = refreshCatalog(
+        rawSourceEpisodes,
+        anime,
+        source,
+        manualFetch,
+        fetchWindow,
+        refresh,
+        initialHydration,
+    )
+
+    private suspend fun refreshCatalog(
+        rawSourceEpisodes: List<SEpisode>,
+        anime: Anime,
+        source: AnimeSource,
+        manualFetch: Boolean,
+        fetchWindow: Pair<Long, Long>,
+        refresh: AnimeCatalogRefresh?,
+        initialHydration: Boolean,
+    ): CatalogRefreshResult<Episode> {
+        val policy = refresh?.policy ?: CatalogMutationPolicy.capture()
         if (rawSourceEpisodes.isEmpty() && !source.isLocal()) {
             throw NoEpisodesException()
         }
@@ -65,13 +113,29 @@ class SyncEpisodesWithSource(
                     .copy(animeId = anime.id, sourceOrder = i.toLong())
             }
 
+        val permitsLegacyInheritance = policy.permitsLegacyPersonalInheritance &&
+            !episodeRepository.isLegacyCatalogProtected(anime.id)
         val dbEpisodes = getEpisodesByAnimeId.await(anime.id)
         val dbEpisodesByUrl = dbEpisodes.associateBy { it.url }
         val sourceEpisodeUrls = sourceEpisodes.mapTo(HashSet()) { it.url }
+        val matchedDbUrls = sourceEpisodeUrls.filterTo(HashSet()) { it in dbEpisodesByUrl }
+        val trailingSlashMatchesBySourceUrl = buildMap {
+            for (sourceEpisode in sourceEpisodes) {
+                val sourceUrl = sourceEpisode.url
+                if (sourceUrl in dbEpisodesByUrl) continue
+                val altUrl = trailingSlashAlternate(sourceUrl) ?: continue
+                if (altUrl in sourceEpisodeUrls || altUrl in matchedDbUrls) continue
+                val dbEpisode = dbEpisodesByUrl[altUrl] ?: continue
+                put(sourceUrl, dbEpisode)
+                matchedDbUrls.add(altUrl)
+            }
+        }
 
         val newEpisodes = mutableListOf<Episode>()
         val updatedEpisodes = mutableListOf<Episode>()
-        val removedEpisodes = dbEpisodes.filterNot { it.url in sourceEpisodeUrls }
+        val renames = mutableListOf<Pair<Long, suspend () -> Unit>>()
+        val removedEpisodes = dbEpisodes.filterNot { it.url in matchedDbUrls }
+        policy.requireStableCatalog(removingItems = removedEpisodes.isNotEmpty())
 
         // Used to not set upload date of older episodes
         // to a higher value than newer episodes
@@ -95,7 +159,7 @@ class SyncEpisodesWithSource(
             )
             episode = episode.copy(episodeNumber = episodeNumber)
 
-            val dbEpisode = dbEpisodesByUrl[episode.url]
+            val dbEpisode = dbEpisodesByUrl[episode.url] ?: trailingSlashMatchesBySourceUrl[sourceEpisode.url]
 
             if (dbEpisode == null) {
                 val toAddEpisode = if (episode.dateUpload == 0L) {
@@ -120,7 +184,13 @@ class SyncEpisodesWithSource(
                         )
 
                     if (shouldRenameEpisode) {
-                        downloadManager.renameEpisode(source, anime, dbEpisode, episode)
+                        if (refresh == null) {
+                            downloadManager.renameEpisode(source, anime, dbEpisode, episode)
+                        } else {
+                            val target = episode
+                            renames +=
+                                dbEpisode.id to { downloadManager.renameEpisode(source, anime, dbEpisode, target) }
+                        }
                     }
                     var toChangeEpisode = dbEpisode.copy(
                         name = episode.name,
@@ -136,7 +206,7 @@ class SyncEpisodesWithSource(
                             dateUpload = sourceEpisode.dateUpload,
                         )
                     }
-                    if (!toChangeEpisode.fillermark) {
+                    if (!toChangeEpisode.fillermark && permitsLegacyInheritance) {
                         toChangeEpisode = toChangeEpisode.copy(
                             fillermark = sourceEpisode.fillermark,
                         )
@@ -156,14 +226,23 @@ class SyncEpisodesWithSource(
             if (manualFetch || anime.fetchInterval == 0 || anime.nextUpdate < fetchWindow.first) {
                 // Nothing was written, so the episodes already read above are still current and
                 // save the interval calculation a second pass over the whole episode list.
-                updateAnime.awaitUpdateFetchInterval(
-                    anime,
-                    now,
-                    fetchWindow,
-                    episodes = dbEpisodes,
-                )
+                suspend fun updateCalendar(current: Anime): Boolean =
+                    updateAnime.awaitUpdateFetchInterval(
+                        current,
+                        now,
+                        fetchWindow,
+                        episodes = dbEpisodes,
+                    )
+                if (refresh == null) {
+                    updateCalendar(anime)
+                } else {
+                    refresh.write(checkChildren = true) {
+                        if (getEpisodesByAnimeId.await(anime.id) != dbEpisodes) throw CatalogRefreshExpired()
+                        check(updateCalendar(animeQueries.getAnimeById(anime.id, AnimeMapper::mapAnime).executeAsOne()))
+                    }
+                }
             }
-            return emptyList()
+            return CatalogRefreshResult(emptyList(), emptyList())
         }
 
         val changedOrDuplicateReadUrls = mutableSetOf<String>()
@@ -187,21 +266,30 @@ class SyncEpisodesWithSource(
         val deletedEpisodeNumberDateFetchMap = removedEpisodes.sortedByDescending { it.dateFetch }
             .associate { it.episodeNumber to it.dateFetch }
 
-        val markDuplicateAsRead = libraryPreferences.markDuplicateSeenEpisodeAsSeen().get()
-            .contains(LibraryPreferences.MARK_DUPLICATE_EPISODE_SEEN_NEW)
+        val markDuplicateAsRead = permitsLegacyInheritance &&
+            libraryPreferences.markDuplicateSeenEpisodeAsSeen().get()
+                .contains(LibraryPreferences.MARK_DUPLICATE_EPISODE_SEEN_NEW)
+
+        val suppressInitialFetchDates = initialHydration || anime.isInitialCatalogHydration()
 
         // Date fetch is set in such a way that the upper ones will have bigger value than the lower ones
         // Sources MUST return the episodes from most to less recent, which is common.
         var itemCount = newEpisodes.size
         val updatedToAdd = newEpisodes.map { toAddItem ->
-            var episode = toAddItem.copy(dateFetch = nowMillis + itemCount--)
+            val dateFetch = if (suppressInitialFetchDates) 0L else nowMillis + itemCount--
+            var episode = toAddItem.copy(dateFetch = dateFetch)
 
             if (episode.episodeNumber in readEpisodeNumbers && markDuplicateAsRead) {
                 changedOrDuplicateReadUrls.add(episode.url)
                 episode = episode.copy(seen = true)
             }
 
-            if (!episode.isRecognizedNumber || episode.episodeNumber !in deletedEpisodeNumbers) return@map episode
+            if (!permitsLegacyInheritance ||
+                !episode.isRecognizedNumber ||
+                episode.episodeNumber !in deletedEpisodeNumbers
+            ) {
+                return@map episode
+            }
 
             episode = episode.copy(
                 seen = episode.episodeNumber in deletedSeenEpisodeNumbers,
@@ -218,15 +306,64 @@ class SyncEpisodesWithSource(
             episode
         }
 
-        val addedEpisodes = episodeRepository.syncEpisodes(
-            episodesToAdd = updatedToAdd,
-            episodesToUpdate = updatedEpisodes.map { it.toEpisodeUpdate() },
-            episodeIdsToDelete = removedEpisodes.map { it.id },
-        )
-        // Also sets this anime as updated since episodes were changed.
-        // Note that last_update actually represents last time the episode list changed at all
-        updateAnime.awaitUpdateFetchIntervalAndLastUpdate(anime, now, fetchWindow)
+        policy.requireStableCatalog(removingItems = removedEpisodes.isNotEmpty())
+        suspend fun persistCatalog(current: Anime): List<Episode> {
+            val addedEpisodes = episodeRepository.syncEpisodes(
+                episodesToAdd = updatedToAdd,
+                episodesToUpdate = updatedEpisodes.map {
+                    it.toEpisodeUpdate().copy(
+                        animeId = null,
+                        url = null,
+                        seen = null,
+                        bookmark = null,
+                        fillermark = true.takeIf { _ ->
+                            permitsLegacyInheritance &&
+                                it.fillermark &&
+                                dbEpisodesByUrl[it.url]?.fillermark == false
+                        },
+                        lastSecondSeen = null,
+                        totalSeconds = null,
+                        version = null,
+                    )
+                },
+                episodeIdsToDelete = removedEpisodes.map { it.id },
+            )
+            // Also sets this anime as updated since episodes were changed.
+            // Note that last_update actually represents last time the episode list changed at all
+            val calendarUpdated = updateAnime.awaitUpdateFetchIntervalAndLastUpdate(current, now, fetchWindow)
+            if (refresh != null) check(calendarUpdated)
 
-        return addedEpisodes.filterNot { it.url in changedOrDuplicateReadUrls }
+            return addedEpisodes.filterNot { it.url in changedOrDuplicateReadUrls }
+        }
+        if (refresh == null) return CatalogRefreshResult(persistCatalog(anime), emptyList())
+
+        val accepted = refresh.write(checkChildren = true) {
+            if (getEpisodesByAnimeId.await(anime.id) != dbEpisodes) throw CatalogRefreshExpired()
+            val added = persistCatalog(animeQueries.getAnimeById(anime.id, AnimeMapper::mapAnime).executeAsOne())
+            val addedIds = added.mapTo(HashSet()) { it.id }
+            val identities = catalogItemIdentities(refresh.observed.edition).filter { it.itemId in addedIds }
+            check(identities.size == added.size)
+            CatalogRefreshResult(added, identities)
+        }
+        if (renames.isNotEmpty()) {
+            val original = refresh.observed.children.associateBy(SecondaryContentIdentity::itemId)
+            try {
+                refresh.write {
+                    validateSecondaryPhysicalObservation(
+                        renames.map { (id, _) -> original.getValue(id) },
+                        checkLegacyIdentity = false,
+                    )
+                    renames.forEach { (_, rename) ->
+                        refresh.requireCurrent()
+                        rename()
+                    }
+                }
+            } catch (_: CatalogRefreshExpired) {
+                // The catalogue commit succeeded before the deferred rename lost authorization.
+            } catch (_: IllegalArgumentException) {
+                // A replaced item cannot authorize a filesystem action for its predecessor.
+            }
+        }
+        return accepted
     }
 }
