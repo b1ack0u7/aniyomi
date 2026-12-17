@@ -42,8 +42,12 @@ class UpdateAnime(
             ""
         }
 
-        // if the anime isn't a favorite, set its title from source and update in db
-        val title = if (remoteTitle.isEmpty() || localAnime.favorite) null else remoteTitle
+        // Preserve existing non-blank favorite titles, but backfill blank titles from source
+        val title = if (remoteTitle.isBlank() || (localAnime.favorite && localAnime.title.isNotBlank())) {
+            null
+        } else {
+            remoteTitle
+        }
 
         val coverLastModified =
             when {

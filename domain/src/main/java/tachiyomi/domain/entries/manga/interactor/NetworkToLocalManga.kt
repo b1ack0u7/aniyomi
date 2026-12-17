@@ -12,7 +12,7 @@ class NetworkToLocalManga(
             val id = requireNotNull(insertManga(manga))
             mangaRepository.getMangaById(id)
         }
-        return if (localManga.favorite) {
+        return if (localManga.favorite && (localManga.title.isNotBlank() || manga.title.isBlank())) {
             localManga
         } else {
             localManga.copy(title = manga.title)

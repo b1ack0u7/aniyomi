@@ -9,12 +9,22 @@ class NetworkToLocalAnime(
     private val sourceManager: AnimeSourceManager,
 ) {
 
-    suspend fun await(anime: Anime): Anime {
-        val localAnime = getAnime(anime.url, anime.source) ?: run {
-            val id = requireNotNull(insertAnime(anime))
+    suspend fun await(anime: Anime): Anime = awaitInternal(anime, null)
+
+    suspend fun await(anime: Anime, isCurrent: () -> Boolean): Anime = awaitInternal(anime, isCurrent)
+
+    private suspend fun awaitInternal(anime: Anime, isCurrent: (() -> Boolean)?): Anime {
+        check(isCurrent?.invoke() != false) { "Season catalog context expired" }
+        val existing = getAnime(anime.url, anime.source)
+        check(isCurrent?.invoke() != false) { "Season catalog context expired" }
+        val localAnime = existing ?: run {
+            val id = requireNotNull(
+                if (isCurrent == null) insertAnime(anime) else animeRepository.insertAnime(anime, isCurrent),
+            )
             animeRepository.getAnimeById(id)
         }
-        return if (localAnime.favorite) {
+        check(isCurrent?.invoke() != false) { "Season catalog context expired" }
+        return if (localAnime.favorite && (localAnime.title.isNotBlank() || anime.title.isBlank())) {
             localAnime
         } else {
             localAnime.copy(title = anime.title)
