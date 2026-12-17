@@ -2,9 +2,11 @@ package eu.kanade.tachiyomi.ui.stats.anime
 
 import androidx.compose.ui.util.fastDistinctBy
 import androidx.compose.ui.util.fastFilter
+import aniyomi.domain.sync.causal.Stack
 import cafe.adriel.voyager.core.model.StateScreenModel
 import cafe.adriel.voyager.core.model.screenModelScope
 import eu.kanade.core.util.fastCountNot
+import eu.kanade.domain.sync.CategoryReferenceUse
 import eu.kanade.presentation.more.stats.StatsScreenState
 import eu.kanade.presentation.more.stats.data.StatsData
 import eu.kanade.tachiyomi.animesource.model.SAnime
@@ -87,6 +89,7 @@ class AnimeStatsScreenModel(
     }
 
     private fun getGlobalUpdateItemCount(libraryAnime: List<LibraryAnime>): Int {
+        val references = CategoryReferenceUse.capture(Stack.ANIME) ?: return 0
         val includedCategories = preferences.animeUpdateCategories().get().map { it.toLong() }
         val excludedCategories = preferences.animeUpdateCategoriesExclude().get().map { it.toLong() }
         val includedAnime = libraryAnime.filterByLibraryCategories(includedCategories, excludedCategories) {
@@ -94,13 +97,14 @@ class AnimeStatsScreenModel(
         }
 
         val updateRestrictions = preferences.autoUpdateItemRestrictions().get()
-        return includedAnime
+        val count = includedAnime
             .fastDistinctBy { it.anime.id }
             .fastCountNot {
                 (ENTRY_NON_COMPLETED in updateRestrictions && it.anime.status.toInt() == SAnime.COMPLETED) ||
                     (ENTRY_HAS_UNVIEWED in updateRestrictions && it.unseenCount != 0L) ||
                     (ENTRY_NON_VIEWED in updateRestrictions && it.totalCount > 0 && !it.hasStarted)
             }
+        return count.takeIf { references.isCurrent() } ?: 0
     }
 
     private suspend fun getAnimeTrackMap(libraryAnime: List<LibraryAnime>): Map<Long, List<AnimeTrack>> {

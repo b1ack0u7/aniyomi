@@ -6,17 +6,24 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.util.fastAny
 import androidx.compose.ui.util.fastDistinctBy
 import androidx.compose.ui.util.fastFilter
+import aniyomi.domain.sync.causal.SecondaryContentIdentity
+import aniyomi.domain.sync.causal.SecondaryContentMutation
+import aniyomi.domain.sync.causal.Stack
 import cafe.adriel.voyager.core.model.StateScreenModel
 import cafe.adriel.voyager.core.model.screenModelScope
 import eu.kanade.core.preference.PreferenceMutableState
 import eu.kanade.core.preference.asState
 import eu.kanade.core.util.fastFilterNot
 import eu.kanade.domain.base.BasePreferences
-import eu.kanade.domain.entries.anime.interactor.UpdateAnime
 import eu.kanade.domain.items.episode.interactor.SetSeenStatus
+import eu.kanade.domain.source.anime.interactor.GetAnimeIncognitoState
+import eu.kanade.domain.sync.SecondaryContentContext
+import eu.kanade.domain.sync.SecondaryContentRows
+import eu.kanade.domain.sync.SecondaryContentSnapshotExpiredException
 import eu.kanade.presentation.components.SEARCH_DEBOUNCE_MILLIS
 import eu.kanade.presentation.entries.DownloadAction
 import eu.kanade.presentation.library.components.LibraryToolbarTitle
+import eu.kanade.tachiyomi.animesource.model.FetchType
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.data.cache.AnimeBackgroundCache
@@ -26,17 +33,19 @@ import eu.kanade.tachiyomi.data.download.anime.AnimeDownloadManager
 import eu.kanade.tachiyomi.data.track.TrackerManager
 import eu.kanade.tachiyomi.source.anime.getNameForAnimeInfo
 import eu.kanade.tachiyomi.ui.library.LibrarySelectionAnchor
+import eu.kanade.tachiyomi.ui.library.WeakIdentityMap
 import eu.kanade.tachiyomi.ui.library.libraryTracksFlow
+import eu.kanade.tachiyomi.ui.library.retryLibrarySnapshots
 import eu.kanade.tachiyomi.ui.library.selectLibraryRange
 import eu.kanade.tachiyomi.ui.library.updateLibrarySelectionAnchors
 import eu.kanade.tachiyomi.util.episode.getNextUnseen
-import eu.kanade.tachiyomi.util.removeBackgrounds
 import eu.kanade.tachiyomi.util.removeCovers
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.PersistentList
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toPersistentList
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
@@ -49,6 +58,7 @@ import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.update
 import mihon.domain.library.model.search.QueryNode
 import mihon.feature.library.matches
@@ -59,11 +69,10 @@ import tachiyomi.core.common.util.lang.launchIO
 import tachiyomi.core.common.util.lang.launchNonCancellable
 import tachiyomi.core.common.util.lang.withIOContext
 import tachiyomi.domain.category.anime.interactor.GetVisibleAnimeCategories
-import tachiyomi.domain.category.anime.interactor.SetAnimeCategories
 import tachiyomi.domain.category.model.Category
+import tachiyomi.domain.entries.anime.interactor.GetAnime
 import tachiyomi.domain.entries.anime.interactor.GetLibraryAnime
 import tachiyomi.domain.entries.anime.model.Anime
-import tachiyomi.domain.entries.anime.model.AnimeUpdate
 import tachiyomi.domain.entries.applyFilter
 import tachiyomi.domain.history.anime.interactor.GetNextEpisodes
 import tachiyomi.domain.items.episode.interactor.GetEpisodesByAnimeId
@@ -79,6 +88,7 @@ import tachiyomi.domain.track.anime.model.AnimeTrack
 import tachiyomi.source.local.entries.anime.isLocal
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.random.Random
 
 /**
@@ -88,13 +98,13 @@ typealias AnimeLibraryMap = Map<Category, List<AnimeLibraryItem>>
 
 class AnimeLibraryScreenModel(
     private val getLibraryAnime: GetLibraryAnime = Injekt.get(),
+    private val getAnime: GetAnime = Injekt.get(),
+    private val getIncognitoState: GetAnimeIncognitoState = Injekt.get(),
     private val getCategories: GetVisibleAnimeCategories = Injekt.get(),
     private val getTracksPerAnime: GetTracksPerAnime = Injekt.get(),
     private val getNextEpisodes: GetNextEpisodes = Injekt.get(),
     private val getEpisodesByAnimeId: GetEpisodesByAnimeId = Injekt.get(),
     private val setSeenStatus: SetSeenStatus = Injekt.get(),
-    private val updateAnime: UpdateAnime = Injekt.get(),
-    private val setAnimeCategories: SetAnimeCategories = Injekt.get(),
     private val preferences: BasePreferences = Injekt.get(),
     private val libraryPreferences: LibraryPreferences = Injekt.get(),
     private val coverCache: AnimeCoverCache = Injekt.get(),
@@ -104,6 +114,136 @@ class AnimeLibraryScreenModel(
     private val downloadCache: AnimeDownloadCache = Injekt.get(),
     private val trackerManager: TrackerManager = Injekt.get(),
 ) : StateScreenModel<AnimeLibraryScreenModel.State>(State()) {
+
+    private val contentContext = SecondaryContentContext(
+        Stack.ANIME,
+        screenModelScope,
+        getIncognitoState::await,
+        getIncognitoState::subscribe,
+        deferContent = true,
+    )
+    private val renderedChildProofs = WeakIdentityMap<Anime, String>()
+    private val renderedIdentities = WeakIdentityMap<Any, SecondaryContentIdentity>()
+    private val renderedSelections = WeakIdentityMap<Anime, SecondaryContentContext.Selection>()
+    private val renderedChildren = WeakIdentityMap<Anime, List<Episode>>()
+
+    private fun selection(parents: List<Anime>, reportBlocked: Boolean = true) = contentContext.combineSelections(
+        synchronized(renderedSelections) { parents.map { renderedSelections[it] } },
+        reportBlocked = reportBlocked,
+    )
+
+    @Volatile
+    private var latestCategoryLifetimes = emptyMap<Long, String>()
+    private val observedMemberships = ConcurrentHashMap<Long, Set<Long>>()
+
+    private fun identity(parent: Anime, child: Episode? = null): SecondaryContentIdentity =
+        synchronized(renderedSelections) {
+            renderedIdentities[child ?: parent] ?: SecondaryContentIdentity(
+                parent.id,
+                parent.source,
+                parent.url,
+                child?.id ?: -1,
+                child?.url,
+            )
+        }
+
+    suspend fun navigation(parent: Anime): eu.kanade.presentation.util.Screen? {
+        val captured = selection(listOf(parent), reportBlocked = false) ?: return null
+        try {
+            if (!contentContext.validate(captured)) return null
+            return eu.kanade.tachiyomi.ui.entries.anime.AnimeScreen(parent.id)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            contentContext.reject(captured, reportBlocked = false)
+            return null
+        }
+    }
+
+    suspend fun progressLaunch(
+        parent: Anime,
+        child: Episode,
+        onStale: () -> Unit = {},
+    ): eu.kanade.domain.sync.PrivateProgressLaunches.Request? {
+        val captured = selection(listOf(parent), reportBlocked = false) ?: run {
+            onStale()
+            return null
+        }
+        val expectedProof = synchronized(renderedSelections) { renderedChildProofs[parent] } ?: run {
+            onStale()
+            return null
+        }
+        try {
+            if (!captured.isPrivate || !contentContext.validate(captured)) {
+                onStale()
+                return null
+            }
+            if (SecondaryContentRows.childSetProofs(Stack.ANIME, listOf(parent.id))[parent.id] != expectedProof) {
+                contentContext.reject(captured, reportBlocked = false)
+                onStale()
+                return null
+            }
+            val playlist = SecondaryContentRows.titleChildren(Stack.ANIME, captured.identities.single())
+            if (playlist.none { it.itemId == child.id && it.itemUrl == child.url }) {
+                contentContext.reject(captured, reportBlocked = false)
+                onStale()
+                return null
+            }
+            if (SecondaryContentRows.childSetProofs(Stack.ANIME, listOf(parent.id))[parent.id] != expectedProof) {
+                contentContext.reject(captured, reportBlocked = false)
+                onStale()
+                return null
+            }
+            if (!contentContext.observeFor(captured, playlist) || !contentContext.validate(captured)) {
+                onStale()
+                return null
+            }
+            val progress = contentContext.progress(captured, captured.identities.single()) ?: run {
+                onStale()
+                return null
+            }
+            val selected = eu.kanade.domain.sync.PrivateProgressSession.Item(child.id, parent.id, child.url)
+            if (!progress.validateSelected(selected)) {
+                onStale()
+                return null
+            }
+            return eu.kanade.domain.sync.PrivateProgressLaunches.offer(progress, selected)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            if (e is eu.kanade.domain.sync.PrivateProgressLaunchPendingException) return null
+            contentContext.reject(captured, reportBlocked = false)
+            onStale()
+            return null
+        }
+    }
+
+    fun isPrivateNavigation(parent: Anime): Boolean? = selection(listOf(parent), reportBlocked = false)?.isPrivate
+
+    private suspend fun verifyParents(
+        parents: List<Anime>,
+        expected: List<SecondaryContentIdentity>,
+    ) {
+        parents.forEach { parent ->
+            val current = requireNotNull(getAnime.await(parent.id))
+            require(current.fetchType == parent.fetchType) { "Secondary content kind changed" }
+            require(
+                SecondaryContentRows.identity(Stack.ANIME, current.id, current.source, current.url) ==
+                    expected.first { it.editionId == parent.id && it.itemId == -1L },
+            ) {
+                "Secondary identity changed"
+            }
+        }
+    }
+
+    override fun onDispose() {
+        contentContext.close()
+        synchronized(renderedSelections) {
+            renderedSelections.clear()
+            renderedChildren.clear()
+            renderedIdentities.clear()
+            renderedChildProofs.clear()
+        }
+        super.onDispose()
+    }
 
     var activeCategoryIndex: Int by libraryPreferences.lastUsedAnimeCategory().asState(
         screenModelScope,
@@ -137,12 +277,39 @@ class AnimeLibraryScreenModel(
                         }
                     }
             }
-                .collectLatest {
-                    mutableState.update { state ->
-                        state.copy(
-                            isLoading = false,
-                            library = it,
-                        )
+                .collectLatest { library ->
+                    val visible = library.values.flatten().associateBy { it.libraryAnime.id }
+                    synchronized(renderedSelections) {
+                        fun visibleParent(parent: Anime): Boolean {
+                            val origin = renderedSelections[parent] ?: return false
+                            if (!contentContext.current(origin)) return false
+                            val item = visible[parent.id] ?: return false
+                            val current = item.contentSelection ?: return false
+                            return item.libraryAnime.anime.fetchType == parent.fetchType &&
+                                contentContext.current(current) &&
+                                current.identities == origin.identities &&
+                                renderedChildProofs[item.libraryAnime.anime] == renderedChildProofs[parent]
+                        }
+                        mutableState.update { state ->
+                            val selection = state.selection.filter { visibleParent(it.anime) }.toPersistentList()
+                            val selectedIds = selection.mapTo(mutableSetOf()) { it.id }
+                            val dialog = when (val current = state.dialog) {
+                                is Dialog.ChangeCategory -> current.takeIf {
+                                    it.anime.all(::visibleParent) && it.categoryLifetimes == latestCategoryLifetimes
+                                }
+                                is Dialog.DeleteAnime -> current.takeIf { it.anime.all(::visibleParent) }
+                                else -> current
+                            }
+                            state.copy(
+                                isLoading = false,
+                                library = library,
+                                dialog = dialog,
+                                selection = selection,
+                                selectionAnchors = state.selectionAnchors.filter { anchor ->
+                                    anchor.id in selectedIds
+                                }.toPersistentList(),
+                            )
+                        }
                     }
                 }
         }
@@ -387,8 +554,128 @@ class AnimeLibraryScreenModel(
      * Get the categories and all its anime from the database.
      */
     private fun getLibraryFlow(): Flow<AnimeLibraryMap> {
+        val projectedLibrary = combine(
+            getLibraryAnime.changes().onStart { sourceManager.isInitialized.first { it } },
+            contentContext.updates,
+        ) { _, _ -> Unit }.transformLatest {
+            val observation = eu.kanade.domain.sync.LibraryContentObservation.capture(Stack.ANIME)
+            val publicLibrary = getLibraryAnime.await()
+            val publicIds = publicLibrary.mapTo(mutableSetOf()) { it.id }
+            val privateFavorites = contentContext.privateFavoriteIdentities().filter { it.editionId !in publicIds }
+            val favoriteOrigin = if (privateFavorites.isEmpty()) {
+                null
+            } else {
+                contentContext.capture(privateFavorites, reportBlocked = false)
+            }
+            if (privateFavorites.isNotEmpty() && favoriteOrigin == null) return@transformLatest
+            val recoveredFavorites = if (favoriteOrigin == null) {
+                emptyList()
+            } else {
+                SecondaryContentRows.missingAnimeFavorites(privateFavorites)
+            }
+            val missingFavorite = privateFavorites.any { expected ->
+                recoveredFavorites.none { it.id == expected.editionId }
+            }
+            if (missingFavorite && favoriteOrigin != null) {
+                contentContext.reject(favoriteOrigin, reportBlocked = false)
+                return@transformLatest
+            }
+            val currentLibrary = publicLibrary + recoveredFavorites
+            val categoryLifetimes = SecondaryContentRows.categoryLifetimes(Stack.ANIME)
+            latestCategoryLifetimes = categoryLifetimes
+            contentContext.observeCategories(categoryLifetimes)
+            val childProofs = SecondaryContentRows.childSetProofs(Stack.ANIME, currentLibrary.map { it.anime.id })
+            val childrenByParent = mutableMapOf<Long, List<Episode>>()
+            currentLibrary.forEach { base ->
+                val parent = base.anime
+                if (getIncognitoState.await(parent.source) &&
+                    parent.fetchType == FetchType.Episodes &&
+                    contentContext.hasPrivateItemChanges(parent.id)
+                ) {
+                    childrenByParent[parent.id] = getEpisodesByAnimeId.await(parent.id)
+                }
+            }
+            val rows: List<Pair<Any, SecondaryContentIdentity>> = currentLibrary.flatMap { base ->
+                val parent = base.anime
+                listOf(parent to SecondaryContentIdentity(parent.id, parent.source, parent.url)) +
+                    childrenByParent[parent.id].orEmpty().map { child ->
+                        child to SecondaryContentIdentity(parent.id, parent.source, parent.url, child.id, child.url)
+                    }
+            }
+            val identities = SecondaryContentRows.identities(Stack.ANIME, rows.map { it.second })
+            synchronized(renderedSelections) {
+                rows.zip(identities).forEach { (row, identity) -> renderedIdentities[row.first] = identity }
+            }
+            val observed = contentContext.observe(identities)
+            if (!observed) return@transformLatest
+            val animelibAnimeList = mutableListOf<LibraryAnime>()
+            for (base in currentLibrary) {
+                val parent = base.anime
+                val loadedChildren = childrenByParent[parent.id]
+                val token = contentContext.capture(listOf(identity(parent)), reportBlocked = false)
+                    ?: return@transformLatest
+                val titleEdit = contentContext.project(identity(parent))
+                val privateEpisodes = token.isPrivate &&
+                    parent.fetchType == FetchType.Episodes &&
+                    loadedChildren != null
+                val projectedChildren = if (privateEpisodes) {
+                    loadedChildren.map { child ->
+                        val edit = contentContext.project(identity(parent, child))
+                        child.copy(
+                            seen = edit?.completion ?: child.seen,
+                            bookmark = edit?.bookmark ?: child.bookmark,
+                            fillermark = edit?.filler ?: child.fillermark,
+                            lastSecondSeen = if (edit?.completion == false) 0 else child.lastSecondSeen,
+                        )
+                    }
+                } else {
+                    emptyList()
+                }
+                val projectedParent = parent.copy(favorite = titleEdit?.favorite ?: parent.favorite)
+                synchronized(renderedSelections) {
+                    renderedChildProofs[parent] = childProofs.getValue(parent.id)
+                    renderedChildProofs[projectedParent] = childProofs.getValue(parent.id)
+                    renderedSelections[parent] = token
+                    renderedSelections[projectedParent] = token
+                    renderedIdentities[projectedParent] = identity(parent)
+                    renderedChildren[parent] = loadedChildren.orEmpty()
+                    renderedChildren[projectedParent] = loadedChildren.orEmpty()
+                }
+                if (!projectedParent.favorite) continue
+                val categories = (titleEdit?.memberships?.toList() ?: base.categories)
+                    .filter { it != 0L }.ifEmpty { listOf(0L) }
+                observedMemberships[parent.id] = categories.filter { it != 0L }.toSet()
+                animelibAnimeList.add(
+                    base.copy(
+                        anime = projectedParent,
+                        categories = categories,
+                        totalCount = if (privateEpisodes) loadedChildren.size.toLong() else base.totalCount,
+                        seenCount = if (privateEpisodes) {
+                            projectedChildren.count { it.seen }.toLong()
+                        } else {
+                            base.seenCount
+                        },
+                        fillermarkCount = if (privateEpisodes) {
+                            projectedChildren.count { it.fillermark }.toLong()
+                        } else {
+                            base.fillermarkCount
+                        },
+                        bookmarkCount = if (privateEpisodes) {
+                            projectedChildren.count { it.bookmark }.toLong()
+                        } else {
+                            base.bookmarkCount
+                        },
+                    ),
+                )
+            }
+            if (SecondaryContentRows.childSetProofs(Stack.ANIME, currentLibrary.map { it.anime.id }) != childProofs) {
+                throw SecondaryContentSnapshotExpiredException()
+            }
+            observation.requireCurrent(contentContext)
+            emit(animelibAnimeList)
+        }.retryLibrarySnapshots()
         val animelibAnimesFlow = combine(
-            getLibraryAnime.subscribe().onStart { sourceManager.isInitialized.first { it } },
+            projectedLibrary,
             getAnimelibItemPreferencesFlow(),
             downloadCache.changes,
         ) { animelibAnimeList, prefs, _ ->
@@ -421,6 +708,9 @@ class AnimeLibraryScreenModel(
                             sourceManager = sourceManager,
                             cachedSourceName = sourceNames.getValue(animelibAnime.anime.source),
                             cachedSourceLang = sources.getValue(animelibAnime.anime.source).lang,
+                            contentSelection = synchronized(renderedSelections) {
+                                renderedSelections[animelibAnime.anime]
+                            },
                         )
                     }
                 }
@@ -458,35 +748,45 @@ class AnimeLibraryScreenModel(
         }
     }
 
-    /**
-     * Returns the common categories for the given list of anime.
-     *
-     * @param animes the list of anime.
-     */
-    private suspend fun getCommonCategories(animes: List<Anime>): Collection<Category> {
-        if (animes.isEmpty()) return emptyList()
-        return animes
-            .map { getCategories.await(it.id).toSet() }
-            .reduce { set1, set2 -> set1.intersect(set2) }
+    private suspend fun membershipIds(parent: Anime): Set<Long> =
+        (
+            contentContext.project(identity(parent))?.memberships
+                ?: getCategories.await(parent.id).mapTo(mutableSetOf()) { it.id }
+            )
+            .filterTo(mutableSetOf()) { it != 0L }
+
+    private suspend fun getCommonCategories(animes: List<Anime>): Set<Long> {
+        if (animes.isEmpty()) return emptySet()
+        return animes.map { membershipIds(it) }.reduce { left, right -> left.intersect(right) }
     }
 
     suspend fun getNextUnseenEpisode(anime: Anime): Episode? {
-        return getEpisodesByAnimeId.await(anime.id).getNextUnseen(anime, downloadManager)
+        return getEpisodesByAnimeId.await(anime.id).map { child ->
+            val observed = synchronized(renderedSelections) {
+                renderedChildren[anime].orEmpty().firstOrNull { it.id == child.id && it.url == child.url }
+            }
+            val edit = observed?.let { contentContext.project(identity(anime, it)) }
+            val progress = observed?.let {
+                contentContext.projectProgress(identity(anime, it), child.lastSecondSeen, child.seen)
+            }
+            child.copy(
+                seen = progress?.completed ?: edit?.completion ?: child.seen,
+                lastSecondSeen = progress?.position ?: child.lastSecondSeen,
+                bookmark = edit?.bookmark ?: child.bookmark,
+                fillermark = edit?.filler ?: child.fillermark,
+            )
+        }.getNextUnseen(anime, downloadManager)
     }
 
-    /**
-     * Returns the mix (non-common) categories for the given list of anime.
-     *
-     * @param animes the list of anime.
-     */
-    private suspend fun getMixCategories(animes: List<Anime>): Collection<Category> {
-        if (animes.isEmpty()) return emptyList()
-        val nimeCategories = animes.map { getCategories.await(it.id).toSet() }
-        val common = nimeCategories.reduce { set1, set2 -> set1.intersect(set2) }
-        return nimeCategories.flatten().distinct().subtract(common)
+    private suspend fun getMixCategories(animes: List<Anime>): Set<Long> {
+        if (animes.isEmpty()) return emptySet()
+        val memberships = animes.map { membershipIds(it) }
+        val common = memberships.reduce { left, right -> left.intersect(right) }
+        return memberships.flatten().toSet() - common
     }
 
     fun runDownloadActionSelection(action: DownloadAction) {
+        if (!contentContext.allow(state.value.selection.map { identity(it.anime) })) return
         val selection = state.value.selection
         val animes = selection.map { it.anime }.toList()
         when (action) {
@@ -506,8 +806,30 @@ class AnimeLibraryScreenModel(
      * @param amount the amount to queue or null to queue all
      */
     private fun downloadUnseenEpisodes(animes: List<Anime>, amount: Int?) {
+        if (!contentContext.allow(animes.map { identity(it) })) return
+        val origin = selection(animes) ?: return
+        val captured = animes.associateWith { identity(it) }
+        val expectedProofs = synchronized(renderedSelections) {
+            animes.associate { it.id to (renderedChildProofs[it] ?: return) }
+        }
         screenModelScope.launchNonCancellable {
+            if (!contentContext.current(origin) ||
+                SecondaryContentRows.childSetProofs(Stack.ANIME, animes.map { it.id }) != expectedProofs
+            ) {
+                contentContext.reject(origin)
+                return@launchNonCancellable
+            }
             animes.forEach { anime ->
+                if (!contentContext.current(origin) ||
+                    SecondaryContentRows.childSetProofs(
+                        Stack.ANIME,
+                        listOf(anime.id),
+                    )[anime.id] != expectedProofs[anime.id]
+                ) {
+                    contentContext.reject(origin)
+                    return@launchNonCancellable
+                }
+                if (!contentContext.allow(listOf(captured.getValue(anime)))) return@launchNonCancellable
                 val episodes = getNextEpisodes.await(anime.id)
                     .fastFilterNot { episode ->
                         downloadManager.getQueuedDownloadOrNull(episode.id) != null ||
@@ -520,7 +842,32 @@ class AnimeLibraryScreenModel(
                     }
                     .let { if (amount != null) it.take(amount) else it }
 
-                downloadManager.downloadEpisodes(anime, episodes)
+                if (!contentContext.current(origin) ||
+                    SecondaryContentRows.childSetProofs(
+                        Stack.ANIME,
+                        listOf(anime.id),
+                    )[anime.id] != expectedProofs[anime.id]
+                ) {
+                    contentContext.reject(origin)
+                    return@launchNonCancellable
+                }
+                if (!contentContext.allow(listOf(captured.getValue(anime)))) return@launchNonCancellable
+                val current = getAnime.await(anime.id) ?: return@launchNonCancellable
+                if (SecondaryContentRows.identity(Stack.ANIME, current.id, current.source, current.url) !=
+                    captured.getValue(anime)
+                ) {
+                    contentContext.reject()
+                    return@launchNonCancellable
+                }
+                if (!contentContext.allow(listOf(captured.getValue(anime)))) return@launchNonCancellable
+                downloadManager.downloadEpisodes(
+                    anime,
+                    episodes,
+                    isCurrent = {
+                        contentContext.current(origin) &&
+                            contentContext.allow(listOf(captured.getValue(anime)))
+                    },
+                )
             }
         }
     }
@@ -529,13 +876,75 @@ class AnimeLibraryScreenModel(
      * Marks animes' episodes seen status.
      */
     fun markSeenSelection(seen: Boolean) {
-        val animes = state.value.selection.toList()
+        val parents = state.value.selection.map { it.anime }
+        val captured = selection(parents) ?: return
+        if (captured.isPrivate && parents.any { it.fetchType == FetchType.Seasons }) {
+            contentContext.allow(captured.identities)
+            return
+        }
+        val expectedProofs = synchronized(renderedSelections) {
+            parents.associate { it.id to (renderedChildProofs[it] ?: return) }
+        }
         screenModelScope.launchNonCancellable {
-            animes.forEach { anime ->
-                setSeenStatus.await(
-                    anime = anime.anime,
+            contentContext.mutate(captured) {
+                if (!contentContext.validate(captured)) return@mutate
+                verifyParents(parents, captured.identities)
+                if (SecondaryContentRows.childSetProofs(Stack.ANIME, parents.map { it.id }) != expectedProofs) {
+                    contentContext.reject(captured)
+                    return@mutate
+                }
+                if (captured.isPrivate) {
+                    val rawChildren = parents.flatMap { parent ->
+                        getEpisodesByAnimeId.await(parent.id).map { child ->
+                            SecondaryContentIdentity(parent.id, parent.source, parent.url, child.id, child.url)
+                        }
+                    }
+                    val childIdentities = if (rawChildren.isEmpty()) {
+                        emptyList()
+                    } else {
+                        SecondaryContentRows.identities(Stack.ANIME, rawChildren)
+                    }
+                    if (SecondaryContentRows.childSetProofs(Stack.ANIME, parents.map { it.id }) != expectedProofs) {
+                        contentContext.reject(captured)
+                        return@mutate
+                    }
+                    if (!contentContext.observeFor(captured, childIdentities)) return@mutate
+                    contentContext.mutatePrivate(
+                        captured,
+                        childIdentities.map { SecondaryContentMutation(it, completion = seen) },
+                    )
+                    return@mutate
+                }
+                val publicIdentities = mutableMapOf<Pair<Long, Long>, SecondaryContentIdentity>()
+                val children = parents.flatMap { parent ->
+                    val publicChildren = getEpisodesByAnimeId.await(parent.id)
+                    SecondaryContentRows.identities(
+                        Stack.ANIME,
+                        publicChildren.map { child ->
+                            SecondaryContentIdentity(parent.id, parent.source, parent.url, child.id, child.url)
+                        },
+                    ).forEach { observed ->
+                        publicIdentities[parent.id to observed.itemId] = observed
+                    }
+                    publicChildren.filter {
+                        if (seen) !it.seen else it.seen || it.lastSecondSeen > 0
+                    }.map { parent to it }
+                }
+                val identities = children.map { (parent, child) -> publicIdentities.getValue(parent.id to child.id) }
+                if (SecondaryContentRows.childSetProofs(Stack.ANIME, parents.map { it.id }) != expectedProofs) {
+                    contentContext.reject(captured)
+                    return@mutate
+                }
+                if (!contentContext.observeFor(captured, identities)) return@mutate
+                val decision =
+                    contentContext.prepare(captured, identities.map { SecondaryContentMutation(it, completion = seen) })
+                        ?: return@mutate
+                val result = setSeenStatus.await(
                     seen = seen,
+                    episodes = children.map { it.second }.toTypedArray(),
+                    decision = decision,
                 )
+                if (result is SetSeenStatus.Result.InternalError) throw result.error
             }
         }
         clearSelection()
@@ -549,26 +958,52 @@ class AnimeLibraryScreenModel(
      * @param deleteEpisodes whether to delete downloaded episodes.
      */
     fun removeAnimes(animeList: List<Anime>, deleteFromLibrary: Boolean, deleteEpisodes: Boolean) {
+        val parents = animeList.distinctBy { it.id }
+        val captured = selection(parents) ?: return
+        val capturedById = captured.identities.associateBy { it.editionId }
+        fun capturedIdentity(parent: Anime) = capturedById.getValue(parent.id)
+        if (captured.isPrivate && deleteEpisodes) {
+            contentContext.allow(parents.map { capturedIdentity(it) })
+            return
+        }
         screenModelScope.launchNonCancellable {
-            val animeToDelete = animeList.distinctBy { it.id }
-
-            if (deleteFromLibrary) {
-                val toDelete = animeToDelete.map {
-                    it.removeCovers(coverCache)
-                    it.removeBackgrounds(backgroundCache)
-                    AnimeUpdate(
-                        favorite = false,
-                        id = it.id,
-                    )
+            contentContext.mutate(captured) {
+                if (!contentContext.validate(captured)) return@mutate
+                verifyParents(parents, captured.identities)
+                var effectParents = parents
+                if (deleteFromLibrary) {
+                    val decision = contentContext.prepare(
+                        captured,
+                        parents.map {
+                            SecondaryContentMutation(capturedIdentity(it), favorite = false)
+                        },
+                    ) ?: return@mutate
+                    if (!contentContext.commit(decision)) return@mutate
+                    effectParents = parents.filter { decision.permitsEffects(capturedIdentity(it)) }
+                    verifyParents(effectParents, captured.identities)
+                    effectParents.forEach { parent ->
+                        if (!contentContext.current(captured)) return@mutate
+                        parent.removeCovers(coverCache)
+                    }
                 }
-                updateAnime.awaitAll(toDelete)
-            }
-
-            if (deleteEpisodes) {
-                animeToDelete.forEach { anime ->
-                    val source = sourceManager.get(anime.source) as? AnimeHttpSource
-                    if (source != null) {
-                        downloadManager.deleteAnime(anime, source)
+                if (deleteEpisodes) {
+                    effectParents.forEach { parent ->
+                        val source = sourceManager.get(parent.source) as? AnimeHttpSource
+                        if (!contentContext.allow(listOf(capturedIdentity(parent)))) return@mutate
+                        if (source != null) {
+                            downloadManager.deleteAnime(
+                                parent,
+                                source,
+                                isCurrent = {
+                                    contentContext.current(captured) &&
+                                        contentContext.allow(listOf(capturedIdentity(parent)))
+                                },
+                                validate = {
+                                    contentContext.validate(captured) &&
+                                        contentContext.allow(listOf(capturedIdentity(parent)))
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -586,16 +1021,35 @@ class AnimeLibraryScreenModel(
         animeList: List<Anime>,
         addCategories: List<Long>,
         removeCategories: List<Long>,
+        categoryLifetimes: Map<Long, String>,
     ) {
+        val parents = animeList.distinctBy { it.id }
+        val captured = selection(parents) ?: return
+        val memberships = parents.associate { parent ->
+            parent.id to (observedMemberships[parent.id].orEmpty() - removeCategories.toSet() + addCategories)
+                .filter { it != 0L }.toSet()
+        }
         screenModelScope.launchNonCancellable {
-            animeList.forEach { anime ->
-                val categoryIds = getCategories.await(anime.id)
-                    .map { it.id }
-                    .subtract(removeCategories.toSet())
-                    .plus(addCategories)
-                    .toList()
-
-                setAnimeCategories.await(anime.id, categoryIds)
+            contentContext.mutate(captured) {
+                if (!contentContext.validate(captured)) return@mutate
+                if (SecondaryContentRows.categoryLifetimes(Stack.ANIME) != categoryLifetimes) {
+                    contentContext.reject()
+                    return@mutate
+                }
+                verifyParents(parents, captured.identities)
+                val capturedById = captured.identities.associateBy { it.editionId }
+                val decision = contentContext.prepare(
+                    captured,
+                    parents.map { parent ->
+                        SecondaryContentMutation(
+                            capturedById.getValue(parent.id),
+                            memberships = memberships.getValue(parent.id),
+                        )
+                    },
+                ) ?: return@mutate
+                if (contentContext.commit(decision)) {
+                    observedMemberships.putAll(memberships)
+                }
             }
         }
     }
@@ -634,12 +1088,30 @@ class AnimeLibraryScreenModel(
         mutableState.update { it.clearSelection() }
     }
 
+    private fun isCurrentSelectionItem(item: AnimeLibraryItem): Boolean {
+        val captured = item.contentSelection ?: return false
+        if (!contentContext.current(captured)) return false
+        val displayed = state.value.library.entries.firstOrNull { it.key.id == item.category }?.value
+            ?.firstOrNull { it.libraryAnime.id == item.libraryAnime.id } ?: return false
+        val current = displayed.contentSelection ?: return false
+        return displayed.libraryAnime.anime.fetchType == item.libraryAnime.anime.fetchType &&
+            contentContext.current(current) &&
+            current.identities == captured.identities &&
+            renderedChildProofs[displayed.libraryAnime.anime] == renderedChildProofs[item.libraryAnime.anime]
+    }
+
     fun toggleSelection(item: AnimeLibraryItem) {
-        mutableState.update { it.toggleSelection(item) }
+        synchronized(renderedSelections) {
+            if (!isCurrentSelectionItem(item)) return
+            mutableState.update { it.toggleSelection(item) }
+        }
     }
 
     fun toggleRangeSelection(item: AnimeLibraryItem) {
-        mutableState.update { it.toggleRangeSelection(item) }
+        synchronized(renderedSelections) {
+            if (!isCurrentSelectionItem(item)) return
+            mutableState.update { it.toggleRangeSelection(item) }
+        }
     }
 
     fun selectAll(index: Int) {
@@ -654,10 +1126,17 @@ class AnimeLibraryScreenModel(
         mutableState.update { it.copy(searchQuery = query) }
     }
 
+    fun canEditCategories(parents: List<Anime>): Boolean {
+        val captured = selection(parents) ?: return false
+        return contentContext.current(captured)
+    }
+
     fun openChangeCategoryDialog() {
+        val animeList = state.value.selection.map { it.anime }
+        val captured = selection(animeList) ?: return
         screenModelScope.launchIO {
+            val categoryLifetimes = SecondaryContentRows.categoryLifetimes(Stack.ANIME)
             // Create a copy of selected anime
-            val animeList = state.value.selection.map { it.anime }
 
             // Hide the default category because it has a different behavior than the ones from db.
             val categories = state.value.categories.filter { it.id != 0L }
@@ -668,20 +1147,24 @@ class AnimeLibraryScreenModel(
             val mix = getMixCategories(animeList)
             val preselected = categories
                 .map {
-                    when (it) {
+                    when (it.id) {
                         in common -> CheckboxState.State.Checked(it)
                         in mix -> CheckboxState.TriState.Exclude(it)
                         else -> CheckboxState.State.None(it)
                     }
                 }
                 .toImmutableList()
-            mutableState.update { it.copy(dialog = Dialog.ChangeCategory(animeList, preselected)) }
+            if (!contentContext.validate(captured)) return@launchIO
+            mutableState.update { it.copy(dialog = Dialog.ChangeCategory(animeList, preselected, categoryLifetimes)) }
         }
     }
 
     fun openDeleteAnimeDialog() {
-        val nimeList = state.value.selection.map { it.anime }
-        mutableState.update { it.copy(dialog = Dialog.DeleteAnime(nimeList)) }
+        val animeList = state.value.selection.map { it.anime }
+        val captured = selection(animeList) ?: return
+        mutableState.update {
+            if (contentContext.current(captured)) it.copy(dialog = Dialog.DeleteAnime(animeList)) else it
+        }
     }
 
     fun closeDialog() {
@@ -693,6 +1176,7 @@ class AnimeLibraryScreenModel(
         data class ChangeCategory(
             val anime: List<Anime>,
             val initialSelection: ImmutableList<CheckboxState<Category>>,
+            val categoryLifetimes: Map<Long, String>,
         ) : Dialog
         data class DeleteAnime(val anime: List<Anime>) : Dialog
     }

@@ -11,11 +11,14 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import cafe.adriel.voyager.core.model.rememberScreenModel
 import cafe.adriel.voyager.core.screen.Screen
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
+import eu.kanade.domain.sync.showExternalPlayerIncognitoBlocked
+import eu.kanade.domain.sync.showStaleViewBlocked
 import eu.kanade.presentation.components.AppBar
 import eu.kanade.presentation.components.NavigatorAdaptiveSheet
 import eu.kanade.presentation.components.TabContent
@@ -24,20 +27,22 @@ import eu.kanade.presentation.updates.UpdatesDeleteConfirmationDialog
 import eu.kanade.presentation.updates.anime.AnimeUpdateScreen
 import eu.kanade.tachiyomi.data.library.anime.AnimeLibraryUpdateJob
 import eu.kanade.tachiyomi.data.library.anime.toAnimeMessage
-import eu.kanade.tachiyomi.ui.entries.anime.AnimeScreen
 import eu.kanade.tachiyomi.ui.home.HomeScreen
 import eu.kanade.tachiyomi.ui.main.MainActivity
 import eu.kanade.tachiyomi.ui.player.settings.PlayerPreferences
+import eu.kanade.tachiyomi.ui.updates.UpdatesTab
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import mihon.feature.upcoming.anime.UpcomingAnimeScreen
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.util.lang.launchIO
+import tachiyomi.core.common.util.lang.withUIContext
 import tachiyomi.i18n.MR
 import tachiyomi.i18n.aniyomi.AYMR
 import tachiyomi.presentation.core.i18n.stringResource
 import uy.kohesive.injekt.injectLazy
+import java.util.concurrent.atomic.AtomicBoolean
 
 @Composable
 fun Screen.animeUpdatesTab(
@@ -47,6 +52,8 @@ fun Screen.animeUpdatesTab(
     val navigator = LocalNavigator.currentOrThrow
     val screenModel = rememberScreenModel { AnimeUpdatesScreenModel() }
     val scope = rememberCoroutineScope()
+    val navigating = remember { AtomicBoolean(false) }
+    val isAllowedHost: (Screen) -> Boolean = { it == HomeScreen || it == UpdatesTab }
     val state by screenModel.state.collectAsState()
 
     val isUpdating by AnimeLibraryUpdateJob.isRunningFlow(context).collectAsState(initial = false)
@@ -72,11 +79,52 @@ fun Screen.animeUpdatesTab(
         null
     }
 
-    suspend fun openEpisode(updateItem: AnimeUpdatesItem, altPlayer: Boolean = false) {
+    suspend fun openEpisode(updateItem: AnimeUpdatesItem, altPlayer: Boolean = false, host: Screen) {
         val playerPreferences: PlayerPreferences by injectLazy()
+        val private = screenModel.isPrivateNavigation(updateItem) ?: run {
+            showStaleViewBlocked(context)
+            return
+        }
         val update = updateItem.update
         val extPlayer = playerPreferences.alwaysUseExternalPlayer().get() != altPlayer
-        MainActivity.startPlayerActivity(context, update.animeId, update.episodeId, extPlayer)
+        if (private) {
+            if (extPlayer) {
+                showExternalPlayerIncognitoBlocked(context)
+                return
+            }
+            val request = screenModel.progressLaunch(updateItem) {
+                showStaleViewBlocked(context)
+            } ?: return
+            try {
+                withUIContext {
+                    if (navigator.lastItem == host) {
+                        context.startActivity(
+                            android.content.Intent(
+                                context,
+                                eu.kanade.tachiyomi.ui.player.PlayerActivity::class.java,
+                            ).setAction(eu.kanade.domain.sync.PrivateProgressLaunches.ACTION),
+                        )
+                    } else {
+                        eu.kanade.domain.sync.PrivateProgressLaunches.cancel(request)
+                    }
+                }
+            } catch (error: Exception) {
+                eu.kanade.domain.sync.PrivateProgressLaunches.cancel(request)
+                throw error
+            }
+        } else if (screenModel.navigation(updateItem) != null) {
+            if (withUIContext { navigator.lastItem == host }) {
+                MainActivity.startPlayerActivity(
+                    context,
+                    update.animeId,
+                    update.episodeId,
+                    extPlayer,
+                    sourceId = update.sourceId,
+                )
+            }
+        } else {
+            showStaleViewBlocked(context)
+        }
     }
 
     return TabContent(
@@ -89,7 +137,27 @@ fun Screen.animeUpdatesTab(
                 lastUpdated = screenModel.lastUpdated,
                 isRefreshing = isUpdating,
                 updateProgress = updateProgress,
-                onClickCover = { item -> navigator.push(AnimeScreen(item.update.animeId)) },
+                onClickCover = { item ->
+                    val host = navigator.lastItem
+                    if (isAllowedHost(host) && navigating.compareAndSet(false, true)) {
+                        scope.launchIO {
+                            try {
+                                val destination = screenModel.navigation(item)
+                                if (destination != null) {
+                                    withUIContext {
+                                        if (navigator.lastItem == host) {
+                                            navigator.push(destination)
+                                        }
+                                    }
+                                } else {
+                                    showStaleViewBlocked(context)
+                                }
+                            } finally {
+                                navigating.set(false)
+                            }
+                        }
+                    }
+                },
                 onSelectAll = screenModel::toggleAllSelection,
                 onInvertSelection = screenModel::invertSelection,
                 onUpdateLibrary = screenModel::updateLibrary,
@@ -100,8 +168,15 @@ fun Screen.animeUpdatesTab(
                 onMultiDeleteClicked = screenModel::showConfirmDeleteEpisodes,
                 onUpdateSelected = screenModel::toggleSelection,
                 onOpenEpisode = { updateItem: AnimeUpdatesItem, altPlayer: Boolean ->
-                    scope.launchIO {
-                        openEpisode(updateItem, altPlayer)
+                    val host = navigator.lastItem
+                    if (isAllowedHost(host) && navigating.compareAndSet(false, true)) {
+                        scope.launchIO {
+                            try {
+                                openEpisode(updateItem, altPlayer, host)
+                            } finally {
+                                navigating.set(false)
+                            }
+                        }
                     }
                     Unit
                 },
@@ -121,6 +196,8 @@ fun Screen.animeUpdatesTab(
                     NavigatorAdaptiveSheet(
                         screen = EpisodeOptionsDialogScreen(
                             useExternalDownloader = screenModel.useExternalDownloader,
+                            requiresPublicAction = true,
+                            publicAction = screenModel.qualityAction(dialog.item),
                             episodeTitle = dialog.episodeTitle,
                             episodeId = dialog.episodeId,
                             animeId = dialog.animeId,
@@ -188,7 +265,18 @@ fun Screen.animeUpdatesTab(
                 AppBar.Action(
                     title = stringResource(MR.strings.action_view_upcoming),
                     icon = Icons.Outlined.CalendarMonth,
-                    onClick = { navigator.push(UpcomingAnimeScreen()) },
+                    onClick = {
+                        val host = navigator.lastItem
+                        if (isAllowedHost(host) && navigating.compareAndSet(false, true)) {
+                            try {
+                                if (navigator.lastItem == host) {
+                                    navigator.push(UpcomingAnimeScreen())
+                                }
+                            } finally {
+                                navigating.set(false)
+                            }
+                        }
+                    },
                 ),
                 AppBar.Action(
                     title = stringResource(MR.strings.action_update_library),

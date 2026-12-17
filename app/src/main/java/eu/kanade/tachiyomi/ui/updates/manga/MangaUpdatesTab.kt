@@ -11,29 +11,35 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import cafe.adriel.voyager.core.model.rememberScreenModel
 import cafe.adriel.voyager.core.screen.Screen
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
+import eu.kanade.domain.sync.PrivateProgressLaunches
+import eu.kanade.domain.sync.showStaleViewBlocked
 import eu.kanade.presentation.components.AppBar
 import eu.kanade.presentation.components.TabContent
 import eu.kanade.presentation.updates.UpdatesDeleteConfirmationDialog
 import eu.kanade.presentation.updates.manga.MangaUpdateScreen
 import eu.kanade.tachiyomi.data.library.manga.MangaLibraryUpdateJob
 import eu.kanade.tachiyomi.data.library.manga.toMangaMessage
-import eu.kanade.tachiyomi.ui.entries.manga.MangaScreen
 import eu.kanade.tachiyomi.ui.home.HomeScreen
 import eu.kanade.tachiyomi.ui.main.MainActivity
 import eu.kanade.tachiyomi.ui.reader.ReaderActivity
+import eu.kanade.tachiyomi.ui.updates.UpdatesTab
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import mihon.feature.upcoming.manga.UpcomingMangaScreen
 import tachiyomi.core.common.i18n.stringResource
+import tachiyomi.core.common.util.lang.launchIO
+import tachiyomi.core.common.util.lang.withUIContext
 import tachiyomi.i18n.MR
 import tachiyomi.i18n.aniyomi.AYMR
 import tachiyomi.presentation.core.i18n.stringResource
+import java.util.concurrent.atomic.AtomicBoolean
 
 @Composable
 fun Screen.mangaUpdatesTab(
@@ -56,6 +62,8 @@ fun Screen.mangaUpdatesTab(
     }
 
     val scope = rememberCoroutineScope()
+    val navigating = remember { AtomicBoolean(false) }
+    val isAllowedHost: (Screen) -> Boolean = { it == HomeScreen || it == UpdatesTab }
     val navigateUp: (() -> Unit)? = if (fromMore) {
         {
             if (navigator.lastItem == HomeScreen) {
@@ -78,7 +86,27 @@ fun Screen.mangaUpdatesTab(
                 lastUpdated = screenModel.lastUpdated,
                 isRefreshing = isUpdating,
                 updateProgress = updateProgress,
-                onClickCover = { item -> navigator.push(MangaScreen(item.update.mangaId)) },
+                onClickCover = { item ->
+                    val host = navigator.lastItem
+                    if (isAllowedHost(host) && navigating.compareAndSet(false, true)) {
+                        scope.launchIO {
+                            try {
+                                val destination = screenModel.navigation(item)
+                                if (destination != null) {
+                                    withUIContext {
+                                        if (navigator.lastItem == host) {
+                                            navigator.push(destination)
+                                        }
+                                    }
+                                } else {
+                                    showStaleViewBlocked(context)
+                                }
+                            } finally {
+                                navigating.set(false)
+                            }
+                        }
+                    }
+                },
                 onSelectAll = screenModel::toggleAllSelection,
                 onInvertSelection = screenModel::invertSelection,
                 onUpdateLibrary = screenModel::updateLibrary,
@@ -87,10 +115,56 @@ fun Screen.mangaUpdatesTab(
                 onMultiMarkAsReadClicked = screenModel::markUpdatesRead,
                 onMultiDeleteClicked = screenModel::showConfirmDeleteChapters,
                 onUpdateSelected = screenModel::toggleSelection,
-                onOpenChapter = {
-                    val intent =
-                        ReaderActivity.newIntent(context, it.update.mangaId, it.update.chapterId)
-                    context.startActivity(intent)
+                onOpenChapter = { item ->
+                    val host = navigator.lastItem
+                    if (isAllowedHost(host) && navigating.compareAndSet(false, true)) {
+                        scope.launchIO {
+                            try {
+                                val private = screenModel.isPrivateNavigation(item) ?: run {
+                                    showStaleViewBlocked(context)
+                                    return@launchIO
+                                }
+                                if (private) {
+                                    val request = screenModel.progressLaunch(item) {
+                                        showStaleViewBlocked(context)
+                                    } ?: return@launchIO
+                                    try {
+                                        withUIContext {
+                                            if (navigator.lastItem == host) {
+                                                context.startActivity(
+                                                    android.content.Intent(context, ReaderActivity::class.java)
+                                                        .setAction(PrivateProgressLaunches.ACTION),
+                                                )
+                                            } else {
+                                                PrivateProgressLaunches.cancel(request)
+                                            }
+                                        }
+                                    } catch (error: Exception) {
+                                        PrivateProgressLaunches.cancel(request)
+                                        throw error
+                                    }
+                                } else if (screenModel.navigation(item) != null) {
+                                    withUIContext {
+                                        if (navigator.lastItem == host) {
+                                            context.startActivity(
+                                                ReaderActivity.newIntent(
+                                                    context,
+                                                    item.update.mangaId,
+                                                    item.update.chapterId,
+                                                    sourceId = item.update.sourceId,
+                                                ),
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    showStaleViewBlocked(context)
+                                }
+                            } finally {
+                                navigating.set(false)
+                            }
+                        }
+                    }
+                    Unit
                 },
             )
 
@@ -162,7 +236,18 @@ fun Screen.mangaUpdatesTab(
                 AppBar.Action(
                     title = stringResource(MR.strings.action_view_upcoming),
                     icon = Icons.Outlined.CalendarMonth,
-                    onClick = { navigator.push(UpcomingMangaScreen()) },
+                    onClick = {
+                        val host = navigator.lastItem
+                        if (isAllowedHost(host) && navigating.compareAndSet(false, true)) {
+                            try {
+                                if (navigator.lastItem == host) {
+                                    navigator.push(UpcomingMangaScreen())
+                                }
+                            } finally {
+                                navigating.set(false)
+                            }
+                        }
+                    },
                 ),
                 AppBar.Action(
                     title = stringResource(MR.strings.action_update_library),

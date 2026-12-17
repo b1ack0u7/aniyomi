@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.ui.library.anime
 
+import eu.kanade.domain.sync.SecondaryContentContext
 import eu.kanade.tachiyomi.source.anime.getNameForAnimeInfo
 import mihon.domain.library.model.search.QueryNode
 import mihon.feature.library.matches
@@ -18,6 +19,7 @@ data class AnimeLibraryItem(
     private val sourceManager: AnimeSourceManager = Injekt.get(),
     private val cachedSourceName: String? = null,
     private val cachedSourceLang: String? = null,
+    val contentSelection: SecondaryContentContext.Selection? = null,
 ) {
     val sourceName: String by lazy {
         cachedSourceName ?: sourceManager.getOrStub(libraryAnime.anime.source).getNameForAnimeInfo()

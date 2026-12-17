@@ -1,5 +1,6 @@
 package eu.kanade.tachiyomi.ui.library.manga
 
+import eu.kanade.domain.sync.SecondaryContentContext
 import eu.kanade.tachiyomi.source.manga.getNameForMangaInfo
 import mihon.domain.library.model.search.QueryNode
 import mihon.feature.library.matches
@@ -18,6 +19,7 @@ class MangaLibraryItem(
     private val sourceManager: MangaSourceManager = Injekt.get(),
     private val cachedSourceName: String? = null,
     private val cachedSourceLang: String? = null,
+    val contentSelection: SecondaryContentContext.Selection? = null,
 ) {
     val sourceName: String by lazy {
         cachedSourceName ?: sourceManager.getOrStub(libraryManga.manga.source).getNameForMangaInfo()

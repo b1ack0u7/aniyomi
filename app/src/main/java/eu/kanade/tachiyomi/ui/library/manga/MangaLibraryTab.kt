@@ -23,12 +23,18 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.util.fastAll
+import aniyomi.domain.sync.causal.ContentPrivacyBoundary
+import aniyomi.domain.sync.causal.ContentSessions
+import aniyomi.domain.sync.causal.Stack
 import cafe.adriel.voyager.core.model.rememberScreenModel
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.Navigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import cafe.adriel.voyager.navigator.tab.LocalTabNavigator
 import cafe.adriel.voyager.navigator.tab.TabOptions
+import eu.kanade.domain.base.BasePreferences
+import eu.kanade.domain.sync.PrivateProgressLaunches
+import eu.kanade.domain.sync.showStaleViewBlocked
 import eu.kanade.domain.ui.model.NavStyle
 import eu.kanade.presentation.category.components.ChangeCategoryDialog
 import eu.kanade.presentation.entries.components.LibraryBottomActionMenu
@@ -39,11 +45,11 @@ import eu.kanade.presentation.library.manga.MangaLibrarySettingsDialog
 import eu.kanade.presentation.more.onboarding.GETTING_STARTED_URL
 import eu.kanade.presentation.util.Tab
 import eu.kanade.tachiyomi.R
+import eu.kanade.tachiyomi.data.library.CategoryUpdateOrigin
 import eu.kanade.tachiyomi.data.library.manga.MangaLibraryUpdateJob
 import eu.kanade.tachiyomi.data.library.manga.toMangaMessage
 import eu.kanade.tachiyomi.ui.browse.manga.source.globalsearch.GlobalMangaSearchScreen
 import eu.kanade.tachiyomi.ui.category.CategoriesTab
-import eu.kanade.tachiyomi.ui.entries.manga.MangaScreen
 import eu.kanade.tachiyomi.ui.home.HomeScreen
 import eu.kanade.tachiyomi.ui.main.MainActivity
 import eu.kanade.tachiyomi.ui.reader.ReaderActivity
@@ -54,6 +60,7 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import tachiyomi.core.common.i18n.stringResource
 import tachiyomi.core.common.util.lang.launchIO
+import tachiyomi.core.common.util.lang.withUIContext
 import tachiyomi.domain.category.model.Category
 import tachiyomi.domain.entries.manga.model.Manga
 import tachiyomi.domain.library.manga.LibraryManga
@@ -65,6 +72,9 @@ import tachiyomi.presentation.core.screens.EmptyScreen
 import tachiyomi.presentation.core.screens.EmptyScreenAction
 import tachiyomi.presentation.core.screens.LoadingScreen
 import tachiyomi.source.local.entries.manga.isLocal
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.get
+import java.util.concurrent.atomic.AtomicBoolean
 
 data object MangaLibraryTab : Tab {
 
@@ -99,6 +109,14 @@ data object MangaLibraryTab : Tab {
         val screenModel = rememberScreenModel { MangaLibraryScreenModel() }
         val settingsScreenModel = rememberScreenModel { MangaLibrarySettingsScreenModel() }
         val state by screenModel.state.collectAsState()
+        val displayedCategories = state.categories
+        val displayedCategory = displayedCategories.getOrNull(screenModel.activeCategoryIndex)
+        val providerRevision by ContentSessions.providerChanges.collectAsState()
+        val privacyRevision by ContentPrivacyBoundary.changes.collectAsState()
+        val preferences = remember { Injekt.get<BasePreferences>() }
+        val updateOrigin = remember(displayedCategories, providerRevision, privacyRevision) {
+            CategoryUpdateOrigin.observe(Stack.MANGA, displayedCategories) { preferences.incognitoMode().get() }
+        }
 
         val snackbarHostState = remember { SnackbarHostState() }
 
@@ -114,12 +132,16 @@ data object MangaLibraryTab : Tab {
         }
 
         val onClickRefresh: (Category?) -> Boolean = { category ->
-            val started = MangaLibraryUpdateJob.startNow(context, category)
+            val result = MangaLibraryUpdateJob.startNowResult(context, category, updateOrigin)
             scope.launch {
-                val msgRes = if (started) MR.strings.updating_category else MR.strings.update_already_running
+                val msgRes = when (result) {
+                    MangaLibraryUpdateJob.StartResult.CategoryExpired -> AYMR.strings.sync_reference_category_changed
+                    MangaLibraryUpdateJob.StartResult.Started -> MR.strings.updating_category
+                    MangaLibraryUpdateJob.StartResult.AlreadyRunning -> MR.strings.update_already_running
+                }
                 snackbarHostState.showSnackbar(context.stringResource(msgRes))
             }
-            started
+            result == MangaLibraryUpdateJob.StartResult.Started
         }
 
         val fromMore = currentNavigationStyle() == NavStyle.MOVE_MANGA_TO_MORE
@@ -137,6 +159,10 @@ data object MangaLibraryTab : Tab {
         }
 
         val defaultTitle = stringResource(AYMR.strings.label_manga_library)
+        val navigating = remember { AtomicBoolean(false) }
+        val isAllowedHost: (cafe.adriel.voyager.core.screen.Screen) -> Boolean = {
+            it == HomeScreen || it == MangaLibraryTab
+        }
 
         Scaffold(
             topBar = { scrollBehavior ->
@@ -158,21 +184,31 @@ data object MangaLibraryTab : Tab {
                         )
                     },
                     onClickFilter = screenModel::showSettingsDialog,
-                    onClickRefresh = {
-                        onClickRefresh(
-                            state.categories[screenModel.activeCategoryIndex],
-                        )
-                    },
+                    onClickRefresh = { displayedCategory?.let(onClickRefresh) ?: false },
                     onClickGlobalUpdate = { onClickRefresh(null) },
                     onClickOpenRandomEntry = {
-                        scope.launch {
-                            val randomItem = screenModel.getRandomLibraryItemForCurrentCategory()
-                            if (randomItem != null) {
-                                navigator.push(MangaScreen(randomItem.libraryManga.manga.id))
-                            } else {
-                                snackbarHostState.showSnackbar(
-                                    context.stringResource(MR.strings.information_no_entries_found),
-                                )
+                        val host = navigator.lastItem
+                        if (isAllowedHost(host) && navigating.compareAndSet(false, true)) {
+                            scope.launch {
+                                try {
+                                    val randomItem = screenModel.getRandomLibraryItemForCurrentCategory()
+                                    if (randomItem != null) {
+                                        val destination = screenModel.navigation(randomItem.libraryManga.manga)
+                                        if (destination != null) {
+                                            if (navigator.lastItem == host) {
+                                                navigator.push(destination)
+                                            }
+                                        } else {
+                                            showStaleViewBlocked(context)
+                                        }
+                                    } else {
+                                        snackbarHostState.showSnackbar(
+                                            context.stringResource(MR.strings.information_no_entries_found),
+                                        )
+                                    }
+                                } finally {
+                                    navigating.set(false)
+                                }
                             }
                         }
                     },
@@ -222,22 +258,85 @@ data object MangaLibraryTab : Tab {
                         hasActiveFilters = state.hasActiveFilters,
                         showPageTabs = state.showCategoryTabs || !state.searchQuery.isNullOrEmpty(),
                         onChangeCurrentPage = { screenModel.activeCategoryIndex = it },
-                        onMangaClicked = { navigator.push(MangaScreen(it)) },
+                        onMangaClicked = { item ->
+                            val host = navigator.lastItem
+                            if (isAllowedHost(host) && navigating.compareAndSet(false, true)) {
+                                scope.launchIO {
+                                    try {
+                                        val destination = screenModel.navigation(item.libraryManga.manga)
+                                        if (destination != null) {
+                                            withUIContext {
+                                                if (navigator.lastItem == host) {
+                                                    navigator.push(destination)
+                                                }
+                                            }
+                                        } else {
+                                            showStaleViewBlocked(context)
+                                        }
+                                    } finally {
+                                        navigating.set(false)
+                                    }
+                                }
+                            }
+                        },
                         onContinueReadingClicked = { it: LibraryManga ->
-                            scope.launchIO {
-                                val chapter = screenModel.getNextUnreadChapter(it.manga)
-                                if (chapter != null) {
-                                    context.startActivity(
-                                        ReaderActivity.newIntent(
-                                            context,
-                                            chapter.mangaId,
-                                            chapter.id,
-                                        ),
-                                    )
-                                } else {
-                                    snackbarHostState.showSnackbar(
-                                        context.stringResource(MR.strings.no_next_chapter),
-                                    )
+                            val host = navigator.lastItem
+                            if (isAllowedHost(host) && navigating.compareAndSet(false, true)) {
+                                scope.launchIO {
+                                    try {
+                                        val chapter = screenModel.getNextUnreadChapter(it.manga)
+                                        if (chapter != null) {
+                                            val private = screenModel.isPrivateNavigation(it.manga) ?: run {
+                                                showStaleViewBlocked(context)
+                                                return@launchIO
+                                            }
+                                            if (private) {
+                                                val request = screenModel.progressLaunch(it.manga, chapter) {
+                                                    showStaleViewBlocked(context)
+                                                } ?: return@launchIO
+                                                try {
+                                                    withUIContext {
+                                                        if (navigator.lastItem == host) {
+                                                            context.startActivity(
+                                                                android.content.Intent(
+                                                                    context,
+                                                                    ReaderActivity::class.java,
+                                                                ).setAction(PrivateProgressLaunches.ACTION),
+                                                            )
+                                                        } else {
+                                                            PrivateProgressLaunches.cancel(request)
+                                                        }
+                                                    }
+                                                } catch (e: Exception) {
+                                                    PrivateProgressLaunches.cancel(request)
+                                                    throw e
+                                                }
+                                                return@launchIO
+                                            }
+                                            if (screenModel.navigation(it.manga) == null) {
+                                                showStaleViewBlocked(context)
+                                                return@launchIO
+                                            }
+                                            withUIContext {
+                                                if (navigator.lastItem == host) {
+                                                    context.startActivity(
+                                                        ReaderActivity.newIntent(
+                                                            context,
+                                                            chapter.mangaId,
+                                                            chapter.id,
+                                                            sourceId = it.manga.source,
+                                                        ),
+                                                    )
+                                                }
+                                            }
+                                        } else {
+                                            snackbarHostState.showSnackbar(
+                                                context.stringResource(MR.strings.no_next_chapter),
+                                            )
+                                        }
+                                    } finally {
+                                        navigating.set(false)
+                                    }
                                 }
                             }
                             Unit
@@ -251,9 +350,18 @@ data object MangaLibraryTab : Tab {
                         updateProgress = updateProgress,
                         onRefresh = onClickRefresh,
                         onGlobalSearchClicked = {
-                            navigator.push(
-                                GlobalMangaSearchScreen(screenModel.state.value.searchQuery ?: ""),
-                            )
+                            val host = navigator.lastItem
+                            if (isAllowedHost(host) && navigating.compareAndSet(false, true)) {
+                                try {
+                                    if (navigator.lastItem == host) {
+                                        navigator.push(
+                                            GlobalMangaSearchScreen(screenModel.state.value.searchQuery ?: ""),
+                                        )
+                                    }
+                                } finally {
+                                    navigating.set(false)
+                                }
+                            }
                         },
                         getNumberOfMangaForCategory = { state.getMangaCountForCategory(it) },
                         getDisplayMode = { screenModel.getDisplayMode() },
@@ -285,14 +393,15 @@ data object MangaLibraryTab : Tab {
                 ChangeCategoryDialog(
                     initialSelection = dialog.initialSelection,
                     onDismissRequest = onDismissRequest,
-                    onEditCategories = {
+                    onEditCategories = editCategories@{
+                        if (!screenModel.canEditCategories(dialog.manga)) return@editCategories
                         screenModel.clearSelection()
                         navigator.push(CategoriesTab)
                         CategoriesTab.showMangaCategory()
                     },
                     onConfirm = { include, exclude ->
                         screenModel.clearSelection()
-                        screenModel.setMangaCategories(dialog.manga, include, exclude)
+                        screenModel.setMangaCategories(dialog.manga, include, exclude, dialog.categoryLifetimes)
                     },
                 )
             }

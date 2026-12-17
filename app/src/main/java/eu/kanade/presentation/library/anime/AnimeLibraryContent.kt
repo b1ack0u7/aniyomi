@@ -36,7 +36,7 @@ fun AnimeLibraryContent(
     hasActiveFilters: Boolean,
     showPageTabs: Boolean,
     onChangeCurrentPage: (Int) -> Unit,
-    onAnimeClicked: (Long) -> Unit,
+    onAnimeClicked: (AnimeLibraryItem) -> Unit,
     onContinueWatchingClicked: ((LibraryAnime) -> Unit)?,
     onToggleSelection: (AnimeLibraryItem) -> Unit,
     onToggleRangeSelection: (AnimeLibraryItem) -> Unit,
@@ -85,15 +85,16 @@ fun AnimeLibraryContent(
         val notSelectionMode = selection.isEmpty()
         val onClickAnime = { item: AnimeLibraryItem ->
             if (notSelectionMode) {
-                onAnimeClicked(item.libraryAnime.anime.id)
+                onAnimeClicked(item)
             } else {
                 onToggleSelection(item)
             }
         }
 
+        val refreshCategory = categories.getOrNull(pagerState.currentPage)
         PullRefresh(
             refreshing = isRefreshing,
-            onRefresh = { onRefresh(categories[currentPage()]) },
+            onRefresh = { refreshCategory?.let(onRefresh) ?: false },
             enabled = notSelectionMode,
             showRefreshingIndicator = false,
         ) {

@@ -36,7 +36,7 @@ fun MangaLibraryContent(
     hasActiveFilters: Boolean,
     showPageTabs: Boolean,
     onChangeCurrentPage: (Int) -> Unit,
-    onMangaClicked: (Long) -> Unit,
+    onMangaClicked: (MangaLibraryItem) -> Unit,
     onContinueReadingClicked: ((LibraryManga) -> Unit)?,
     onToggleSelection: (MangaLibraryItem) -> Unit,
     onToggleRangeSelection: (MangaLibraryItem) -> Unit,
@@ -85,15 +85,16 @@ fun MangaLibraryContent(
         val notSelectionMode = selection.isEmpty()
         val onClickManga = { item: MangaLibraryItem ->
             if (notSelectionMode) {
-                onMangaClicked(item.libraryManga.manga.id)
+                onMangaClicked(item)
             } else {
                 onToggleSelection(item)
             }
         }
 
+        val refreshCategory = categories.getOrNull(pagerState.currentPage)
         PullRefresh(
             refreshing = isRefreshing,
-            onRefresh = { onRefresh(categories[currentPage()]) },
+            onRefresh = { refreshCategory?.let(onRefresh) ?: false },
             enabled = notSelectionMode,
             showRefreshingIndicator = false,
         ) {
