@@ -1,8 +1,10 @@
 package eu.kanade.presentation.browse.anime
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.items
@@ -17,10 +19,18 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import eu.kanade.domain.source.service.SourcePreferences
 import eu.kanade.presentation.browse.anime.components.BaseAnimeSourceItem
+import eu.kanade.presentation.components.IncognitoBadge
+import eu.kanade.tachiyomi.extension.anime.AnimeExtensionManager
 import eu.kanade.tachiyomi.ui.browse.anime.source.AnimeSourcesScreenModel
 import eu.kanade.tachiyomi.ui.browse.anime.source.browse.BrowseAnimeSourceScreenModel.Listing
 import eu.kanade.tachiyomi.util.system.LocaleHelper
@@ -35,8 +45,12 @@ import tachiyomi.presentation.core.i18n.stringResource
 import tachiyomi.presentation.core.screens.EmptyScreen
 import tachiyomi.presentation.core.screens.LoadingScreen
 import tachiyomi.presentation.core.theme.header
+import tachiyomi.presentation.core.util.collectAsState
 import tachiyomi.presentation.core.util.plus
+import tachiyomi.presentation.core.util.secondaryItemAlpha
 import tachiyomi.source.local.entries.anime.LocalAnimeSource
+import uy.kohesive.injekt.Injekt
+import uy.kohesive.injekt.api.get
 
 @Composable
 fun AnimeSourcesScreen(
@@ -53,6 +67,19 @@ fun AnimeSourcesScreen(
             modifier = Modifier.padding(contentPadding),
         )
         else -> {
+            val sourcePreferences = remember { Injekt.get<SourcePreferences>() }
+            val extensionManager = remember { Injekt.get<AnimeExtensionManager>() }
+            val incognitoExtensions by sourcePreferences.incognitoAnimeExtensions().collectAsState()
+            val installedExtensions by extensionManager.installedExtensionsFlow.collectAsState()
+            val incognitoSourceIds = remember(installedExtensions, incognitoExtensions) {
+                buildSet {
+                    installedExtensions.forEach { ext ->
+                        if (ext.pkgName in incognitoExtensions) {
+                            ext.sources.forEach { add(it.id) }
+                        }
+                    }
+                }
+            }
             ScrollbarLazyColumn(
                 contentPadding = contentPadding + topSmallPaddingValues,
             ) {
@@ -78,13 +105,16 @@ fun AnimeSourcesScreen(
                                 language = model.language,
                             )
                         }
-                        is AnimeSourceUiModel.Item -> AnimeSourceItem(
-                            modifier = Modifier.animateItem(),
-                            source = model.source,
-                            onClickItem = onClickItem,
-                            onLongClickItem = onLongClickItem,
-                            onClickPin = onClickPin,
-                        )
+                        is AnimeSourceUiModel.Item -> {
+                            AnimeSourceItem(
+                                modifier = Modifier.animateItem(),
+                                source = model.source,
+                                isIncognito = model.source.id in incognitoSourceIds,
+                                onClickItem = onClickItem,
+                                onLongClickItem = onLongClickItem,
+                                onClickPin = onClickPin,
+                            )
+                        }
                     }
                 }
             }
@@ -112,6 +142,7 @@ private fun AnimeSourceHeader(
 @Composable
 private fun AnimeSourceItem(
     source: AnimeSource,
+    isIncognito: Boolean,
     onClickItem: (AnimeSource, Listing) -> Unit,
     onLongClickItem: (AnimeSource) -> Unit,
     onClickPin: (AnimeSource) -> Unit,
@@ -137,6 +168,38 @@ private fun AnimeSourceItem(
                 isPinned = Pin.Pinned in source.pin,
                 onClick = { onClickPin(source) },
             )
+        },
+        content = { itemSource, sourceLangString ->
+            Column(
+                modifier = Modifier
+                    .padding(horizontal = MaterialTheme.padding.medium)
+                    .weight(1f),
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = itemSource.name,
+                        modifier = Modifier.weight(1f, fill = false),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    if (isIncognito) {
+                        IncognitoBadge()
+                    }
+                }
+                if (sourceLangString != null) {
+                    Text(
+                        modifier = Modifier.secondaryItemAlpha(),
+                        text = sourceLangString,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
         },
     )
 }
