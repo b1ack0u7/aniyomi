@@ -11,6 +11,8 @@ The format is a modified version of [Keep a Changelog](https://keepachangelog.co
 - `Other` - for technical stuff.
 
 ## Unreleased
+
+## [v0.24.0] - 2026-12-16
 ### Added
 
 - Support tracker `id:` searches for AniList, Bangumi, Kitsu and Shikimori in manga and anime, and decimal/base36 IDs for MangaUpdates in manga; adapted from Mihon snapshot [d001e6f21](https://github.com/mihonapp/mihon/commit/d001e6f21)
