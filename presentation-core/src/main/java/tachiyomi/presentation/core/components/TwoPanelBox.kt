@@ -13,7 +13,31 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+
+val TwoPanelFirstMaxWidth = 450.dp
+
+fun twoPanelFirstWidth(totalWidth: Dp): Dp {
+    return (totalWidth.coerceAtLeast(0.dp) / 2).coerceAtMost(TwoPanelFirstMaxWidth)
+}
+
+fun twoPanelSecondWidth(totalWidth: Dp): Dp {
+    val clampedTotal = totalWidth.coerceAtLeast(0.dp)
+    return clampedTotal - twoPanelFirstWidth(clampedTotal)
+}
+
+fun twoPanelEndPanelWidth(
+    totalWidth: Dp,
+    startPadding: Dp = 0.dp,
+    endPadding: Dp = 0.dp,
+): Dp {
+    val clampedTotal = totalWidth.coerceAtLeast(0.dp)
+    val clampedStart = startPadding.coerceAtLeast(0.dp)
+    val clampedEnd = endPadding.coerceAtLeast(0.dp)
+    val availableWidth = (clampedTotal - clampedStart - clampedEnd).coerceAtLeast(0.dp)
+    return (twoPanelSecondWidth(availableWidth) + clampedEnd).coerceAtMost(clampedTotal)
+}
 
 @Composable
 fun TwoPanelBox(
@@ -27,9 +51,9 @@ fun TwoPanelBox(
     val startPadding = padding.calculateStartPadding(direction)
     val endPadding = padding.calculateEndPadding(direction)
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
-        val width = maxWidth - startPadding - endPadding
-        val firstWidth = (width / 2).coerceAtMost(450.dp)
-        val secondWidth = width - firstWidth
+        val width = (maxWidth - startPadding - endPadding).coerceAtLeast(0.dp)
+        val firstWidth = twoPanelFirstWidth(width)
+        val secondWidth = twoPanelSecondWidth(width)
         Box(
             modifier = Modifier
                 .align(Alignment.TopStart)
