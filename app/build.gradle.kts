@@ -2,6 +2,7 @@ import mihon.buildlogic.Config
 import mihon.buildlogic.getBuildTime
 import mihon.buildlogic.getCommitCount
 import mihon.buildlogic.getGitSha
+import java.util.Base64
 import java.util.Properties
 
 plugins {
@@ -14,10 +15,35 @@ plugins {
 
 shortcutHelper.setFilePath("./shortcuts.xml")
 
-// Absent on CI, where the release APKs are signed afterwards by the workflow.
+val unsignedRelease = providers.gradleProperty("unsignedRelease").map(String::toBoolean).orElse(false)
+// CI and builds with external signing custody sign the APKs after assembly.
 val localSigning = rootProject.file("scripts/local/keys/signing.properties")
-    .takeIf { it.exists() }
+    .takeIf { !unsignedRelease.get() && it.exists() }
     ?.let { file -> Properties().apply { file.inputStream().use(::load) } }
+
+val retiredSyncOptions = listOf(
+    "syncPilotConfig", "librarySyncCognitoConfig", "librarySyncConfig", "librarySyncAlternateConfig",
+    "syncCertificationConfig", "syncCertificationAlternateConfig", "localFileRestoreExperiment",
+    "librarySyncRestoreFixture", "librarySyncInteractive", "librarySyncRecertification",
+    "librarySyncExtensionReview", "librarySyncSettingsFixture", "librarySyncOperatorHandoff",
+    "librarySyncCloudBackupPilot", "librarySyncFixture", "librarySyncLoopback",
+)
+require(
+    retiredSyncOptions.none { name ->
+        providers.gradleProperty(name).orNull?.let { it.isNotBlank() && it != "false" } == true
+    },
+) { "Legacy Sync configurations have been retired; use librarySyncV3Config" }
+
+val defaultLibrarySyncV3Config = providers.provider {
+    val localConfig = "scripts/local/latte-sync.json"
+    if (!rootProject.file(localConfig).isFile) "" else localConfig
+}
+val librarySyncV3Config = providers.gradleProperty("librarySyncV3Config").orElse(defaultLibrarySyncV3Config)
+    .filter { it.isNotBlank() }.map { path ->
+        val config = rootProject.file(path)
+        require(config.isFile && config.length() in 1L..4096L) { "Provide the public Latte Sync v3 configuration" }
+        Base64.getEncoder().encodeToString(config.readBytes())
+    }.orElse("")
 
 android {
     namespace = "eu.kanade.tachiyomi"
@@ -32,6 +58,7 @@ android {
         buildConfigField("String", "COMMIT_SHA", "\"${getGitSha()}\"")
         buildConfigField("String", "BUILD_TIME", "\"${getBuildTime(useLastCommitTime = false)}\"")
         buildConfigField("boolean", "UPDATER_ENABLED", "${Config.enableUpdater}")
+        buildConfigField("String", "LIBRARY_SYNC_V3_CONFIG", "\"${librarySyncV3Config.get()}\"")
 
         // Put these fields in acra.properties
         // val acraProperties = Properties()
@@ -44,8 +71,6 @@ android {
         // buildConfigField("String", "ACRA_URI", "\"$acraUri\"")
         // buildConfigField("String", "ACRA_LOGIN", "\"$acraLogin\"")
         // buildConfigField("String", "ACRA_PASSWORD", "\"$acraPassword\"")
-
-        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     signingConfigs {
@@ -246,6 +271,7 @@ dependencies {
     implementation(androidx.constraintlayout)
     implementation(aniyomilibs.compose.constraintlayout)
     implementation(androidx.corektx)
+    implementation(androidx.concurrent.futures)
     implementation(androidx.localbroadcastmanager)
     implementation(androidx.splashscreen)
     implementation(androidx.recyclerview)
