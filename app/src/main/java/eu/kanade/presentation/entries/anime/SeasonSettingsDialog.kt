@@ -10,15 +10,15 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import aniyomi.domain.anime.SeasonDisplayMode
 import eu.kanade.domain.base.BasePreferences
-import eu.kanade.domain.entries.anime.model.seasonDownloadedFilter
 import eu.kanade.presentation.components.TabbedDialog
 import eu.kanade.presentation.components.TabbedDialogPaddings
 import kotlinx.collections.immutable.persistentListOf
@@ -39,9 +39,10 @@ import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 
 @Composable
-fun SeasonSettingsDialog(
+internal fun SeasonSettingsDialog(
     onDismissRequest: () -> Unit,
     anime: Anime? = null,
+    defaultsError: String? = null,
 
     // Filter page
     onDownloadFilterChanged: (TriState) -> Unit,
@@ -65,18 +66,13 @@ fun SeasonSettingsDialog(
     onDisplayModeChanged: (Long) -> Unit,
 
     // Overflow action
-    onSetAsDefault: (applyToExistingAnime: Boolean) -> Unit,
+    onSetAsDefault: (Anime, Boolean) -> Unit,
+    onOrganizeSeasons: (() -> Unit)? = null,
+    onResolveSeasonConflicts: (() -> Unit)? = null,
 ) {
-    var showSetAsDefaultDialog by rememberSaveable { mutableStateOf(false) }
-    if (showSetAsDefaultDialog) {
-        SetAsDefaultDialog(
-            onDismissRequest = { showSetAsDefaultDialog = false },
-            isEpisode = false,
-            onConfirmed = onSetAsDefault,
-        )
-    }
-
-    val downloadedOnly = remember { Injekt.get<BasePreferences>().downloadedOnly().get() }
+    val downloadedPreference = remember { Injekt.get<BasePreferences>().downloadedOnly() }
+    val downloadedOnly by remember(downloadedPreference) { downloadedPreference.changes() }
+        .collectAsState(downloadedPreference.get())
 
     TabbedDialog(
         onDismissRequest = onDismissRequest,
@@ -85,12 +81,45 @@ fun SeasonSettingsDialog(
             stringResource(MR.strings.action_sort),
             stringResource(MR.strings.action_display),
         ),
+        header = {
+            if (defaultsError != null) {
+                Text(
+                    text = defaultsError,
+                    modifier = Modifier
+                        .padding(
+                            horizontal = TabbedDialogPaddings.Horizontal,
+                            vertical = TabbedDialogPaddings.Vertical,
+                        )
+                        .semantics { liveRegion = LiveRegionMode.Polite },
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+        },
         tabOverflowMenuContent = { closeMenu ->
+            onResolveSeasonConflicts?.let { resolve ->
+                DropdownMenuItem(
+                    text = { Text(stringResource(AYMR.strings.sync_season_resolve)) },
+                    onClick = {
+                        closeMenu()
+                        resolve()
+                    },
+                )
+            }
+            onOrganizeSeasons?.let { organize ->
+                DropdownMenuItem(
+                    text = { Text(stringResource(AYMR.strings.sync_season_organization)) },
+                    onClick = {
+                        closeMenu()
+                        organize()
+                    },
+                )
+            }
             DropdownMenuItem(
-                text = { Text(stringResource(MR.strings.set_chapter_settings_as_default)) },
+                text = { Text(stringResource(AYMR.strings.set_season_settings_as_default)) },
                 onClick = {
-                    showSetAsDefaultDialog = true
                     closeMenu()
+                    anime?.let { onSetAsDefault(it, downloadedOnly) }
                 },
             )
         },
@@ -103,7 +132,14 @@ fun SeasonSettingsDialog(
             when (page) {
                 0 -> {
                     SeasonFilterPage(
-                        downloadFilter = anime?.seasonDownloadedFilter ?: TriState.DISABLED,
+                        downloadFilter = when {
+                            downloadedOnly -> TriState.ENABLED_IS
+                            else -> when (anime?.seasonDownloadedFilterRaw) {
+                                Anime.SEASON_SHOW_DOWNLOADED -> TriState.ENABLED_IS
+                                Anime.SEASON_SHOW_NOT_DOWNLOADED -> TriState.ENABLED_NOT
+                                else -> TriState.DISABLED
+                            }
+                        },
                         onDownloadFilterChanged = onDownloadFilterChanged
                             .takeUnless { downloadedOnly },
                         unseenFilter = anime?.seasonUnseenFilter ?: TriState.DISABLED,
@@ -203,15 +239,7 @@ private fun ColumnScope.SeasonSortPage(
     sortDescending: Boolean,
     onItemSelected: (Long) -> Unit,
 ) {
-    listOf(
-        MR.strings.sort_by_source to Anime.SEASON_SORT_SOURCE,
-        AYMR.strings.sort_by_season_number to Anime.SEASON_SORT_SEASON,
-        MR.strings.sort_by_upload_date to Anime.SEASON_SORT_UPLOAD,
-        MR.strings.action_sort_alpha to Anime.SEASON_SORT_ALPHABET,
-        AYMR.strings.action_sort_unseen_count to Anime.SEASON_SORT_COUNT,
-        AYMR.strings.action_sort_last_seen to Anime.SEASON_SORT_LAST_SEEN,
-        AYMR.strings.action_sort_episode_fetch_date to Anime.SEASON_SORT_FETCHED,
-    ).map { (titleRes, mode) ->
+    seasonSortModes.forEach { (titleRes, mode) ->
         SortItem(
             label = stringResource(titleRes),
             sortDescending = sortDescending.takeIf { sortingMode == mode },
@@ -220,7 +248,17 @@ private fun ColumnScope.SeasonSortPage(
     }
 }
 
-private val displayModes = listOf(
+internal val seasonSortModes = listOf(
+    MR.strings.sort_by_source to Anime.SEASON_SORT_SOURCE,
+    AYMR.strings.sort_by_season_number to Anime.SEASON_SORT_SEASON,
+    MR.strings.sort_by_upload_date to Anime.SEASON_SORT_UPLOAD,
+    MR.strings.action_sort_alpha to Anime.SEASON_SORT_ALPHABET,
+    AYMR.strings.action_sort_unseen_count to Anime.SEASON_SORT_COUNT,
+    AYMR.strings.action_sort_last_seen to Anime.SEASON_SORT_LAST_SEEN,
+    AYMR.strings.action_sort_episode_fetch_date to Anime.SEASON_SORT_FETCHED,
+)
+
+internal val seasonGridModes = listOf(
     MR.strings.action_display_grid to SeasonDisplayMode.CompactGrid,
     MR.strings.action_display_comfortable_grid to SeasonDisplayMode.ComfortableGrid,
     MR.strings.action_display_cover_only_grid to SeasonDisplayMode.CoverOnlyGrid,
@@ -247,7 +285,7 @@ private fun ColumnScope.SeasonDisplayPage(
     displayModeChange: (Long) -> Unit,
 ) {
     SettingsChipRow(MR.strings.action_display_mode) {
-        displayModes.map { (titleRes, mode) ->
+        seasonGridModes.forEach { (titleRes, mode) ->
             FilterChip(
                 selected = displayGridMode == mode,
                 onClick = { displayGridModeChange(mode) },

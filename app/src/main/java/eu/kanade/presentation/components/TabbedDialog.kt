@@ -48,6 +48,7 @@ fun TabbedDialog(
     onOverflowMenuClicked: (() -> Unit)? = null,
     overflowIcon: ImageVector? = null,
     pagerState: PagerState = rememberPagerState { tabTitles.size },
+    header: (@Composable () -> Unit)? = null,
     content: @Composable (Int) -> Unit,
 ) {
     AdaptiveSheet(
@@ -77,6 +78,7 @@ fun TabbedDialog(
                 MoreMenu(onOverflowMenuClicked, tabOverflowMenuContent, overflowIcon)
             }
             HorizontalDivider()
+            header?.invoke()
 
             HorizontalPager(
                 modifier = Modifier.animateContentSize(),
