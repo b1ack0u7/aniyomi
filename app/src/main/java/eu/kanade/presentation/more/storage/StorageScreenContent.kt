@@ -1,6 +1,7 @@
 package eu.kanade.presentation.more.storage
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -18,7 +19,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.tooling.preview.Devices
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
-import eu.kanade.presentation.util.isTabletUi
 import tachiyomi.domain.category.model.Category
 import tachiyomi.presentation.core.components.material.padding
 import tachiyomi.presentation.core.screens.LoadingScreen
@@ -39,76 +39,80 @@ fun StorageScreenContent(
         }
 
         is StorageScreenState.Success -> {
-            @Composable
-            fun Info(modifier: Modifier = Modifier) {
-                Column(
-                    modifier = modifier,
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center,
+            BoxWithConstraints(
+                modifier = modifier.padding(contentPadding),
+            ) {
+                val twoColumn = maxWidth >= 600.dp
+
+                @Composable
+                fun Info(modifier: Modifier = Modifier) {
+                    Column(
+                        modifier = modifier,
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                        content = {
+                            SelectStorageCategory(
+                                selectedCategory = state.selectedCategory,
+                                categories = state.categories,
+                                onCategorySelected = onCategorySelected,
+                            )
+                            CumulativeStorage(
+                                modifier = Modifier
+                                    .padding(
+                                        horizontal = MaterialTheme.padding.small,
+                                        vertical = MaterialTheme.padding.medium,
+                                    )
+                                    .run {
+                                        if (twoColumn) {
+                                            this
+                                        } else {
+                                            padding(bottom = MaterialTheme.padding.medium)
+                                        }
+                                    },
+                                items = state.items,
+                            )
+                        },
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.padding(horizontal = MaterialTheme.padding.small),
                     content = {
-                        SelectStorageCategory(
-                            selectedCategory = state.selectedCategory,
-                            categories = state.categories,
-                            onCategorySelected = onCategorySelected,
-                        )
-                        CumulativeStorage(
-                            modifier = Modifier
-                                .padding(
-                                    horizontal = MaterialTheme.padding.small,
-                                    vertical = MaterialTheme.padding.medium,
-                                )
-                                .run {
-                                    if (isTabletUi()) {
-                                        this
-                                    } else {
-                                        padding(bottom = MaterialTheme.padding.medium)
+                        if (twoColumn) {
+                            Info(
+                                modifier = Modifier
+                                    .weight(2f)
+                                    .padding(end = MaterialTheme.padding.extraLarge)
+                                    .fillMaxHeight(),
+                            )
+                        }
+                        LazyColumn(
+                            modifier = Modifier.weight(3f),
+                            content = {
+                                item {
+                                    Spacer(Modifier.height(MaterialTheme.padding.small))
+                                }
+                                item {
+                                    if (!twoColumn) {
+                                        Info()
                                     }
-                                },
-                            items = state.items,
+                                }
+                                items(
+                                    state.items.size,
+                                    itemContent = { index ->
+                                        StorageItem(
+                                            item = state.items[index],
+                                            isManga = isManga,
+                                            onDelete = onDelete,
+                                        )
+                                        Spacer(Modifier.height(MaterialTheme.padding.medium))
+                                    },
+                                )
+                            },
                         )
                     },
                 )
             }
-
-            Row(
-                modifier = modifier
-                    .padding(horizontal = MaterialTheme.padding.small)
-                    .padding(contentPadding),
-                content = {
-                    if (isTabletUi()) {
-                        Info(
-                            modifier = Modifier
-                                .weight(2f)
-                                .padding(end = MaterialTheme.padding.extraLarge)
-                                .fillMaxHeight(),
-                        )
-                    }
-                    LazyColumn(
-                        modifier = Modifier.weight(3f),
-                        content = {
-                            item {
-                                Spacer(Modifier.height(MaterialTheme.padding.small))
-                            }
-                            item {
-                                if (!isTabletUi()) {
-                                    Info()
-                                }
-                            }
-                            items(
-                                state.items.size,
-                                itemContent = { index ->
-                                    StorageItem(
-                                        item = state.items[index],
-                                        isManga = isManga,
-                                        onDelete = onDelete,
-                                    )
-                                    Spacer(Modifier.height(MaterialTheme.padding.medium))
-                                },
-                            )
-                        },
-                    )
-                },
-            )
         }
     }
 }
