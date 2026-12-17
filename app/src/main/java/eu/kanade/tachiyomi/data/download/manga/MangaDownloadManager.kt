@@ -1,6 +1,11 @@
 package eu.kanade.tachiyomi.data.download.manga
 
 import android.content.Context
+import aniyomi.domain.sync.causal.SecondaryContentIdentity
+import aniyomi.domain.sync.causal.Stack
+import eu.kanade.domain.sync.CategoryReferenceUse
+import eu.kanade.domain.sync.LocalCategoryReferences
+import eu.kanade.tachiyomi.data.download.NotificationDownloadProof
 import eu.kanade.tachiyomi.data.download.manga.model.MangaDownload
 import eu.kanade.tachiyomi.source.MangaSource
 import eu.kanade.tachiyomi.source.model.Page
@@ -20,6 +25,7 @@ import tachiyomi.core.common.storage.extension
 import tachiyomi.core.common.util.lang.launchIO
 import tachiyomi.core.common.util.system.ImageUtil
 import tachiyomi.core.common.util.system.logcat
+import tachiyomi.data.Database
 import tachiyomi.domain.category.manga.interactor.GetMangaCategories
 import tachiyomi.domain.download.service.DownloadPreferences
 import tachiyomi.domain.entries.manga.model.Manga
@@ -134,6 +140,20 @@ class MangaDownloadManager(
         downloader.updateQueue(downloads)
     }
 
+    suspend fun downloadNewChapters(
+        manga: Manga,
+        chapters: List<Chapter>,
+        observed: List<SecondaryContentIdentity>,
+        isCurrent: () -> Boolean,
+        validateEdition: Database.() -> Unit = {},
+    ): Boolean = downloader.queueNewChapters(
+        manga,
+        chapters,
+        observed,
+        isCurrent,
+        validateEdition,
+    )
+
     /**
      * Tells the downloader to enqueue the given list of chapters.
      *
@@ -141,8 +161,23 @@ class MangaDownloadManager(
      * @param chapters the list of chapters to enqueue.
      * @param autoStart whether to start the downloader after enqueing the chapters.
      */
-    fun downloadChapters(manga: Manga, chapters: List<Chapter>, autoStart: Boolean = true) {
-        downloader.queueChapters(manga, chapters, autoStart)
+    fun downloadChapters(
+        manga: Manga,
+        chapters: List<Chapter>,
+        autoStart: Boolean = true,
+        isCurrent: () -> Boolean = { true },
+    ) {
+        downloader.queueChapters(manga, chapters, autoStart, isCurrent)
+    }
+
+    fun downloadChapters(
+        manga: Manga,
+        chapters: List<Chapter>,
+        autoStart: Boolean = true,
+        isCurrent: () -> Boolean,
+        notificationProofs: Map<Long, NotificationDownloadProof>,
+    ) {
+        downloader.queueChapters(manga, chapters, autoStart, isCurrent, notificationProofs)
     }
 
     /**
@@ -270,22 +305,53 @@ class MangaDownloadManager(
      * @param source the source of the chapters.
      */
     fun deleteChapters(chapters: List<Chapter>, manga: Manga, source: MangaSource) {
-        launchIO {
-            val filteredChapters = getChaptersToDelete(chapters, manga)
-            if (filteredChapters.isEmpty()) {
-                return@launchIO
-            }
+        deleteChapters(chapters, manga, source, isCurrent = { true })
+    }
 
-            removeFromDownloadQueue(filteredChapters)
+    fun deleteChapters(
+        chapters: List<Chapter>,
+        manga: Manga,
+        source: MangaSource,
+        isCurrent: () -> Boolean,
+    ) {
+        deleteChapters(chapters, manga, source, isCurrent, validate = { isCurrent() })
+    }
 
-            val (mangaDir, chapterDirs) = provider.findChapterDirs(filteredChapters, manga, source)
-            chapterDirs.forEach { it.delete() }
-            cache.removeChapters(filteredChapters, manga)
+    fun deleteChapters(
+        chapters: List<Chapter>,
+        manga: Manga,
+        source: MangaSource,
+        isCurrent: () -> Boolean,
+        validate: suspend () -> Boolean,
+    ) = launchIO {
+        if (!validate()) return@launchIO
+        if (!LocalCategoryReferences.refresh(Stack.MANGA)) return@launchIO
+        val references = CategoryReferenceUse.capture(Stack.MANGA) ?: return@launchIO
+        val filteredChapters = getChaptersToDelete(chapters, manga, references)
+        if (filteredChapters.isEmpty()) {
+            return@launchIO
+        }
 
-            // Delete manga directory if empty
-            if (mangaDir?.listFiles()?.isEmpty() == true) {
-                deleteManga(manga, source, removeQueued = false)
-            }
+        if (!references.isCurrent() || !validate()) return@launchIO
+        removeFromDownloadQueue(filteredChapters)
+
+        val (mangaDir, chapterDirs) = provider.findChapterDirs(filteredChapters, manga, source)
+        chapterDirs.forEach {
+            if (!references.isCurrent() || !validate()) return@launchIO
+            it.delete()
+        }
+        if (!references.isCurrent() || !validate()) return@launchIO
+        cache.removeChapters(filteredChapters, manga)
+
+        // Delete manga directory if empty
+        if (mangaDir?.listFiles()?.isEmpty() == true) {
+            deleteManga(
+                manga,
+                source,
+                removeQueued = false,
+                isCurrent = { references.isCurrent() && isCurrent() },
+                validate = { references.isCurrent() && validate() },
+            ).join()
         }
     }
 
@@ -296,20 +362,37 @@ class MangaDownloadManager(
      * @param source the source of the manga.
      * @param removeQueued whether to also remove queued downloads.
      */
-    fun deleteManga(manga: Manga, source: MangaSource, removeQueued: Boolean = true) {
-        launchIO {
-            if (removeQueued) {
-                downloader.removeFromQueue(manga)
-            }
-            provider.findMangaDir(manga.title, source)?.delete()
-            cache.removeManga(manga)
+    fun deleteManga(
+        manga: Manga,
+        source: MangaSource,
+        removeQueued: Boolean = true,
+        isCurrent: () -> Boolean = { true },
+    ) {
+        deleteManga(manga, source, removeQueued, isCurrent, validate = { isCurrent() })
+    }
 
-            // Delete source directory if empty
-            val sourceDir = provider.findSourceDir(source)
-            if (sourceDir?.listFiles()?.isEmpty() == true) {
-                sourceDir.delete()
-                cache.removeSource(source)
-            }
+    fun deleteManga(
+        manga: Manga,
+        source: MangaSource,
+        removeQueued: Boolean = true,
+        isCurrent: () -> Boolean,
+        validate: suspend () -> Boolean,
+    ) = launchIO {
+        if (!isCurrent() || !validate()) return@launchIO
+        if (removeQueued) {
+            downloader.removeFromQueue(manga)
+        }
+        val directory = provider.findMangaDir(manga.title, source)
+        if (!isCurrent() || !validate()) return@launchIO
+        directory?.delete()
+        cache.removeManga(manga)
+
+        // Delete source directory if empty
+        val sourceDir = provider.findSourceDir(source)
+        if (sourceDir?.listFiles()?.isEmpty() == true) {
+            if (!isCurrent() || !validate()) return@launchIO
+            sourceDir.delete()
+            cache.removeSource(source)
         }
     }
 
@@ -337,17 +420,25 @@ class MangaDownloadManager(
      * @param manga the manga of the chapters.
      */
     suspend fun enqueueChaptersToDelete(chapters: List<Chapter>, manga: Manga) {
-        pendingDeleter.addChapters(getChaptersToDelete(chapters, manga), manga)
+        if (!LocalCategoryReferences.refresh(Stack.MANGA)) return
+        val references = CategoryReferenceUse.capture(Stack.MANGA) ?: return
+        val filtered = getChaptersToDelete(chapters, manga, references)
+        if (references.isCurrent() && filtered.isNotEmpty()) pendingDeleter.addChapters(filtered, manga)
     }
 
     /**
      * Triggers the execution of the deletion of pending chapters.
      */
     fun deletePendingChapters() {
-        val pendingChapters = pendingDeleter.getPendingChapters()
-        for ((manga, chapters) in pendingChapters) {
-            val source = sourceManager.get(manga.source) ?: continue
-            deleteChapters(chapters, manga, source)
+        launchIO {
+            if (!LocalCategoryReferences.refresh(Stack.MANGA)) return@launchIO
+            val references = CategoryReferenceUse.capture(Stack.MANGA) ?: return@launchIO
+            val pendingChapters = pendingDeleter.getPendingChapters()
+            for ((manga, chapters) in pendingChapters) {
+                if (!references.isCurrent()) return@launchIO
+                val source = sourceManager.get(manga.source) ?: continue
+                deleteChapters(chapters, manga, source)
+            }
         }
     }
 
@@ -414,7 +505,12 @@ class MangaDownloadManager(
         }
     }
 
-    private suspend fun getChaptersToDelete(chapters: List<Chapter>, manga: Manga): List<Chapter> {
+    private suspend fun getChaptersToDelete(
+        chapters: List<Chapter>,
+        manga: Manga,
+        references: CategoryReferenceUse,
+    ): List<Chapter> {
+        if (!references.isCurrent()) return emptyList()
         // Retrieve the categories that are set to exclude from being deleted on read
         val categoriesToExclude = downloadPreferences.removeExcludeCategories().get().map(
             String::toLong,
@@ -429,11 +525,12 @@ class MangaDownloadManager(
             chapters
         }
 
-        return if (!downloadPreferences.removeBookmarkedChapters().get()) {
+        val eligible = if (!downloadPreferences.removeBookmarkedChapters().get()) {
             filteredCategoryManga.filterNot { it.bookmark }
         } else {
             filteredCategoryManga
         }
+        return eligible.takeIf { references.isCurrent() }.orEmpty()
     }
 
     fun statusFlow(): Flow<MangaDownload> = queueState

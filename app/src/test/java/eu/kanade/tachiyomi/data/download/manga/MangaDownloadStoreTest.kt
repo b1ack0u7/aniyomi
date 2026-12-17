@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.data.download.manga
 
 import android.content.Context
 import android.content.SharedPreferences
+import eu.kanade.domain.sync.LibrarySyncPlatform
 import eu.kanade.tachiyomi.data.download.DownloadQueueMigration
 import eu.kanade.tachiyomi.data.download.manga.model.MangaDownload
 import eu.kanade.tachiyomi.source.online.HttpSource
@@ -82,7 +83,8 @@ class MangaDownloadStoreTest {
         private val chapters = listOf(10L, 11L).map { Chapter.create().copy(id = it, mangaId = 1) }
 
         init {
-            every { context.getSharedPreferences("active_downloads", Context.MODE_PRIVATE) } returns preferences
+            val storageName = LibrarySyncPlatform.privateStoreName("active_downloads")
+            every { context.getSharedPreferences(storageName, Context.MODE_PRIVATE) } returns preferences
             every { preferences.all } answers { values.toMap() }
             every { preferences.getString(any(), any()) } answers { values[firstArg()] ?: secondArg() }
             every { preferences.edit() } returns editor

@@ -8,6 +8,8 @@ import androidx.core.net.toUri
 import aniyomi.core.common.torrent.TorrentPreferences
 import aniyomi.core.common.torrent.TorrentServerApi
 import aniyomi.core.common.torrent.TorrentServerUtils
+import aniyomi.domain.sync.causal.SecondaryContentIdentity
+import aniyomi.domain.sync.causal.Stack
 import com.arthenica.ffmpegkit.FFmpegKit
 import com.arthenica.ffmpegkit.FFmpegKitConfig
 import com.arthenica.ffmpegkit.FFprobeKit
@@ -16,12 +18,17 @@ import com.arthenica.ffmpegkit.LogCallback
 import com.arthenica.ffmpegkit.LogRedirectionStrategy
 import com.arthenica.ffmpegkit.StatisticsCallback
 import com.hippo.unifile.UniFile
+import eu.kanade.domain.sync.LibrarySyncPlatform
 import eu.kanade.tachiyomi.animesource.UnmeteredSource
 import eu.kanade.tachiyomi.animesource.model.Track
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
+import eu.kanade.tachiyomi.data.download.CatalogDownloadAuthorization
+import eu.kanade.tachiyomi.data.download.CatalogDownloadOrder
 import eu.kanade.tachiyomi.data.download.DownloadStartState
+import eu.kanade.tachiyomi.data.download.NotificationDownloadProof
 import eu.kanade.tachiyomi.data.download.anime.model.AnimeDownload
+import eu.kanade.tachiyomi.data.download.catalogOrderCurrent
 import eu.kanade.tachiyomi.data.library.LibraryUpdateType
 import eu.kanade.tachiyomi.data.library.anime.AnimeLibraryUpdateNotifier
 import eu.kanade.tachiyomi.data.notification.NotificationHandler
@@ -50,7 +57,6 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.transformLatest
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -61,11 +67,13 @@ import tachiyomi.core.common.util.lang.launchIO
 import tachiyomi.core.common.util.lang.withIOContext
 import tachiyomi.core.common.util.lang.withUIContext
 import tachiyomi.core.common.util.system.logcat
+import tachiyomi.data.handlers.anime.AnimeDatabaseHandler
 import tachiyomi.domain.download.service.DownloadPreferences
 import tachiyomi.domain.entries.anime.model.Anime
 import tachiyomi.domain.items.episode.model.Episode
 import tachiyomi.domain.source.anime.service.AnimeSourceManager
 import tachiyomi.i18n.aniyomi.AYMR
+import tachiyomi.mi.data.AnimeDatabase
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import uy.kohesive.injekt.injectLazy
@@ -96,7 +104,10 @@ class AnimeDownloader(
     private val store = AnimeDownloadStore(context)
     private val sourceRequests: SourceRequestCoordinator by lazy { Injekt.get() }
     private val startState = DownloadStartState(
-        context.getSharedPreferences("anime_download_state", Context.MODE_PRIVATE),
+        context.getSharedPreferences(
+            LibrarySyncPlatform.privateStoreName("anime_download_state"),
+            Context.MODE_PRIVATE,
+        ),
     )
     private val restored = CompletableDeferred<Unit>()
 
@@ -163,7 +174,12 @@ class AnimeDownloader(
             it.status != AnimeDownload.State.DOWNLOADED && (!automatic || it.status != AnimeDownload.State.ERROR)
         }
         if (pending.isEmpty()) return false
-        pending.forEach { if (it.status != AnimeDownload.State.QUEUE) it.status = AnimeDownload.State.QUEUE }
+        pending.forEach {
+            if (it.status != AnimeDownload.State.QUEUE) {
+                it.status = AnimeDownload.State.QUEUE
+                store.update(it)
+            }
+        }
         if (owner != null) workerOwner = owner
 
         launchDownloaderJob()
@@ -179,7 +195,10 @@ class AnimeDownloader(
         cancelDownloaderJob()
         queueState.value
             .filter { it.status == AnimeDownload.State.DOWNLOADING }
-            .forEach { it.status = AnimeDownload.State.ERROR }
+            .forEach {
+                it.status = AnimeDownload.State.ERROR
+                store.update(it)
+            }
 
         if (reason != null) {
             notifier.onWarning(reason)
@@ -203,7 +222,10 @@ class AnimeDownloader(
         cancelDownloaderJob()
         queueState.value
             .filter { it.status == AnimeDownload.State.DOWNLOADING }
-            .forEach { it.status = AnimeDownload.State.QUEUE }
+            .forEach {
+                it.status = AnimeDownload.State.QUEUE
+                store.update(it)
+            }
     }
 
     fun resumeChallenges() {
@@ -304,6 +326,17 @@ class AnimeDownloader(
     private fun CoroutineScope.launchDownloadJob(download: AnimeDownload) = launchIO {
         // This try-catch manages the job cancellation
         try {
+            val order = download.catalogOrder
+            if (order != null &&
+                !Injekt.get<AnimeDatabaseHandler>().catalogOrderCurrent(
+                    order,
+                    download.anime.id,
+                    download.episode.id,
+                )
+            ) {
+                removeFromQueue(download)
+                return@launchIO
+            }
             downloadEpisode(download)
 
             // Remove successful download from queue
@@ -339,34 +372,84 @@ class AnimeDownloader(
         autoStart: Boolean,
         changeDownloader: Boolean = false,
         video: Video? = null,
+        isCurrent: () -> Boolean = { true },
+    ) = queueEpisodesInternal(anime, episodes, autoStart, changeDownloader, video, isCurrent, null)
+
+    fun queueEpisodes(
+        anime: Anime,
+        episodes: List<Episode>,
+        autoStart: Boolean,
+        changeDownloader: Boolean,
+        video: Video?,
+        isCurrent: () -> Boolean,
+        notificationProofs: Map<Long, NotificationDownloadProof>,
+    ) = queueEpisodesInternal(anime, episodes, autoStart, changeDownloader, video, isCurrent, notificationProofs)
+
+    internal suspend fun queueNewEpisodes(
+        anime: Anime,
+        episodes: List<Episode>,
+        observed: List<SecondaryContentIdentity>,
+        isCurrent: () -> Boolean,
+        validateEdition: AnimeDatabase.() -> Unit,
+    ): Boolean {
+        if (episodes.isEmpty() || !isCurrent()) return false
+        awaitRestored()
+        val identities = observed.associateBy { it.itemId }
+        val prepared = prepareEpisodes(anime, episodes, false, null, null)
+        if (prepared.isEmpty()) return false
+        val selected = prepared.map { download ->
+            identities[download.episode.id]?.takeIf {
+                it.editionId == anime.id &&
+                    it.sourceId == anime.source &&
+                    it.url == anime.url &&
+                    it.itemUrl == download.episode.url
+            } ?: return false
+        }
+        val downloads = prepared.zip(selected) { download, identity ->
+            download.copy(catalogOrder = CatalogDownloadOrder.from(identity))
+        }
+        return CatalogDownloadAuthorization(preferences).enqueueAnime(
+            Injekt.get<AnimeDatabaseHandler>(),
+            selected,
+            isCurrent,
+            validateEdition,
+        ) { ids ->
+            addAllToQueue(downloads.filter { it.episode.id in ids }, onlyNew = true)
+        }
+    }
+
+    private fun queueEpisodesInternal(
+        anime: Anime,
+        episodes: List<Episode>,
+        autoStart: Boolean,
+        changeDownloader: Boolean,
+        video: Video?,
+        isCurrent: () -> Boolean,
+        notificationProofs: Map<Long, NotificationDownloadProof>?,
     ) {
-        if (episodes.isEmpty()) return
-
-        val source = sourceManager.get(anime.source) as? AnimeHttpSource ?: return
-        val wasEmpty = queueState.value.isEmpty()
-
-        // Listing the anime directory once beats walking the tree per episode, which costs a
-        // provider query per level on SAF storage.
-        val downloadedDirNames = provider.findAnimeDir(anime.title, source)
-            ?.listFiles().orEmpty()
-            .mapNotNullTo(hashSetOf()) { it.name }
-        val queuedEpisodeIds = queueState.value.mapTo(hashSetOf()) { it.episode.id }
-        val episodesToQueue = episodes.asSequence()
-            // Filter out those already downloaded.
-            .filter { episode ->
-                provider.getValidEpisodeDirNames(episode.name, episode.scanlator)
-                    .none { it in downloadedDirNames }
+        if (episodes.isEmpty() || !isCurrent()) return
+        if (notificationProofs != null &&
+            episodes.any { episode ->
+                notificationProofs[episode.id]?.matches(
+                    Stack.ANIME,
+                    anime.id,
+                    anime.source,
+                    anime.url,
+                    episode.id,
+                    episode.url,
+                ) != true
             }
-            // Add episodes to queue from the start.
-            .sortedByDescending { it.sourceOrder }
-            // Filter out those already enqueued.
-            .filter { it.id !in queuedEpisodeIds }
-            // Create a download for each one.
-            .map { AnimeDownload(source, anime, it, changeDownloader, video) }
-            .toList()
+        ) {
+            return
+        }
 
-        if (episodesToQueue.isNotEmpty()) {
-            addAllToQueue(episodesToQueue)
+        val wasEmpty = queueState.value.isEmpty()
+        val episodesToQueue = prepareEpisodes(anime, episodes, changeDownloader, video, notificationProofs)
+
+        if (episodesToQueue.isNotEmpty() && isCurrent()) {
+            if (!addAllToQueue(episodesToQueue, onlyNew = true)) return
+
+            if (!isCurrent()) return
 
             // Start downloader if needed
             if (autoStart && wasEmpty) {
@@ -396,6 +479,36 @@ class AnimeDownloader(
         }
     }
 
+    private fun prepareEpisodes(
+        anime: Anime,
+        episodes: List<Episode>,
+        changeDownloader: Boolean,
+        video: Video?,
+        notificationProofs: Map<Long, NotificationDownloadProof>?,
+    ): List<AnimeDownload> {
+        val source = sourceManager.get(anime.source) as? AnimeHttpSource ?: return emptyList()
+
+        // Listing the anime directory once beats walking the tree per episode, which costs a
+        // provider query per level on SAF storage.
+        val downloadedDirNames = provider.findAnimeDir(anime.title, source)
+            ?.listFiles().orEmpty()
+            .mapNotNullTo(hashSetOf()) { it.name }
+        val queuedEpisodeIds = queueState.value.mapTo(hashSetOf()) { it.episode.id }
+        return episodes.asSequence()
+            // Filter out those already downloaded.
+            .filter { episode ->
+                provider.getValidEpisodeDirNames(episode.name, episode.scanlator)
+                    .none { it in downloadedDirNames }
+            }
+            // Add episodes to queue from the start.
+            .sortedByDescending { it.sourceOrder }
+            // Filter out those already enqueued.
+            .filter { it.id !in queuedEpisodeIds }
+            // Create a download for each one.
+            .map { AnimeDownload(source, anime, it, changeDownloader, video, notificationProofs?.getValue(it.id)) }
+            .toList()
+    }
+
     /**
      * Download the video associated with download object
      *
@@ -407,6 +520,7 @@ class AnimeDownloader(
         val availSpace = DiskUtil.getAvailableStorageSpace(animeDir)
         if (availSpace != -1L && availSpace < MIN_DISK_SPACE) {
             download.status = AnimeDownload.State.ERROR
+            store.update(download)
             notifier.onError(
                 context.stringResource(AYMR.strings.download_insufficient_space),
                 download.episode.name,
@@ -441,6 +555,7 @@ class AnimeDownloader(
 
             if (!isDownloadSuccessful(download, tmpDir)) {
                 download.status = AnimeDownload.State.ERROR
+                store.update(download)
                 return
             }
 
@@ -458,6 +573,7 @@ class AnimeDownloader(
             // If the video threw, it will resume here
             logcat(LogPriority.ERROR, error)
             download.status = AnimeDownload.State.ERROR
+            store.update(download)
             notifier.onError(
                 error.message,
                 download.episode.name,
@@ -887,30 +1003,45 @@ class AnimeDownloader(
         return queueState.value.none { it.status.value <= AnimeDownload.State.DOWNLOADING.value }
     }
 
-    private fun addAllToQueue(downloads: List<AnimeDownload>, preserveErrors: Boolean = false) {
-        _queueState.update {
-            downloads.forEach { download ->
-                if (!preserveErrors || download.status != AnimeDownload.State.ERROR) {
-                    download.status = AnimeDownload.State.QUEUE
-                }
-            }
-            store.addAll(downloads)
-            it + downloads
+    private fun addAllToQueue(
+        downloads: List<AnimeDownload>,
+        preserveErrors: Boolean = false,
+        onlyNew: Boolean = false,
+    ): Boolean = store.withQueueLock {
+        val queue = _queueState.value
+        val selected = if (onlyNew) {
+            val queued = queue.mapTo(hashSetOf()) { it.episode.id }
+            if (downloads.any { it.catalogOrder != null }) queued.addAll(store.storedItemIds())
+            downloads.filter { queued.add(it.episode.id) }
+        } else {
+            downloads
         }
+        if (selected.isEmpty()) return@withQueueLock false
+        selected.forEach { download ->
+            if (!preserveErrors || download.status != AnimeDownload.State.ERROR) {
+                download.status = AnimeDownload.State.QUEUE
+            }
+        }
+        store.addAll(selected)
+        _queueState.value = queue + selected
+        true
     }
 
     private fun removeFromQueue(download: AnimeDownload) {
-        _queueState.update {
+        store.withQueueLock {
+            val queue = _queueState.value
+            if (queue.none { it === download }) return@withQueueLock
             store.remove(download)
             if (download.status == AnimeDownload.State.DOWNLOADING || download.status == AnimeDownload.State.QUEUE) {
                 download.status = AnimeDownload.State.NOT_DOWNLOADED
             }
-            it - download
+            _queueState.value = queue.filterNot { it === download }
         }
     }
 
-    private inline fun removeFromQueueIf(predicate: (AnimeDownload) -> Boolean) {
-        _queueState.update { queue ->
+    private fun removeFromQueueIf(predicate: (AnimeDownload) -> Boolean) {
+        store.withQueueLock {
+            val queue = _queueState.value
             val downloads = queue.filter { predicate(it) }
             store.removeAll(downloads)
             downloads.forEach { download ->
@@ -920,7 +1051,7 @@ class AnimeDownloader(
                     download.status = AnimeDownload.State.NOT_DOWNLOADED
                 }
             }
-            queue - downloads.toSet()
+            _queueState.value = queue - downloads.toSet()
         }
     }
 
@@ -934,8 +1065,8 @@ class AnimeDownloader(
     }
 
     private fun internalClearQueue() {
-        _queueState.update {
-            it.forEach { download ->
+        store.withQueueLock {
+            _queueState.value.forEach { download ->
                 if (download.status == AnimeDownload.State.DOWNLOADING ||
                     download.status == AnimeDownload.State.QUEUE
                 ) {
@@ -943,7 +1074,7 @@ class AnimeDownloader(
                 }
             }
             store.clear()
-            emptyList()
+            _queueState.value = emptyList()
         }
     }
 
@@ -959,8 +1090,13 @@ class AnimeDownloader(
         val wasRunning = isRunning
 
         pause()
-        internalClearQueue()
-        addAllToQueue(downloads, preserveErrors = true)
+        store.withQueueLock {
+            val admitted = _queueState.value.filter { it.catalogOrder != null || it.notificationProof != null }
+                .associateBy { it.episode.id }
+            val reordered = downloads.map { admitted[it.episode.id] ?: it }.distinctBy { it.episode.id }
+            internalClearQueue()
+            addAllToQueue(reordered, preserveErrors = true)
+        }
 
         if (wasRunning) {
             start(automatic = true)

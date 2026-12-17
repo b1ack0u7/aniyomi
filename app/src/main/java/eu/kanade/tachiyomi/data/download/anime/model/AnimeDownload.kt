@@ -2,6 +2,8 @@ package eu.kanade.tachiyomi.data.download.anime.model
 
 import eu.kanade.tachiyomi.animesource.model.Video
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
+import eu.kanade.tachiyomi.data.download.CatalogDownloadOrder
+import eu.kanade.tachiyomi.data.download.NotificationDownloadProof
 import eu.kanade.tachiyomi.network.ProgressListener
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -13,12 +15,14 @@ import tachiyomi.domain.source.anime.service.AnimeSourceManager
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 
-data class AnimeDownload(
+data class AnimeDownload @JvmOverloads constructor(
     val source: AnimeHttpSource,
     val anime: Anime,
     val episode: Episode,
     val changeDownloader: Boolean = false,
     var video: Video? = null,
+    val notificationProof: NotificationDownloadProof? = null,
+    val catalogOrder: CatalogDownloadOrder? = null,
 ) : ProgressListener {
 
     @Transient

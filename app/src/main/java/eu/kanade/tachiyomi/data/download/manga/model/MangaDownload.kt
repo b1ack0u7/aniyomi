@@ -1,5 +1,7 @@
 package eu.kanade.tachiyomi.data.download.manga.model
 
+import eu.kanade.tachiyomi.data.download.CatalogDownloadOrder
+import eu.kanade.tachiyomi.data.download.NotificationDownloadProof
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.online.HttpSource
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -17,10 +19,12 @@ import tachiyomi.domain.source.manga.service.MangaSourceManager
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 
-data class MangaDownload(
+data class MangaDownload @JvmOverloads constructor(
     val source: HttpSource,
     val manga: Manga,
     val chapter: Chapter,
+    val notificationProof: NotificationDownloadProof? = null,
+    val catalogOrder: CatalogDownloadOrder? = null,
 ) {
 
     @Transient

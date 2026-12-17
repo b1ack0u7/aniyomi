@@ -2,14 +2,21 @@ package eu.kanade.tachiyomi.data.download.manga
 
 import android.content.Context
 import androidx.core.content.edit
+import aniyomi.domain.sync.causal.SecondaryContentIdentity
+import aniyomi.domain.sync.causal.Stack
 import aniyomi.util.DataSaver
 import aniyomi.util.DataSaver.Companion.getImage
 import com.hippo.unifile.UniFile
 import eu.kanade.domain.entries.manga.model.getComicInfo
 import eu.kanade.domain.items.chapter.model.toSChapter
 import eu.kanade.domain.source.service.SourcePreferences
+import eu.kanade.domain.sync.LibrarySyncPlatform
 import eu.kanade.tachiyomi.data.cache.ChapterCache
+import eu.kanade.tachiyomi.data.download.CatalogDownloadAuthorization
+import eu.kanade.tachiyomi.data.download.CatalogDownloadOrder
 import eu.kanade.tachiyomi.data.download.DownloadStartState
+import eu.kanade.tachiyomi.data.download.NotificationDownloadProof
+import eu.kanade.tachiyomi.data.download.catalogOrderCurrent
 import eu.kanade.tachiyomi.data.download.manga.model.MangaDownload
 import eu.kanade.tachiyomi.data.library.LibraryUpdateType
 import eu.kanade.tachiyomi.data.library.manga.MangaLibraryUpdateNotifier
@@ -39,7 +46,6 @@ import kotlinx.coroutines.flow.flatMapMerge
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.retryWhen
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
@@ -59,6 +65,8 @@ import tachiyomi.core.common.util.system.ImageUtil
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.core.metadata.comicinfo.COMIC_INFO_FILE
 import tachiyomi.core.metadata.comicinfo.ComicInfo
+import tachiyomi.data.Database
+import tachiyomi.data.handlers.manga.MangaDatabaseHandler
 import tachiyomi.domain.category.manga.interactor.GetMangaCategories
 import tachiyomi.domain.download.service.DownloadPreferences
 import tachiyomi.domain.entries.manga.model.Manga
@@ -103,7 +111,10 @@ class MangaDownloader(
      * Store for persisting downloads across restarts.
      */
     private val store = MangaDownloadStore(context)
-    private val smartStore = context.getSharedPreferences("smart_manga_downloads", Context.MODE_PRIVATE)
+    private val smartStore = context.getSharedPreferences(
+        LibrarySyncPlatform.privateStoreName("smart_manga_downloads"),
+        Context.MODE_PRIVATE,
+    )
     private val startState = DownloadStartState(smartStore)
     private val limiter = MangaDownloadLimiter(smartStore, downloadPreferences)
     private val sourceRequests: SourceRequestCoordinator by lazy { Injekt.get() }
@@ -355,6 +366,17 @@ class MangaDownloader(
 
     private fun CoroutineScope.launchDownloadJob(download: MangaDownload) = launchIO {
         try {
+            val order = download.catalogOrder
+            if (order != null &&
+                !Injekt.get<MangaDatabaseHandler>().catalogOrderCurrent(
+                    order,
+                    download.manga.id,
+                    download.chapter.id,
+                )
+            ) {
+                removeFromQueue(download)
+                return@launchIO
+            }
             downloadChapter(download)
             if (download.status == MangaDownload.State.DOWNLOADED) {
                 limiter.completed(download.source.id)
@@ -403,33 +425,84 @@ class MangaDownloader(
      * @param chapters the list of chapters to download.
      * @param autoStart whether to start the downloader after enqueing the chapters.
      */
-    fun queueChapters(manga: Manga, chapters: List<Chapter>, autoStart: Boolean) {
-        if (chapters.isEmpty()) return
+    fun queueChapters(
+        manga: Manga,
+        chapters: List<Chapter>,
+        autoStart: Boolean,
+        isCurrent: () -> Boolean = { true },
+    ) = queueChaptersInternal(manga, chapters, autoStart, isCurrent, null)
 
-        val source = sourceManager.get(manga.source) as? HttpSource ?: return
-        val wasEmpty = queueState.value.isEmpty()
-        // Listing the manga directory once beats walking the tree per chapter, which costs a
-        // provider query per level on SAF storage.
-        val downloadedDirNames = provider.findMangaDir(manga.title, source)
-            ?.listFiles().orEmpty()
-            .mapNotNullTo(hashSetOf()) { it.name }
-        val queuedChapterIds = queueState.value.mapTo(hashSetOf()) { it.chapter.id }
-        val chaptersToQueue = chapters.asSequence()
-            // Filter out those already downloaded.
-            .filter { chapter ->
-                provider.getValidChapterDirNames(chapter.name, chapter.scanlator)
-                    .none { it in downloadedDirNames }
+    fun queueChapters(
+        manga: Manga,
+        chapters: List<Chapter>,
+        autoStart: Boolean,
+        isCurrent: () -> Boolean,
+        notificationProofs: Map<Long, NotificationDownloadProof>,
+    ) = queueChaptersInternal(manga, chapters, autoStart, isCurrent, notificationProofs)
+
+    internal suspend fun queueNewChapters(
+        manga: Manga,
+        chapters: List<Chapter>,
+        observed: List<SecondaryContentIdentity>,
+        isCurrent: () -> Boolean,
+        validateEdition: Database.() -> Unit,
+    ): Boolean {
+        if (chapters.isEmpty() || !isCurrent()) return false
+        awaitRestored()
+        val identities = observed.associateBy { it.itemId }
+        val prepared = prepareChapters(manga, chapters, null)
+        if (prepared.isEmpty()) return false
+        val selected = prepared.map { download ->
+            identities[download.chapter.id]?.takeIf {
+                it.editionId == manga.id &&
+                    it.sourceId == manga.source &&
+                    it.url == manga.url &&
+                    it.itemUrl == download.chapter.url
+            } ?: return false
+        }
+        val downloads = prepared.zip(selected) { download, identity ->
+            download.copy(catalogOrder = CatalogDownloadOrder.from(identity))
+        }
+        return CatalogDownloadAuthorization(downloadPreferences).enqueueManga(
+            Injekt.get<MangaDatabaseHandler>(),
+            selected,
+            isCurrent,
+            validateEdition,
+        ) { ids ->
+            addAllToQueue(downloads.filter { it.chapter.id in ids }, onlyNew = true)
+        }
+    }
+
+    private fun queueChaptersInternal(
+        manga: Manga,
+        chapters: List<Chapter>,
+        autoStart: Boolean,
+        isCurrent: () -> Boolean,
+        notificationProofs: Map<Long, NotificationDownloadProof>?,
+    ) {
+        if (chapters.isEmpty() || !isCurrent()) return
+        if (notificationProofs != null &&
+            chapters.any { chapter ->
+                notificationProofs[chapter.id]?.matches(
+                    Stack.MANGA,
+                    manga.id,
+                    manga.source,
+                    manga.url,
+                    chapter.id,
+                    chapter.url,
+                ) != true
             }
-            // Add chapters to queue from the start.
-            .sortedByDescending { it.sourceOrder }
-            // Filter out those already enqueued.
-            .filter { it.id !in queuedChapterIds }
-            // Create a download for each one.
-            .map { MangaDownload(source, manga, it) }
-            .toList()
+        ) {
+            return
+        }
 
-        if (chaptersToQueue.isNotEmpty()) {
-            addAllToQueue(chaptersToQueue)
+        val wasEmpty = queueState.value.isEmpty()
+        val chaptersToQueue = prepareChapters(manga, chapters, notificationProofs)
+
+        if (chaptersToQueue.isNotEmpty() && isCurrent()) {
+            if (!addAllToQueue(chaptersToQueue, onlyNew = true)) return
+
+            if (!isCurrent()) return
 
             // Start downloader if needed
             if (autoStart && wasEmpty) {
@@ -454,6 +527,33 @@ class MangaDownloader(
                 MangaDownloadJob.start(context, automatic = true)
             }
         }
+    }
+
+    private fun prepareChapters(
+        manga: Manga,
+        chapters: List<Chapter>,
+        notificationProofs: Map<Long, NotificationDownloadProof>?,
+    ): List<MangaDownload> {
+        val source = sourceManager.get(manga.source) as? HttpSource ?: return emptyList()
+        // Listing the manga directory once beats walking the tree per chapter, which costs a
+        // provider query per level on SAF storage.
+        val downloadedDirNames = provider.findMangaDir(manga.title, source)
+            ?.listFiles().orEmpty()
+            .mapNotNullTo(hashSetOf()) { it.name }
+        val queuedChapterIds = queueState.value.mapTo(hashSetOf()) { it.chapter.id }
+        return chapters.asSequence()
+            // Filter out those already downloaded.
+            .filter { chapter ->
+                provider.getValidChapterDirNames(chapter.name, chapter.scanlator)
+                    .none { it in downloadedDirNames }
+            }
+            // Add chapters to queue from the start.
+            .sortedByDescending { it.sourceOrder }
+            // Filter out those already enqueued.
+            .filter { it.id !in queuedChapterIds }
+            // Create a download for each one.
+            .map { MangaDownload(source, manga, it, notificationProofs?.getValue(it.id)) }
+            .toList()
     }
 
     /**
@@ -825,31 +925,46 @@ class MangaDownloader(
         }
     }
 
-    private fun addAllToQueue(downloads: List<MangaDownload>, preserveErrors: Boolean = false) {
-        _queueState.update {
-            downloads.forEach { download ->
-                download.waitingMessage.value = waitingMessage(download.source.id)
-                if (!preserveErrors || download.status != MangaDownload.State.ERROR) {
-                    download.status = MangaDownload.State.QUEUE
-                }
-            }
-            store.addAll(downloads)
-            it + downloads
+    private fun addAllToQueue(
+        downloads: List<MangaDownload>,
+        preserveErrors: Boolean = false,
+        onlyNew: Boolean = false,
+    ): Boolean = store.withQueueLock {
+        val queue = _queueState.value
+        val selected = if (onlyNew) {
+            val queued = queue.mapTo(hashSetOf()) { it.chapter.id }
+            if (downloads.any { it.catalogOrder != null }) queued.addAll(store.storedItemIds())
+            downloads.filter { queued.add(it.chapter.id) }
+        } else {
+            downloads
         }
+        if (selected.isEmpty()) return@withQueueLock false
+        selected.forEach { download ->
+            download.waitingMessage.value = waitingMessage(download.source.id)
+            if (!preserveErrors || download.status != MangaDownload.State.ERROR) {
+                download.status = MangaDownload.State.QUEUE
+            }
+        }
+        store.addAll(selected)
+        _queueState.value = queue + selected
+        true
     }
 
     private fun removeFromQueue(download: MangaDownload) {
-        _queueState.update {
+        store.withQueueLock {
+            val queue = _queueState.value
+            if (queue.none { it === download }) return@withQueueLock
             store.remove(download)
             if (download.status == MangaDownload.State.DOWNLOADING || download.status == MangaDownload.State.QUEUE) {
                 download.status = MangaDownload.State.NOT_DOWNLOADED
             }
-            it - download
+            _queueState.value = queue.filterNot { it === download }
         }
     }
 
-    private inline fun removeFromQueueIf(predicate: (MangaDownload) -> Boolean) {
-        _queueState.update { queue ->
+    private fun removeFromQueueIf(predicate: (MangaDownload) -> Boolean) {
+        store.withQueueLock {
+            val queue = _queueState.value
             val downloads = queue.filter { predicate(it) }
             store.removeAll(downloads)
             downloads.forEach { download ->
@@ -859,7 +974,7 @@ class MangaDownloader(
                     download.status = MangaDownload.State.NOT_DOWNLOADED
                 }
             }
-            queue - downloads
+            _queueState.value = queue - downloads.toSet()
         }
     }
 
@@ -873,8 +988,8 @@ class MangaDownloader(
     }
 
     private fun internalClearQueue() {
-        _queueState.update {
-            it.forEach { download ->
+        store.withQueueLock {
+            _queueState.value.forEach { download ->
                 if (download.status == MangaDownload.State.DOWNLOADING ||
                     download.status == MangaDownload.State.QUEUE
                 ) {
@@ -882,7 +997,7 @@ class MangaDownloader(
                 }
             }
             store.clear()
-            emptyList()
+            _queueState.value = emptyList()
         }
     }
 
@@ -896,8 +1011,13 @@ class MangaDownloader(
         }
 
         pause()
-        internalClearQueue()
-        addAllToQueue(downloads, preserveErrors = true)
+        store.withQueueLock {
+            val admitted = _queueState.value.filter { it.catalogOrder != null || it.notificationProof != null }
+                .associateBy { it.chapter.id }
+            val reordered = downloads.map { admitted[it.chapter.id] ?: it }.distinctBy { it.chapter.id }
+            internalClearQueue()
+            addAllToQueue(reordered, preserveErrors = true)
+        }
 
         if (wasRunning) {
             smartStore.edit { putBoolean("resume", true) }

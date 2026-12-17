@@ -1,8 +1,13 @@
 package eu.kanade.tachiyomi.data.download.anime
 
 import android.content.Context
+import aniyomi.domain.sync.causal.SecondaryContentIdentity
+import aniyomi.domain.sync.causal.Stack
+import eu.kanade.domain.sync.CategoryReferenceUse
+import eu.kanade.domain.sync.LocalCategoryReferences
 import eu.kanade.tachiyomi.animesource.AnimeSource
 import eu.kanade.tachiyomi.animesource.model.Video
+import eu.kanade.tachiyomi.data.download.NotificationDownloadProof
 import eu.kanade.tachiyomi.data.download.anime.model.AnimeDownload
 import eu.kanade.tachiyomi.util.size
 import kotlinx.coroutines.flow.Flow
@@ -25,6 +30,7 @@ import tachiyomi.domain.items.episode.model.Episode
 import tachiyomi.domain.source.anime.service.AnimeSourceManager
 import tachiyomi.domain.storage.service.StorageManager
 import tachiyomi.i18n.aniyomi.AYMR
+import tachiyomi.mi.data.AnimeDatabase
 import tachiyomi.source.local.entries.anime.LocalAnimeSource
 import tachiyomi.source.local.io.ArchiveAnime
 import tachiyomi.source.local.io.anime.LocalAnimeSourceFileSystem
@@ -141,6 +147,20 @@ class AnimeDownloadManager(
         downloader.updateQueue(downloads)
     }
 
+    suspend fun downloadNewEpisodes(
+        anime: Anime,
+        episodes: List<Episode>,
+        observed: List<SecondaryContentIdentity>,
+        isCurrent: () -> Boolean,
+        validateEdition: AnimeDatabase.() -> Unit = {},
+    ): Boolean = downloader.queueNewEpisodes(
+        anime,
+        getEpisodesToDownload(episodes),
+        observed,
+        isCurrent,
+        validateEdition,
+    )
+
     /**
      * Tells the downloader to enqueue the given list of episodes.
      *
@@ -155,9 +175,23 @@ class AnimeDownloadManager(
         autoStart: Boolean = true,
         alt: Boolean = false,
         video: Video? = null,
+        isCurrent: () -> Boolean = { true },
     ) {
         val filteredEpisodes = getEpisodesToDownload(episodes)
-        downloader.queueEpisodes(anime, filteredEpisodes, autoStart, alt, video)
+        downloader.queueEpisodes(anime, filteredEpisodes, autoStart, alt, video, isCurrent)
+    }
+
+    fun downloadEpisodes(
+        anime: Anime,
+        episodes: List<Episode>,
+        autoStart: Boolean = true,
+        alt: Boolean = false,
+        video: Video? = null,
+        isCurrent: () -> Boolean,
+        notificationProofs: Map<Long, NotificationDownloadProof>,
+    ) {
+        val filteredEpisodes = getEpisodesToDownload(episodes)
+        downloader.queueEpisodes(anime, filteredEpisodes, autoStart, alt, video, isCurrent, notificationProofs)
     }
 
     /**
@@ -285,25 +319,56 @@ class AnimeDownloadManager(
      * @param source the source of the episodes.
      */
     fun deleteEpisodes(episodes: List<Episode>, anime: Anime, source: AnimeSource) {
-        launchIO {
-            val filteredEpisodes = getEpisodesToDelete(episodes, anime)
-            if (filteredEpisodes.isEmpty()) {
-                return@launchIO
-            }
+        deleteEpisodes(episodes, anime, source, isCurrent = { true })
+    }
 
-            removeFromDownloadQueue(filteredEpisodes)
-            val (animeDir, episodeDirs) = provider.findEpisodeDirs(
-                filteredEpisodes,
+    fun deleteEpisodes(
+        episodes: List<Episode>,
+        anime: Anime,
+        source: AnimeSource,
+        isCurrent: () -> Boolean,
+    ) {
+        deleteEpisodes(episodes, anime, source, isCurrent, validate = { isCurrent() })
+    }
+
+    fun deleteEpisodes(
+        episodes: List<Episode>,
+        anime: Anime,
+        source: AnimeSource,
+        isCurrent: () -> Boolean,
+        validate: suspend () -> Boolean,
+    ) = launchIO {
+        if (!validate()) return@launchIO
+        if (!LocalCategoryReferences.refresh(Stack.ANIME)) return@launchIO
+        val references = CategoryReferenceUse.capture(Stack.ANIME) ?: return@launchIO
+        val filteredEpisodes = getEpisodesToDelete(episodes, anime, references)
+        if (filteredEpisodes.isEmpty()) {
+            return@launchIO
+        }
+
+        if (!references.isCurrent() || !validate()) return@launchIO
+        removeFromDownloadQueue(filteredEpisodes)
+        val (animeDir, episodeDirs) = provider.findEpisodeDirs(
+            filteredEpisodes,
+            anime,
+            source,
+        )
+        episodeDirs.forEach {
+            if (!references.isCurrent() || !validate()) return@launchIO
+            it.delete()
+        }
+        if (!references.isCurrent() || !validate()) return@launchIO
+        cache.removeEpisodes(filteredEpisodes, anime)
+
+        // Delete anime directory if empty
+        if (animeDir?.listFiles()?.isEmpty() == true) {
+            deleteAnime(
                 anime,
                 source,
-            )
-            episodeDirs.forEach { it.delete() }
-            cache.removeEpisodes(filteredEpisodes, anime)
-
-            // Delete anime directory if empty
-            if (animeDir?.listFiles()?.isEmpty() == true) {
-                deleteAnime(anime, source, removeQueued = false)
-            }
+                removeQueued = false,
+                isCurrent = { references.isCurrent() && isCurrent() },
+                validate = { references.isCurrent() && validate() },
+            ).join()
         }
     }
 
@@ -314,19 +379,36 @@ class AnimeDownloadManager(
      * @param source the source of the anime.
      * @param removeQueued whether to also remove queued downloads.
      */
-    fun deleteAnime(anime: Anime, source: AnimeSource, removeQueued: Boolean = true) {
-        launchIO {
-            if (removeQueued) {
-                downloader.removeFromQueue(anime)
-            }
-            provider.findAnimeDir(anime.title, source)?.delete()
-            cache.removeAnime(anime)
-            // Delete source directory if empty
-            val sourceDir = provider.findSourceDir(source)
-            if (sourceDir?.listFiles()?.isEmpty() == true) {
-                sourceDir.delete()
-                cache.removeSource(source)
-            }
+    fun deleteAnime(
+        anime: Anime,
+        source: AnimeSource,
+        removeQueued: Boolean = true,
+        isCurrent: () -> Boolean = { true },
+    ) {
+        deleteAnime(anime, source, removeQueued, isCurrent, validate = { isCurrent() })
+    }
+
+    fun deleteAnime(
+        anime: Anime,
+        source: AnimeSource,
+        removeQueued: Boolean = true,
+        isCurrent: () -> Boolean,
+        validate: suspend () -> Boolean,
+    ) = launchIO {
+        if (!isCurrent() || !validate()) return@launchIO
+        if (removeQueued) {
+            downloader.removeFromQueue(anime)
+        }
+        val directory = provider.findAnimeDir(anime.title, source)
+        if (!isCurrent() || !validate()) return@launchIO
+        directory?.delete()
+        cache.removeAnime(anime)
+        // Delete source directory if empty
+        val sourceDir = provider.findSourceDir(source)
+        if (sourceDir?.listFiles()?.isEmpty() == true) {
+            if (!isCurrent() || !validate()) return@launchIO
+            sourceDir.delete()
+            cache.removeSource(source)
         }
     }
 
@@ -354,17 +436,25 @@ class AnimeDownloadManager(
      * @param anime the anime of the episodes.
      */
     suspend fun enqueueEpisodesToDelete(episodes: List<Episode>, anime: Anime) {
-        pendingDeleter.addEpisodes(getEpisodesToDelete(episodes, anime), anime)
+        if (!LocalCategoryReferences.refresh(Stack.ANIME)) return
+        val references = CategoryReferenceUse.capture(Stack.ANIME) ?: return
+        val filtered = getEpisodesToDelete(episodes, anime, references)
+        if (references.isCurrent() && filtered.isNotEmpty()) pendingDeleter.addEpisodes(filtered, anime)
     }
 
     /**
      * Triggers the execution of the deletion of pending episodes.
      */
     fun deletePendingEpisodes() {
-        val pendingEpisodes = pendingDeleter.getPendingEpisodes()
-        for ((anime, episodes) in pendingEpisodes) {
-            val source = sourceManager.get(anime.source) ?: continue
-            deleteEpisodes(episodes, anime, source)
+        launchIO {
+            if (!LocalCategoryReferences.refresh(Stack.ANIME)) return@launchIO
+            val references = CategoryReferenceUse.capture(Stack.ANIME) ?: return@launchIO
+            val pendingEpisodes = pendingDeleter.getPendingEpisodes()
+            for ((anime, episodes) in pendingEpisodes) {
+                if (!references.isCurrent()) return@launchIO
+                val source = sourceManager.get(anime.source) ?: continue
+                deleteEpisodes(episodes, anime, source)
+            }
         }
     }
 
@@ -423,7 +513,12 @@ class AnimeDownloadManager(
         }
     }
 
-    private suspend fun getEpisodesToDelete(episodes: List<Episode>, anime: Anime): List<Episode> {
+    private suspend fun getEpisodesToDelete(
+        episodes: List<Episode>,
+        anime: Anime,
+        references: CategoryReferenceUse,
+    ): List<Episode> {
+        if (!references.isCurrent()) return emptyList()
         // Retrieve the categories that are set to exclude from being deleted on read
         val categoriesToExclude =
             downloadPreferences.removeExcludeAnimeCategories().get().map(String::toLong)
@@ -437,11 +532,12 @@ class AnimeDownloadManager(
             episodes
         }
 
-        return if (!downloadPreferences.removeBookmarkedChapters().get()) {
+        val eligible = if (!downloadPreferences.removeBookmarkedChapters().get()) {
             filteredCategoryAnime.filterNot { it.bookmark }
         } else {
             filteredCategoryAnime
         }
+        return eligible.takeIf { references.isCurrent() }.orEmpty()
     }
 
     private fun getEpisodesToDownload(episodes: List<Episode>): List<Episode> {
