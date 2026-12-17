@@ -9,6 +9,7 @@ For more information on baseline profiles, read [this document](https://develope
 The target app is `xyz.b1ack0u7.aniyomi.mi.benchmark`. Its `benchmark` variant is
 profileable, non-debuggable, signed with the debug key, and inherits release shrinking.
 Use a connected AOSP Android Emulator (API 33+) and complete initial app setup first.
+Device sessions follow the [Android testing workflow](../AGENTS.md#pruebas-en-android).
 Set the app language to English and use the default navigation layout, with History
 inside More. The profile journey visits Anime, Manga, Updates, More, History and Settings.
 

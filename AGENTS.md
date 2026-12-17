@@ -8,7 +8,7 @@ Aniyomi — an Android manga reader **and** anime player, forked from Mihon (for
 
 This checkout is a customized fork: `app/build.gradle.kts` uses application ID `xyz.b1ack0u7.aniyomi.mi`, `AppUpdateChecker.kt` targets `GITHUB_REPO` (`b1ack0u7/aniyomi`, or `b1ack0u7/aniyomi-preview` for preview builds), and releases use three-component semver (`major.minor.patch`) instead of upstream's four-part version. Preserve the fork's identity and behavior when adapting upstream changes.
 
-Repository documentation under `docs/` is split by purpose: `docs/audits/` holds technical audits, `docs/todos/` holds pending plans/checklists, and `docs/sync-v1-contract.md` is an unimplemented design draft — do not treat audits or drafts as implemented behavior.
+Repository documentation under `docs/` is split by purpose: `docs/audits/` holds technical audits, `docs/todos/` holds pending plans/checklists, and `docs/sync-v3-client.md` documents the Android Latte Sync v3 client integration (with test matrices in `docs/sync-test-matrix.md` and `docs/sync-matrix-workflow-experiment.md`) — do not treat audits or todos as implemented behavior.
 
 ## Working in this repository
 
@@ -52,14 +52,49 @@ Use the checked-in Gradle wrapper (currently 8.13). The daemon toolchain is pinn
 ./gradlew :domain:testDebugUnitTest --tests "tachiyomi.domain.library.model.LibraryFlagsTest"
 ```
 
-Tests run on the JUnit 5 platform (`junit-jupiter` + `kotest-assertions` + `mockk`). Unit tests live in `app/src/test`, `data/src/test`, `domain/src/test`, and `core/common/src/test` (plus Python script tests in `scripts/tests/`). Start with the affected module or test class; use `spotlessCheck` and `testReleaseUnitTest` for cross-module changes or before release validation. Reader/player behavior needs device or emulator checks when unit tests cannot cover it.
+Tests run on the JUnit 5 platform (`junit-jupiter` + `kotest-assertions` + `mockk`). Unit tests live in `app/src/test`, `data/src/test`, `domain/src/test`, and `core/common/src/test` (plus Python script tests in `scripts/tests/`). Start with the affected module or test class; use `spotlessCheck` and `testReleaseUnitTest` for changes that cross modules or before release validation. Reader/player behavior needs device or emulator checks when unit tests cannot cover it.
+
+After tests or validation that compile Kotlin or invoke Gradle, clean up the build processes when the validation session ends, including after failures or cancellations. Run `./gradlew --stop` with the same Gradle user home used for the builds, then check for remaining Kotlin compiler daemons or test workers started by the session and terminate only those that are idle or orphaned. Coordinate cleanup with any other active builds sharing those daemons; do not interrupt them or use broad commands such as `pkill java`. Verify that no unused build processes from the session remain and report any cleanup that could not be completed.
 
 - **CI & Release:** `.github/workflows/ci.yml` (`PR checks`) runs `spotlessCheck`, `testReleaseUnitTest`, and APK alignment checker regression tests on the PR merge result for every PR targeting `dev` or `main` (and manual dispatches), including documentation changes. Branch pushes do not trigger CI. `.github/workflows/release.yml` runs on `v*` tags, repeats the checks, builds `assembleRelease -Penable-updater`, and signs/publishes APKs.
 - **Gradle properties:**
   - Presence flags (`=false` still counts as present — omit to disable): `-Pdisable-code-shrink` (skip R8/resource shrinking), `-Penable-updater`, `-Pinclude-dependency-info`.
-  - Boolean flags (default `false`): `-PenableComposeCompilerReports=true`, `-PenableComposeCompilerMetrics=true`, `-PwarningsAsErrors=true`.
-- **Build types & packaging:** `debug` (`.dev`), `release`, `preview` (release + debug signing, `.debug`), and `benchmark` (profileable, non-debuggable, debug-signed, `.benchmark`, release fallbacks). There are **no product flavors**. Release signing uses `scripts/local/keys/signing.properties` when present; otherwise local release APKs are unsigned. ABI splits produce `armeabi-v7a`, `arm64-v8a`, `x86`, `x86_64`, and universal APKs. `:macrobenchmark` enables only `benchmark` (see `macrobenchmark/README.md`).
-- **16 KB alignment check:** `./scripts/check-16kb-alignment.sh <apk>` checks 64-bit ELF segment alignment, ZIP compression, and ZIP data offsets (requires Bash, Python 3.8+, `readelf`/`llvm-readelf`). Regression tests: `python3 -B -m unittest discover -s scripts/tests -p 'test_check_16kb_alignment.py' -v`. See `docs/audits/16kb-page-size.md` for recorded dependency blockers and recheck the APK after native dependency changes.
+  - Boolean flags (default `false`): `-PenableComposeCompilerReports=true`, `-PenableComposeCompilerMetrics=true`, `-PwarningsAsErrors=true`, `-PunsignedRelease=true` (skip `scripts/local/keys/signing.properties`).
+  - Sync config: `-PlibrarySyncV3Config=<path>` (defaults to `scripts/local/latte-sync.json` when present; pass empty `-PlibrarySyncV3Config=` to disable v3 explicitly; legacy Sync flags are rejected).
+- **Build types & packaging:** `debug` (`.dev`), `release`, `preview` (release + debug signing, `.debug`), and `benchmark` (profileable, non-debuggable, debug-signed, `.benchmark`, release fallbacks). There are **no product flavors**. Release signing uses `scripts/local/keys/signing.properties` when present (unless `-PunsignedRelease=true`); otherwise local release APKs are unsigned. ABI splits produce `armeabi-v7a`, `arm64-v8a`, `x86`, `x86_64`, and universal APKs. `:macrobenchmark` enables only `benchmark` (see `macrobenchmark/README.md`).
+- **16 KB alignment check:** `./scripts/check-16kb-alignment.sh <apk>` checks 64-bit ELF segment alignment, ZIP compression, and ZIP data offsets (requires Bash, Python 3.8+, `readelf`/`llvm-readelf`). Regression tests: `python3 -B -m unittest discover -s scripts/tests -p 'test_check_16kb_alignment.py' -v`. See `docs/audits/16kb-page-size.md` for recorded dependency blockers and recheck the actual APK after native dependency changes.
+
+## Pruebas en Android
+
+Este flujo se aplica a anime y manga, en dispositivo físico o emulador. No requiere un
+snapshot ni un entorno con nombre específico. La integración de sync está en
+[docs/sync-v3-client.md](docs/sync-v3-client.md); el comportamiento y las operaciones del
+servicio se documentan en Latte-backend, enlazado desde esa guía. Los backups `.tachibk`
+y los snapshots del protocolo de sync tienen sus propios contratos.
+Los cambios exclusivamente documentales se verifican con diff y referencias, sin build ni sesión Android.
+
+Usar un subagente especializado en Android cuando haga falta validar el emulador. El coordinador
+centraliza Gradle para evitar builds concurrentes. Distinguir pruebas JVM/SQLite, gestos de UI,
+instrumentación y comprobaciones nativas/filesystem; no transferir cobertura de un APK anterior
+sin revisar los cambios afectados.
+
+1. Comprobar los dispositivos con `adb devices -l` y elegir el serial explícitamente con
+   `adb -s <serial>`. Registrar modelo, versión Android/API y ABI; verificar tamaño de página
+   cuando la prueba incluya compatibilidad nativa. Si no hay dispositivo disponible, continuar
+   con las comprobaciones independientes e informar qué validación Android queda pendiente.
+2. Usar el APK exacto y fixtures controlados. Registrar variante, package ID, SHA-256
+   (`sha256sum <apk>`) y recorridos de cada binario; comprobar el paquete instalado y las
+   precondiciones de app/cuenta/biblioteca antes de ejecutar los casos.
+3. Probar anime y manga por separado cuando corresponda. Para lector/reproductor cubrir
+   navegación, reproducción/lectura, cambios de orientación y lifecycle afectados. La
+   instrumentación o loopback no acreditan por sí solos Cognito, S3 ni sync entre dispositivos.
+4. Tras reinstalar, reiniciar o reconectar el dispositivo, volver a comprobar APK y fixtures.
+   Descartar PID, handles de depuración y estado RAM anteriores. Distinguir un crash de app
+   de una caída del emulador; no atribuir cobertura a casos interrumpidos. Detener o recrear
+   la app está permitido para pruebas de lifecycle.
+5. Exportar al host logs, capturas, resultados SQL/nativos y hashes necesarios. Informar los
+   casos aprobados, fallidos u omitidos y sus límites. Los inventarios y exportaciones de
+   evidencia no son un procedimiento de recuperación del dispositivo.
 
 ## Parallel anime and manga stacks
 
@@ -77,7 +112,7 @@ This is the defining fact of the codebase. Aniyomi carries Mihon's entire manga 
 
 Packages mirror this with `.../manga/` and `.../anime/` subpackages throughout `domain`, `data`, and `app/ui`. When touching either side, look for its counterpart and assess whether the same defect or behavior applies. Reader, player, and media-specific logic can intentionally differ; do not force symmetry where it does not fit.
 
-Genuinely shared domain logic lives in shared packages such as `tachiyomi.domain.category.model`, `tachiyomi.domain.library.{model,service}`, `tachiyomi.domain.download.service`, `tachiyomi.domain.storage`, `tachiyomi.domain.release`, and `mihon.domain.extensionrepo.{model,service}`.
+Genuinely shared domain logic lives in shared packages such as `tachiyomi.domain.category.model`, `tachiyomi.domain.library.{model,service}`, `tachiyomi.domain.download.service`, `tachiyomi.domain.storage`, `tachiyomi.domain.release`, `mihon.domain.extensionstore.{model,service}`, and `aniyomi.domain.sync.*`.
 
 ## Module layout
 

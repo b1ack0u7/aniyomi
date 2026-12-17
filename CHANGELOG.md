@@ -12,6 +12,149 @@ The format is a modified version of [Keep a Changelog](https://keepachangelog.co
 
 ## Unreleased
 
+### Added
+
+- Share trusted anime and manga extension APKs through Sync and install or update them from Browse without creating a cloud backup.
+- Reorganize Backup and Sync with reusable navigation, per-library summary/review/progress tabs, reviewed account actions and separate local/cloud backup flows.
+- Show anime and manga Latte Sync upload and download percentages from committed changes, with separate backup preparation and verification phases.
+- Add an opt-in production Latte Sync v3 transport for anime and manga, with resumable cloud backups and explicit retained-library review after server recovery.
+- Show separate Anime and Manga sync phases, verified transfer progress, saved publication counts and recent activity.
+- Review portable backup contents and components before importing, without requiring a sync account, and reopen local import progress and results from Backups.
+- Negotiate large-library sync and recover signed compressed checkpoints for manga and anime, with resumable publication between bounded passes.
+- Restore and sync from one screen in the opt-in Sync app. Empty libraries can recover directly from the account, and devices with local data keep the incorporation review.
+- Restore reviewed manga and anime backups in the background with progress notifications, preserving settings changed while restoration is running, including changes back to the original value.
+- Process imported categories and history through title-scoped Sync batches, reuse validated events, and acknowledge committed delivery echoes without replaying the library.
+- Add an isolated debug build for measuring the original on-device file restore for manga and anime.
+- Add opt-in timing for reviewed file restore, including local SQLite writes, Sync replay and background publication.
+- Finish reviewed manga and anime restores on the device while Sync and authorized cloud backup updates continue in the background.
+- Sign in with Cognito in the isolated Sync test app and manage up to four active devices for anime and manga. Reconnecting a device preserves its pending changes and sync progress.
+- Sync public app settings, saved filters, and anime and manga extension repositories automatically in the opt-in fixture, with review for conflicting changes.
+- In the opt-in Sync test app, create and review cloud backup copies for anime and manga, and download eligible copies as portable `.tachibk` files.
+- Review required extensions after incorporating an anime or manga library, and open extension actions from titles with missing sources.
+- Add opt-in Sync integration for the normal manga and anime libraries in a dedicated debug test app, with separate progress and an incorporation review before publication
+- Save anime season presentation defaults and review which favorites receive those display settings, with incognito and stale-selection protection
+- Add reviewed manga and anime migration with explicit chapter/episode correspondences, guarded local tracker-association transfer, and recoverable per-database confirmation
+- Review incoming tracker progress for supported account contexts, with stale-account and identity checks and no tracker echo or reading activity; keep association/import from MyAnimeList, AniList, Kitsu, Shikimori, Bangumi and Simkl gated until their account context is complete
+- Add guarded favorite and category choices from manga and anime source results, with temporary incognito changes and protection against replaced results and stale dialogs
+- Bind manga and anime update-notification read/seen, download and opening actions to their original public selection, with single-use buttons, guarded effects and explicit expiration after process loss; new public notification downloads retain their identity across queue restoration, and synchronization remains disabled by default
+- Add guarded favorite and category choices from manga and anime history, with temporary incognito changes, observed identity checks and cover caching based on public state; synchronization remains disabled by default
+- Keep manual library and update-list changes temporary in global or source incognito for manga and anime, with RAM-only detail/reader/player continuity, stale-selection protection and explicit file-action gates
+- Add controlled per-library sync snapshot preparation, review and local recovery, preserving pending changes and history deletion barriers; synchronization remains disabled by default
+- Add manga and anime local category settings review and deletion/association previews, with pending-review notices after incorporation, import and restore; manual category updates verify the observed category and expire after process or context changes, while synchronization remains disabled by default
+- Add guarded manga and anime history deletion with causal privacy barriers, offline pending operations and recoverable independent local deletion across both libraries; synchronization remains disabled by default
+- Add controlled current and legacy backup import previews for manga and anime, with resumable per-library decisions and explicit recovery of original history dates; synchronization remains disabled by default
+- Add existing-library previews and resumable local incorporation for controlled manga and anime synchronization, preserving discrepancies and entries without extensions; synchronization remains disabled by default
+- Add explicit conflict decisions, category association previews, public and temporary private progress cycles, and explicit separation of cyclic anime season links; controlled synchronization remains disabled by default
+- Add explicit anime season organization with parent, descriptive number and manual order decisions
+- Protect shared category dialogs and title category choices from stale bindings and incomplete organization contexts
+- Keep category organization and season presentation changes temporary in incognito, and connect category dialogs to controlled collection contexts without enabling synchronization
+
+### Changed
+
+- Separate backup restore sources from Sync recovery and remove the duplicate cloud restore entry.
+- Add manual local and cloud backups to automatic backup settings, restarting only the matching interval after successful creation.
+- Offer separate local backup import and Sync recovery paths during onboarding, keeping setup open until recovery succeeds or is explicitly skipped.
+- Remove the legacy Sync pilot and HTTP v1/v2 debug flows, and use reviewed restore for local backups.
+- Configure normal app and local release builds to use the Latte backend at latte.aetherst.com.
+- Separate dated cloud backups from the current synchronized library and keep Sync recovery in the restore source chooser.
+- Add a device-specific cloud backup interval, retain cloud backup lists while refreshing, and remove the duplicate schedule link from cloud restore.
+- Default backup import to include sensitive settings and extensions, with entries outside the library excluded.
+- Separate synchronization, library summaries, decisions, settings and backups, with compact title reviews and technical details on demand.
+- Clarify browser sign-in, device linking and sync activation, and show linked devices and expiring sessions in the Sync account screen.
+- Manage anime, manga, and synced settings from one Sync screen. Review pending libraries together and apply settings conflict choices in a batch.
+- Find anime and manga backups, restore, and advanced recovery under Settings → Data and storage → Backup and sync. Review additions and differences before restoring a backup file.
+
+### Improved
+
+- Upload cloud backup blocks and publish components in bounded batches, persist incremental checkpoints and resume uncertain commits without overwriting conflicts.
+- Reduce cloud backup database round trips and skip serialization of unselected content while preserving existing backup formats.
+- Share reviewed source migrations between devices with durable confirmations and preserve pending offline progress across source changes.
+- Keep manga and anime catalogues local and synchronize personal state on demand, preserving explicit unread and reset decisions.
+- Preserve progress for retired catalogue items and reviewed source migrations, with local conflict and position review.
+- Keep reading and playback usable offline with Sync enabled, and preserve absent catalogue state in backups.
+- Show local manga, anime and category data before preparing Sync observations, and back off transient Sync failures.
+- Open manga and anime details with batched Sync reads and shared observations, avoiding repeated library replay.
+- Complete missing Spanish translations across the app and select all backup import sections by default, while excluding entries outside the library.
+- Separate backup content selection from review, group manga and anime differences before additions, and clarify import decisions and season dependencies. Keep review guidance in a help tooltip.
+- Reduce repeated preparation and publication work for manga and anime Sync while preserving reviewed decisions and durable confirmations.
+- Apply imported manga and anime continuation progress through the guarded title projection path during Sync.
+- Reuse incorporation plans and update job progress without rewriting unchanged plans during Sync preparation.
+- Recover content sessions and check command retries with scoped queries, and avoid a duplicate local Sync reduction.
+- Reuse incorporation preview state and batch title eligibility checks for manga and anime Sync.
+- Keep sparse Sync projection indexes limited to rows with identities, leaving more SQLite space available for reuse.
+- Confirm synchronized manga and anime changes with bounded metadata queries and reuse decoded wire operations.
+- Prepare manga and anime library identities in batches and reuse them when badges or downloads change.
+- Check updated libraries without empty Sync deliveries when the Latte server supports delivery status.
+- Allow signing in again directly from the Sync account screen and manually retrying saved connections after temporary failures.
+- Open synchronized manga and anime libraries using persisted title projections instead of replaying the full Sync history.
+- Apply ordinary cloud library changes by affected title instead of replaying the full catalog for every page, for both manga and anime.
+- Align cloud backup loading indicators with the available width and settings margins, including automatic backups and creation/review flows; restore control insets, label alignment, wrapping and scrolling across Sync, backup import/review, creation and recovery.
+- Keep reader and player preferences local to each device while retaining them in manual backups.
+- Reconnect saved Sync accounts automatically after temporary connection failures and preserve credentials on permission errors.
+- Match Backup and Sync navigation, account, devices, preferences and backup options to standard settings lists; reserve cards for anime/manga status, operations, issues and pending reviews, with one shared connection notice.
+- Upload pending anime and manga changes before receiving their confirmations, count uploaded titles, and keep sync progress stable between batches.
+- Receive manga and anime Sync event pages and fresh imported history in batches, while keeping privacy controls ordered.
+- Recover large manga and anime libraries without rebuilding the full catalog after each chapter or episode binding.
+- Reduce Sync replay during reviewed manga and anime backup restores by writing compatible changes in one batch.
+- Choose whether to restore titles outside the library, and jump back to the start of any expanded backup review section.
+- Restore reviewed anime and manga backups with fewer Sync rebuilds by grouping changes for each title.
+- Restore the anime and manga libraries in parallel, show their progress independently, and apply settings after both libraries finish.
+- Group anime and manga backup reviews into collapsible sections, jump to the next unresolved decision, and show restore progress and results separately from cloud publication.
+- Clarify sync confirmations and separate instructions, affected data, and actions for history deletion, progress cycles, season organization, backup import, migration, and incoming tracking
+- Improve spacing and controls in sync category and anime season dialogs, and add the missing Spanish sync translations
+- Reduce repeated identity hashing, event decoding and wire validation allocations during controlled local library incorporation and backup import, preserving existing previews, privacy barriers and resumable decisions
+
+### Fixed
+
+- Keep the video player responsive when returning from the background before its video surface is ready.
+- Preserve public Sync progress-review selections across rotation while recapturing current decision authority.
+- Resume the observed Sync continuation from anime and manga details, including saved positions on completed chapters and episodes.
+- Preserve anime and manga timestamps when Sync reapplies unchanged favorites, progress and bookmarks.
+- Sequence continuation resets within chapter and episode selections without covering unseen remote progress.
+- Keep sparse synchronized progress in backup review revalidation so unchanged entries can restore their catalogue.
+- Persist initialized metadata for newly restored anime and manga to avoid unnecessary source refreshes.
+- Keep automatic local backup schedules per device when sharing settings through Sync.
+- Refresh anime and manga category actions when Sync finishes preparing their observation.
+- Keep selected chapter and episode actions available across their own local catalogue refresh.
+- Keep large-library privacy replays indexed after activity redaction while preserving erased-session checks.
+- Publish pending history-clear barriers before retrying their dependent anime and manga redaction controls.
+- Allow progress decisions after title preparation while expiring captured decisions that lose their context.
+- Keep Sync network state current across startup and default-network changes, and distinguish connection waits.
+- Materialize newly received anime and manga after an empty library was approved without republishing local data.
+- Keep independent settings syncing when category references are ambiguous, preserving those references for review.
+- Read large anime and manga backup import plans in bounded chunks so pending work can reopen and resume on Android.
+- Install the exact shared anime or manga extension APK when its repository offers the same version with different bytes.
+- Distinguish installed extensions, pending trust and installer outcomes when restoring backups, and finish onboarding after the library is restored despite extension issues.
+- Revalidate synchronized settings independently of unrelated library changes and retain pending reviews during concurrent updates.
+- Match conflict choices to the app dialog layout with accessible touch targets and scrolling for long values.
+- Bind manga and anime detail actions to the displayed causal observation so received bookmarks and completion can be reversed without absorbing unseen changes.
+- Keep biometric lock, lock timeout, screen protection and notification privacy local during automatic Sync.
+- Require the app lock when opening the Sync account screen and preserve its screenshot protection.
+- Retry manga and anime library loads when catalog rows disappear during preparation, preserving selection and incognito checks.
+- Renew authorized activation permits while committing large manga and anime checkpoints, preserving session and privacy checks.
+- Resume automatic recovery of empty manga and anime libraries after a session refresh, preserving completed steps and history deletion barriers.
+- Resume large manga and anime library incorporations from the saved step when the job plan exceeds Android's cursor window.
+- Keep unknown chapter and episode numbers distinct from number zero in cloud restore, and preserve manga and anime category assignments when categories share a sort position.
+- Allow valid Sync publication responses longer than the default network read timeout.
+- Preserve hidden local manga history and reading durations when restoring a backup with Sync active.
+- Save library incorporation progress after each step and avoid redundant database work during manga and anime Sync.
+- Keep internal device timestamps out of automatic shared settings to avoid unnecessary conflicts between devices.
+- Use the latest seek target in Player and save progress only after playback reports its position.
+- Keep the app responsive when Player closes while media I/O is stalled.
+- Avoid publishing duplicate category presence and order decisions when incorporating categories already projected by Sync in manga and anime.
+- Let a new manga or anime Sync writer check whether the server committed a previous writer's pending changes before allowing publication.
+- Keep sync migration actions visible, distinguish backup import from library incorporation, and expose checkbox state to accessibility services.
+- Prevent delayed manga and anime updates from writing to replaced entries or arming actions for them. Confirm new automatic downloads against the original entries and current eligibility before saving the queue.
+- Preserve incorporated chapter and episode history during catalog refreshes when the sync provider is unavailable
+- Retain anime video loads that finish resolving during HOME so playback can start when returning to the Player
+- Apply the private native playback profile to global and per-source incognito before loading media, and reject stale playback initialization without changing public source configuration
+- Preserve manga and anime local category references after deletion until explicit review, keeping unrelated categories and the other library intact
+- Use current bookmark state when applying configured download removal after manual read or seen actions
+- Queue the correct episode for configured download removal after saving progress returned by an external player
+- Preserve personal marks and reading or playback position when source metadata refreshes complete concurrently
+- Protect manga and anime list actions and secondary menus during private browsing; require reopening stale views and keep pending sync/import actions behind an explicit gate
+- Keep reader/player session progress and connected title-detail content actions temporary in incognito mode, including configured trackers and external-player returns
+
 ## [v0.24.0] - 2026-12-16
 ### Added
 

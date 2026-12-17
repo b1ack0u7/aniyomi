@@ -41,7 +41,7 @@ Discover and watch anime, cartoons, series, and more – easier than ever on you
 
 ## Contributing
 
-[Code of conduct](./CODE_OF_CONDUCT.md) · [Contributing guide](./CONTRIBUTING.md)
+[Code of conduct](./CODE_OF_CONDUCT.md) · [Contributing guide](./CONTRIBUTING.md) · [Latte Sync integration](./docs/sync-v3-client.md)
 
 Pull requests are welcome. For major changes, please open an issue first to discuss what you would like to change.
 

@@ -93,14 +93,18 @@ keyPassword=…
 `storeFile` is relative to the repository root. When that file exists, `app/build.gradle.kts`
 signs the `release` build type with it; when it does not — CI — the build keeps producing
 `-unsigned.apk` for the workflow's *Sign APK* step, so nothing about the tag flow changes.
+For offline validation with the release key in separate custody, pass
+`-PunsignedRelease=true` to assemble unsigned APKs without loading local signing properties.
 
-Then run the **Build local release** run configuration in Android Studio — it lives in
-`.idea/runConfigurations/Build_local_release.xml`, which is gitignored like the rest of
-`.idea`, so a fresh clone needs it recreated (Gradle task `:app:assembleRelease`, script
-parameters `-Penable-updater`). The portable equivalent:
+Run **Build local release** in Rider or Android Studio. The shared configuration is
+`.idea/runConfigurations/Build_local_release.xml`: it builds `:app:assembleRelease`
+with the updater and the fork's public Latte configuration, then opens the APK folder.
+The normal **app** Android configuration uses the same backend with the selected variant.
+See [Android Sync configuration](../../docs/sync-v3-client.md#rider-y-configuración-del-apk).
+The portable release equivalent is:
 
 ```sh
-./gradlew :app:assembleRelease -Penable-updater
+./gradlew :app:assembleRelease -Penable-updater -PlibrarySyncV3Config=scripts/local/latte-sync.json
 ```
 
 The five signed APKs land in `app/build/outputs/apk/release/` as `app-<abi>-release.apk`
