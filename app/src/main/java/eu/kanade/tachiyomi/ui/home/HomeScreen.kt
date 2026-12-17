@@ -25,6 +25,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -38,6 +39,7 @@ import eu.kanade.domain.source.service.SourcePreferences
 import eu.kanade.domain.ui.UiPreferences
 import eu.kanade.presentation.util.Screen
 import eu.kanade.presentation.util.isTabletUi
+import eu.kanade.tachiyomi.extension.sync.ExtensionUpdatesRegistry
 import eu.kanade.tachiyomi.ui.browse.BrowseTab
 import eu.kanade.tachiyomi.ui.download.DownloadsTab
 import eu.kanade.tachiyomi.ui.entries.anime.AnimeScreen
@@ -76,7 +78,6 @@ object HomeScreen : Screen() {
 
     private val uiPreferences: UiPreferences by injectLazy()
     private val defaultTab = uiPreferences.startScreen().get().tab
-    private val moreTab = uiPreferences.navStyle().get().moreTab
 
     @Composable
     override fun Content() {
@@ -143,22 +144,23 @@ object HomeScreen : Screen() {
             }
 
             val goToStartScreen = {
-                if (defaultTab != moreTab) {
+                if (defaultTab != navStyle.moreTab) {
                     tabNavigator.current = defaultTab
                 } else {
                     tabNavigator.current = AnimeLibraryTab
                 }
             }
+            val currentGoToStartScreen by rememberUpdatedState(goToStartScreen)
             BackHandler(
-                enabled = (tabNavigator.current == moreTab || tabNavigator.current != defaultTab) &&
-                    (tabNavigator.current != AnimeLibraryTab || defaultTab != moreTab),
+                enabled = (tabNavigator.current == navStyle.moreTab || tabNavigator.current != defaultTab) &&
+                    (tabNavigator.current != AnimeLibraryTab || defaultTab != navStyle.moreTab),
                 onBack = goToStartScreen,
             )
 
             LaunchedEffect(Unit) {
                 launch {
                     librarySearchEvent.receiveAsFlow().collectLatest {
-                        goToStartScreen()
+                        currentGoToStartScreen()
                         when (defaultTab) {
                             AnimeLibraryTab -> AnimeLibraryTab.search(it)
                             MangaLibraryTab -> MangaLibraryTab.search(it)
@@ -287,12 +289,20 @@ object HomeScreen : Screen() {
                     }
                     BrowseTab::class.isInstance(tab) -> {
                         val count by produceState(initialValue = 0) {
-                            val pref = Injekt.get<SourcePreferences>()
+                            val sourcePreferences = Injekt.get<SourcePreferences>()
                             combine(
-                                pref.mangaExtensionUpdatesCount().changes(),
-                                pref.animeExtensionUpdatesCount().changes(),
-                            ) { extCount, animeExtCount -> extCount + animeExtCount }
-                                .collectLatest { value = it }
+                                ExtensionUpdatesRegistry.packages,
+                                ExtensionUpdatesRegistry.scannedStacks,
+                                sourcePreferences.animeExtensionUpdatesCount().changes(),
+                                sourcePreferences.mangaExtensionUpdatesCount().changes(),
+                            ) { livePackages, scanned, persistedAnime, persistedManga ->
+                                ExtensionUpdatesRegistry.badgeCount(
+                                    livePackages = livePackages,
+                                    scanned = scanned,
+                                    persistedAnimeCount = persistedAnime,
+                                    persistedMangaCount = persistedManga,
+                                )
+                            }.collectLatest { value = it }
                         }
                         if (count > 0) {
                             Badge {

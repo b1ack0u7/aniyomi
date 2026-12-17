@@ -40,6 +40,7 @@ class ExtensionUpdateNotifier(
                 setContentIntent(NotificationReceiver.openAnimeExtensionsPendingActivity(context))
             }
             setAutoCancel(true)
+            setOnlyAlertOnce(true)
         }
     }
 
