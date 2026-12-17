@@ -1,12 +1,14 @@
 # AGENTS.md
 
-Repository-wide guidance for coding agents. Read `CONTRIBUTING.md` for contribution requirements and use the build files and source code to verify details that may change.
+Repository-wide guidance for coding agents. Use the build files and source code to verify details that may change.
 
 ## What this is
 
 Aniyomi — an Android manga reader **and** anime player, forked from Mihon (formerly Tachiyomi). Content comes from user-installed extension APKs, not from this repo. Kotlin + Jetpack Compose, min SDK 26, compile/target SDK 36, JDK 17.
 
-This checkout is a customized fork: `app/build.gradle.kts` currently uses application ID `xyz.b1ack0u7.aniyomi.mi`. Preserve the fork's identity and behavior when adapting upstream changes.
+This checkout is a customized fork: `app/build.gradle.kts` uses application ID `xyz.b1ack0u7.aniyomi.mi`, `AppUpdateChecker.kt` targets `GITHUB_REPO` (`b1ack0u7/aniyomi`, or `b1ack0u7/aniyomi-preview` for preview builds), and releases use three-component semver (`major.minor.patch`) instead of upstream's four-part version. Preserve the fork's identity and behavior when adapting upstream changes.
+
+Repository documentation under `docs/` is split by purpose: `docs/audits/` holds technical audits, `docs/todos/` holds pending plans/checklists, and `docs/sync-v1-contract.md` is an unimplemented design draft — do not treat audits or drafts as implemented behavior.
 
 ## Working in this repository
 
@@ -14,16 +16,27 @@ This checkout is a customized fork: `app/build.gradle.kts` currently uses applic
 - Keep changes focused on the requested behavior. Check the anime/manga counterpart and explain when only one side applies.
 - Match surrounding namespaces, dependency injection, and UI patterns; avoid unrelated refactors or comment cleanup.
 - Run checks appropriate to the change and report what ran, what failed, and any environment blockers. Documentation-only changes need diff and reference checks, not an Android build.
-- Leave changes unstaged and uncommitted unless the user requests commits. Use the commit helper only when commit creation is requested.
+- Leave changes unstaged and uncommitted, and do not push, open/merge PRs, or tag releases unless explicitly authorized. Use `scripts/commits/commiter.py` only when commit creation is requested.
 
 ## Branches, pull requests and releases
 
-- Start a task branch from updated `origin/dev`, using the `codex/` prefix. A fresh clone can use `git clone --branch dev git@github.com:b1ack0u7/aniyomi.git`; then create the task branch. Never work from `main` for ordinary changes.
-- Send task PRs to `dev`, describe anime/manga impact and validation, and wait for `PR checks` before merging. Keep `CHANGELOG.md` entries under `Unreleased` for user-visible changes. Leave commits/pushes/merges to the user unless authorized.
-- `main` is the release branch: only PRs from this repository's `dev` branch pass CI. Its active ruleset requires an up-to-date PR, successful GitHub Actions `PR checks`, and a merge commit; administrators cannot bypass it. No additional approving reviewer is required.
-- `dev` has PR validation but is not branch-protected, to allow the release maintainer's post-release fast-forward from `main`. Ordinary work still uses PRs; do not treat direct pushes as the normal development workflow.
-- Follow [the release procedure](scripts/release/releasing.md): prepare version/changelog on a task branch into `dev`, then open `dev` → `main`, wait for CI and release authorization, merge with `--merge`, and tag that exact main merge commit. A developer can hand the release to another agent by supplying the merged task PR, `dev` SHA, proposed version and validation results.
-- After tagging, fast-forward local `main` and `dev` to the same merge commit and push `dev`. Do not squash/rebase the release PR, delete either long-lived branch, or create a second synchronization merge commit. Synchronizing the branches does not start CI; pushing the tag starts Release.
+### Task work and PRs to `dev`
+
+- Prefer working directly on `dev` for local tasks (`git clone --branch dev git@github.com:b1ack0u7/aniyomi.git`; on an existing clone, inspect `git status --short` then `git fetch origin`, `git switch dev`, `git merge --ff-only origin/dev` when safe). Never work from `main` or target `main` for ordinary changes.
+- Use a separate task branch when requested, when working in an isolated workspace, or before publishing an authorized PR (transfer local work from `dev` first). Newly created Antigravity task branches use the `agy/` prefix (`git switch -c agy/my-change`) unless another name or base is specified. Preserve all existing changes when switching or updating; never reset a shared branch to match the remote.
+- Keep user-facing `CHANGELOG.md` entries under `Unreleased`. `dev` is unprotected only to permit the release maintainer's post-release fast-forward from `main`; local editing on `dev` does not authorize direct pushes — ordinary publication still goes through a PR targeting `dev` and waits for `CI / PR checks`.
+- When publishing an authorized task PR, write `/tmp/pr-body.md` with the problem, behavior, anime/manga impact and validation, wait for `CI / PR checks` on the latest revision, resolve conflicts, and merge:
+
+```sh
+git push -u origin agy/my-change
+gh pr create --repo b1ack0u7/aniyomi --base dev --head agy/my-change --title "fix: Describe the change" --body-file /tmp/pr-body.md
+```
+
+### Releases to `main`
+
+- `main` is the release branch: CI accepts only PRs from this repository's `dev` branch, and its active ruleset requires an up-to-date branch, successful `PR checks`, and a merge commit (no squash/rebase, no administrator bypass, no extra approving reviewer).
+- Merging work into `dev` does not authorize publishing a release. Follow [the release procedure](scripts/release/releasing.md) for version/changelog preparation, `dev` → `main` release PR, post-merge tagging (which triggers Release), and fast-forward synchronization of `main` and `dev`.
+- For a release handoff, provide the task or preparation PR, current `dev` SHA, release notes, proposed version, and checks already run.
 
 ## Build and validation
 
@@ -39,22 +52,14 @@ Use the checked-in Gradle wrapper (currently 8.13). The daemon toolchain is pinn
 ./gradlew :domain:testDebugUnitTest --tests "tachiyomi.domain.library.model.LibraryFlagsTest"
 ```
 
-Tests run on the JUnit 5 platform (`junit-jupiter` + `kotest-assertions` + `mockk`). Tests live in `app/src/test`, `domain/src/test`, `core/common/src/test`.
+Tests run on the JUnit 5 platform (`junit-jupiter` + `kotest-assertions` + `mockk`). Unit tests live in `app/src/test`, `data/src/test`, `domain/src/test`, and `core/common/src/test` (plus Python script tests in `scripts/tests/`). Start with the affected module or test class; use `spotlessCheck` and `testReleaseUnitTest` for cross-module changes or before release validation. Reader/player behavior needs device or emulator checks when unit tests cannot cover it.
 
-Start with the affected module or test class; use `spotlessCheck` and `testReleaseUnitTest` for changes that cross modules or before release validation. Reader/player behavior needs device or emulator checks when unit tests cannot cover it.
-
-CI (`.github/workflows/ci.yml`) runs for pull requests targeting `dev` or `main`, and manual dispatches. Its `PR checks` job runs `spotlessCheck`, `testReleaseUnitTest` and the APK alignment checker regression tests. It tests the PR merge result; every PR runs, including documentation changes. Branch pushes do not trigger CI. The separate tag-only `.github/workflows/release.yml` repeats the checks, builds APKs with `assembleRelease -Penable-updater`, and signs and publishes them automatically in the fork repository.
-
-Useful Gradle properties:
-
-- Presence flags: `-Pdisable-code-shrink` skips R8/resource shrinking in release-derived builds; `-Penable-updater` enables the updater; `-Pinclude-dependency-info` embeds dependency metadata. Omit these flags to leave them disabled; passing `=false` still counts as present.
-- Boolean values: `-PenableComposeCompilerReports=true`, `-PenableComposeCompilerMetrics=true`, `-PwarningsAsErrors=true`. These default to false.
-
-Build types: `debug` (`.dev` suffix), `release`, `preview` (release + debug signing, `.debug` suffix), and a declared `benchmark` type. Release signing uses `scripts/local/keys/signing.properties` when present; otherwise release APKs are unsigned locally. ABI splits produce `armeabi-v7a`, `arm64-v8a`, `x86`, `x86_64`, and universal APKs.
-
-There are **no product flavors**. The app's `benchmark` variant is profileable, non-debuggable, and debug-signed, with release fallbacks for library dependencies. `:macrobenchmark` enables only its matching `benchmark` variant. See `macrobenchmark/README.md` for baseline-profile generation and device prerequisites.
-
-Native-library check: `./scripts/check-16kb-alignment.sh <apk>` checks 64-bit ELF segment alignment, ZIP compression, and ZIP data offsets against 16 KB boundaries. It requires Bash, Python 3.8+, and readelf/llvm-readelf. Regression tests run with `python3 -B -m unittest discover -s scripts/tests -p 'test_check_16kb_alignment.py' -v`. See `docs/16kb-page-size.md` for recorded dependency blockers and recheck the actual APK after native dependency changes.
+- **CI & Release:** `.github/workflows/ci.yml` (`PR checks`) runs `spotlessCheck`, `testReleaseUnitTest`, and APK alignment checker regression tests on the PR merge result for every PR targeting `dev` or `main` (and manual dispatches), including documentation changes. Branch pushes do not trigger CI. `.github/workflows/release.yml` runs on `v*` tags, repeats the checks, builds `assembleRelease -Penable-updater`, and signs/publishes APKs.
+- **Gradle properties:**
+  - Presence flags (`=false` still counts as present — omit to disable): `-Pdisable-code-shrink` (skip R8/resource shrinking), `-Penable-updater`, `-Pinclude-dependency-info`.
+  - Boolean flags (default `false`): `-PenableComposeCompilerReports=true`, `-PenableComposeCompilerMetrics=true`, `-PwarningsAsErrors=true`.
+- **Build types & packaging:** `debug` (`.dev`), `release`, `preview` (release + debug signing, `.debug`), and `benchmark` (profileable, non-debuggable, debug-signed, `.benchmark`, release fallbacks). There are **no product flavors**. Release signing uses `scripts/local/keys/signing.properties` when present; otherwise local release APKs are unsigned. ABI splits produce `armeabi-v7a`, `arm64-v8a`, `x86`, `x86_64`, and universal APKs. `:macrobenchmark` enables only `benchmark` (see `macrobenchmark/README.md`).
+- **16 KB alignment check:** `./scripts/check-16kb-alignment.sh <apk>` checks 64-bit ELF segment alignment, ZIP compression, and ZIP data offsets (requires Bash, Python 3.8+, `readelf`/`llvm-readelf`). Regression tests: `python3 -B -m unittest discover -s scripts/tests -p 'test_check_16kb_alignment.py' -v`. See `docs/audits/16kb-page-size.md` for recorded dependency blockers and recheck the APK after native dependency changes.
 
 ## Parallel anime and manga stacks
 
@@ -72,7 +77,7 @@ This is the defining fact of the codebase. Aniyomi carries Mihon's entire manga 
 
 Packages mirror this with `.../manga/` and `.../anime/` subpackages throughout `domain`, `data`, and `app/ui`. When touching either side, look for its counterpart and assess whether the same defect or behavior applies. Reader, player, and media-specific logic can intentionally differ; do not force symmetry where it does not fit.
 
-Occasional shared code sits under `tachiyomi.domain.items.*` / `mihon.domain.items.*` where the logic genuinely is identical.
+Genuinely shared domain logic lives in shared packages such as `tachiyomi.domain.category.model`, `tachiyomi.domain.library.{model,service}`, `tachiyomi.domain.download.service`, `tachiyomi.domain.storage`, `tachiyomi.domain.release`, and `mihon.domain.extensionrepo.{model,service}`.
 
 ## Module layout
 
@@ -103,13 +108,17 @@ They are not layered by prefix — pick the namespace that matches the surroundi
 
 **DI is Injekt, wired manually.** Modules are imported in `App.onCreate`: `PreferenceModule`, `AppModule` (`app/src/main/java/eu/kanade/tachiyomi/di/`), `DomainModule`, `SYDomainModule` (`app/src/main/java/eu/kanade/domain/`). Register new interactors/repositories in the appropriate existing module with `addFactory { … }` / `addSingletonFactory<Iface> { Impl(get()) }`. Consumers use `Injekt.get()` / `injectLazy()`, often as constructor defaults so dependencies can be supplied in tests.
 
-**UI is Voyager + Compose.** `MainActivity` → `HomeScreen` → `Tab`s (library, updates, history, browse, more), each side having its own tab (e.g. `AnimeLibraryTab` / `MangaLibraryTab`). Per-screen state lives in a `StateScreenModel<State>` (`*ScreenModel.kt`) that exposes an `@Immutable` state class; the pure Compose rendering lives under `eu/kanade/presentation/`. `eu/kanade/tachiyomi/ui/` holds the screens/screen models, `eu/kanade/presentation/` holds the composables they render. Reader and player are separate Activities, not Voyager screens.
+**UI is Voyager + Compose.** `MainActivity` → `HomeScreen` → top-level `Tab`s (`AnimeLibraryTab`, `MangaLibraryTab`, `UpdatesTab`, `HistoriesTab`, `BrowseTab`, `MoreTab`, with one configurable tab moved into More per `NavStyle`); only Library has separate top-level tabs, while Updates, History, and Browse host anime/manga sub-tabs inside `TabbedScreen`. Per-screen state lives in a `StateScreenModel<State>` (`*ScreenModel.kt`) that exposes an `@Immutable` state class; the pure Compose rendering lives under `eu/kanade/presentation/`. `eu/kanade/tachiyomi/ui/` holds the screens/screen models, `eu/kanade/presentation/` holds the composables they render. Reader and player are separate Activities, not Voyager screens.
 
-**Data flow:** SQLDelight `.sq` query → `*DatabaseHandler` (`subscribeToList`/`awaitOne`, dispatching to IO) → `*RepositoryImpl` in `:data` → repository interface in `:domain` → interactor in `:domain` → screen model. Interactors are named as verbs (`GetAnimeCategories`, `SetSeenStatus`, `UpdateChapter`).
+**Data flow:** SQLDelight `.sq` query → `*DatabaseHandler` (`subscribeToList`/`awaitOne`, dispatching to IO) → `*RepositoryImpl` in `:data` → repository interface in `:domain` → interactor in `:domain` (or `app/.../eu/kanade/domain/`) → screen model. Interactors are named as verbs (`GetAnimeCategories`, `SetSeenStatus`, `UpdateChapter`).
+
+**Database startup gating:** `App.onCreate` opens `tachiyomi.db` and `tachiyomi.animedb` sequentially on IO via `DatabaseInitializer` (`mihon/core/database/`) using `DatabaseMigrationCallback` (which tracks `Migrating`/`Failed` state, runs `PRAGMA foreign_key_check` after upgrades, and enables FK + WAL on open; `MangaLibraryMigration.mergeMemos` is manga-only). Both `*DatabaseHandler`s, `App` widget init/`Migrator`, `AppModule` pre-warming, and `MainActivity` (`DatabaseInitializationScreen` + `ExternalPlayerResultViewModel`) suspend on `awaitReady()`. The four library/metadata WorkManager jobs (`{Anime,Manga}{Library,Metadata}UpdateJob`) check `awaitReadyOrFailure()` and return `Result.retry()` on startup failure; other workers rely on handler suspension unless updated similarly.
+
+**Source request coordination:** `SourceRequestCoordinator` (`eu.kanade.tachiyomi.network`) persists per-source cooldowns/challenge pauses separately for manga and anime and gates library updates, suggestion fallback searches, `MangaDownloader`, and `AnimeDownloader` source discovery (not media transfer). HTTP 403 `forbidden` pauses, `SourceAccessRestriction` warnings/recovery UI (`MangaScreenModel`, `ReaderActivity`/`ReaderViewModel`), `withReaderRequest` (`HttpPageLoader`), and smart download pacing (`MangaDownloadLimiter`) are **manga-only**; the anime player only uses `SourceRequestCoordinator.isRetryable` (for downloader error propagation), and global search uses a separate `SearchRequestCoordinator`. Per-host Cloudflare WebView solves are coalesced in `:core:common` by `CloudflareChallengeCoordinator` inside `CloudflareInterceptor`. See `docs/audits/smart-manga-downloads.md`.
 
 **Preferences** are `PreferenceStore`-backed objects grouped by concern (`BasePreferences`, `UiPreferences`, `PlayerPreferences`, …). Each `Preference<T>` exposes `.get()`, `.set()`, `.changes()`, plus an `asState(scope)` extension (`eu.kanade.core.preference`) for Compose.
 
-**App-version migrations** (not DB migrations) live in `app/src/main/java/mihon/core/migration/migrations/`. Add a `Migration` with the appropriate version float to that package's `Migrations.kt` list when a release needs to rewrite preferences or data. `Migrator` runs them on startup; follow existing ordering and version conventions.
+**App-version migrations** (not DB migrations) live in `app/src/main/java/mihon/core/migration/migrations/`. Add a `Migration` with the appropriate version float to that package's `Migrations.kt` list when a release needs to rewrite preferences or data. `Migrator` runs them on startup after `DatabaseInitializer.awaitReady()`; follow existing ordering and version conventions.
 
 ## Making common changes
 
@@ -117,23 +126,23 @@ They are not layered by prefix — pick the namespace that matches the surroundi
 
 **Strings:** edit English base resources under `i18n/src/commonMain/moko-resources/base/` (`MR`) or `i18n-aniyomi/src/commonMain/moko-resources/base/` (`AYMR`, Aniyomi additions). Reuse existing keys when appropriate. Translations are maintained through Weblate; avoid bulk edits to translated or generated resources.
 
-**New preference:** app settings are included automatically when app-settings backup is selected: `PreferenceBackupCreator.createApp()` reads `preferenceStore.getAll()`. Opt out through `Preference.appStateKey(...)` (internal state; never backed up) or restrict secrets with `Preference.privateKey(...)` (included only with `BackupOptions.privateSettings`). Only `Int`/`Long`/`Float`/`String`/`Boolean`/`Set<String>` are supported; other values are dropped by `toBackupPreferences()`. `getEnum` stores the constant name and falls back to the default on an unknown one.
+**New preference:** app settings are included automatically when app-settings backup is selected: `PreferenceBackupCreator.createApp(includePrivatePreferences)` reads `preferenceStore.getAll()`. Opt out through `Preference.appStateKey(...)` (internal state; never backed up) or restrict secrets with `Preference.privateKey(...)` (included only with `BackupOptions.privateSettings`). Only `Int`/`Long`/`Float`/`String`/`Boolean`/`Set<String>` are supported; other values are dropped by `toBackupPreferences()`. `getEnum` stores the constant name and falls back to the default on an unknown one.
 
 ### Backup compatibility rules
 
-Restore has to tolerate backups written by a *newer* app (downgrade). `PreferenceRestorer` merges rather than replaces, dispatches on the `PreferenceValue` subclass, and guards each write with a nullable type check (`prefs[key] is Int?`) — so an unknown key is written blindly and a key whose type changed is skipped in silence. Failures only reach logcat, never the restore error log. Three things break that tolerance:
+Restore has to tolerate backups written by a *newer* app (downgrade). `PreferenceRestorer` merges rather than replaces, dispatches on the `PreferenceValue` subclass, and guards each write with a nullable type check (`prefs[key] is Int?`) — so an unknown key is written blindly and a key whose type changed is still skipped silently. Thrown restore or scheduling exceptions are logged to logcat and returned as sanitized `List<String>` entries (without preference keys or values) that `BackupRestorer` appends to `aniyomi_restore_error.txt`. Three things break downgrade tolerance:
 
-- **Preserve the six `PreferenceValue` subclasses and their serialized names.** The sealed hierarchy uses fully-qualified class names as polymorphic discriminators. An older decoder cannot read a backup containing an unknown subclass; `BackupDecoder` turns the serialization failure into `IOException(invalid_backup_file_unknown)` for the whole file. Encode new settings using the existing supported types.
+- **Preserve the six `PreferenceValue` subclasses and their serialized names.** The sealed hierarchy uses fully-qualified class names as polymorphic discriminators. An older decoder cannot read a backup containing an unknown subclass; `BackupReader.decode` (`BackupStream.kt`) turns the `SerializationException` into an `IOException` for the whole file. Encode new settings using the existing supported types.
 - **Never reuse a preference key with a different type.** On a downgrade the value gets written with the new type, and the older app later blows up with `ClassCastException` inside `SharedPreferences.getX` — outside the restorer's `try/catch`. Use a new key and migrate in `mihon/core/migration/migrations/`.
 - **Custom `getObject` serializers must tolerate garbage** and fall back to the default, the way `getEnum` does.
 
-Active backup models live in `app/src/main/java/eu/kanade/tachiyomi/data/backup/models/`; older classes also exist under `backup/full/models/`, so follow the decoder's imports. Add fields with defaults and unique `@ProtoNumber`s; use the 500+ range for Aniyomi-only fields on the top-level `Backup`. Preserve existing numbers and legacy decoding, including retired numbers (100, 102). Unknown fields can be skipped, but changing an existing field's type or nested serialization can still break compatibility. There are currently no backup tests under `app/src/test`; add targeted compatibility coverage when changing this format.
+Active backup models live in `app/src/main/java/eu/kanade/tachiyomi/data/backup/models/`; `backup/full/models/` is unused legacy code (follow `BackupStream.kt` and `BackupRestorer.kt` imports). Add fields with defaults and unique `@ProtoNumber`s; use the 500+ range for Aniyomi-only fields on the top-level `Backup`, and register any new top-level `@ProtoNumber` in `METADATA_FIELDS` and `BackupWriter.writeMetadata` in `BackupStream.kt` or `BackupReader` will skip it silently on restore. Preserve existing numbers and legacy decoding, including retired numbers (100, 102). Unknown fields can be skipped, but changing an existing field's type or nested serialization can still break compatibility. Existing backup tests live under `app/src/test/java/eu/kanade/tachiyomi/data/backup/`; add targeted compatibility coverage there when changing this format.
 
 ## Using Mihon as a reference
 
 For manga bugs with an upstream counterpart, check Mihon's implementation/history before writing a fix when available. Adapt the underlying fix to this fork's names, resource split, databases, and anime counterpart; a clean cherry-pick does not establish correctness.
 
-Inspect remotes before fetching; this checkout already has a `mihon` remote. Use its actual default branch rather than assuming the branch name. For a checkout using `mihon/main`:
+Inspect remotes before fetching (`git remote -v`) to verify whether a `mihon` remote is configured and check its actual default branch rather than assuming the branch name. For a checkout using `mihon/main`:
 
 ```sh
 git remote -v

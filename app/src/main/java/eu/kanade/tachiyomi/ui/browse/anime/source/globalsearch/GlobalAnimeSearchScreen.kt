@@ -81,7 +81,7 @@ class GlobalAnimeSearchScreen(
                 onChangeSearchFilter = screenModel::setSourceFilter,
                 onToggleResults = screenModel::toggleFilterResults,
                 onClickSource = {
-                    navigator.push(BrowseAnimeSourceScreen(it.id, state.searchQuery))
+                    navigator.push(BrowseAnimeSourceScreen(it.id, screenModel.getSourceQuery(it)))
                 },
                 onClickItem = { navigator.push(AnimeScreen(it.id, true)) },
                 onLongClickItem = { navigator.push(AnimeScreen(it.id, true)) },
@@ -93,6 +93,7 @@ class GlobalAnimeSearchScreen(
                             url = source.baseUrl,
                             initialTitle = source.name,
                             sourceId = source.id,
+                            isAnime = true,
                         ),
                     )
                 },

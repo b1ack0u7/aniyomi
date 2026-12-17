@@ -1,5 +1,26 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="source_rate_limited_code">HTTP 429 · Demasiadas solicitudes</string>
+    <string name="source_rate_limited_ready_summary">%1$s indicó demasiadas solicitudes. La espera ya terminó y puedes comprobar si la fuente vuelve a permitir el acceso.</string>
+    <string name="source_access_denied_code">HTTP 403 · Posible bloqueo de IP</string>
+    <string name="source_access_denied_rate_limited_title">Acceso denegado y espera activa</string>
+    <string name="source_access_denied_rate_limited_code">HTTP 403 + HTTP 429</string>
+    <string name="source_access_denied_rate_limited_finished_code">HTTP 403 · Espera de HTTP 429 finalizada</string>
+    <string name="source_access_denied_rate_limited_summary">%1$s denegó el acceso y también indicó demasiadas solicitudes. Es posible que haya bloqueado tu IP. Las nuevas solicitudes de esta fuente están en pausa.</string>
+    <string name="source_access_denied_wait_finished">La espera terminó. El acceso sigue en pausa por HTTP 403 hasta que confirmes otro intento.</string>
+    <string name="source_access_denied_rate_limited_until">La fuente denegó el acceso (HTTP 403) y es posible que haya bloqueado tu IP. También indicó demasiadas solicitudes (HTTP 429). Espera hasta %1$s para volver a intentarlo.</string>
+    <string name="source_cached_content_available">Puedes seguir leyendo contenido descargado o disponible en caché.</string>
+    <string name="source_action_back">Volver</string>
+    <string name="action_retry_source">Intentar de nuevo</string>
+    <string name="source_rate_limited_title">Fuente en pausa temporal</string>
+    <string name="source_rate_limited_summary">%1$s ha limitado las solicitudes. Las nuevas lecturas en línea y descargas de todos los mangas de esta fuente están en pausa.</string>
+    <string name="source_rate_limited_countdown">Podrás volver a intentarlo en %1$s.</string>
+    <string name="source_rate_limited_ready">La espera terminó. Puedes volver a intentarlo.</string>
+    <string name="source_rate_limited_error">La fuente respondió que hay demasiadas solicitudes (HTTP 429). Espera antes de volver a intentarlo.</string>
+    <string name="source_rate_limited_until">La fuente respondió que hay demasiadas solicitudes (HTTP 429). Espera hasta %1$s para volver a intentarlo.</string>
+    <string name="source_access_denied_title">Acceso denegado</string>
+    <string name="source_access_denied_summary">%1$s denegó el acceso. Es posible que haya bloqueado tu IP. Las nuevas solicitudes de todos los mangas de esta fuente seguirán en pausa hasta que decidas intentarlo de nuevo.</string>
+    <string name="source_access_denied_error">La fuente denegó el acceso (HTTP 403). Es posible que haya bloqueado tu IP.</string>
     <string name="confirm_exit">Presione Atrás nuevamente para salir</string>
     <string name="action_filter_started">Iniciado</string>
     <string name="action_sort_airing_time">Fecha de retransmisión</string>
@@ -605,5 +626,25 @@
     <string name="smart_manga_downloads_info">Descarga una imagen a la vez por fuente. Tras un límite de solicitudes, las descargas completadas permiten recuperar el ritmo normal de forma gradual. El servidor puede solicitar una espera superior al máximo configurado. Los desafíos de Cloudflare pueden requerir abrir la fuente en WebView. Estos ajustes reducen las ráfagas de solicitudes, pero no garantizan que la fuente no bloquee las descargas.</string>
     <string name="smart_download_waiting">En espera por la fuente · se reanudará después de %1$s</string>
     <string name="smart_download_challenge">Fuente en pausa · abre WebView para resolver el desafío de Cloudflare y luego reanuda las descargas</string>
+    <string name="smart_download_forbidden">La fuente denegó el acceso (HTTP 403) y es posible que haya bloqueado tu IP. Reanuda las descargas manualmente solo cuando estés listo para reintentar.</string>
     <string name="smart_download_retry">La fuente ha limitado las solicitudes · se reanudará después de %1$s</string>
+    <string name="global_search_prompt">Escribe un título para buscar en tus fuentes habilitadas.</string>
+    <string name="global_search_no_pinned_sources">No hay fuentes fijadas habilitadas para buscar. Elige todas las fuentes o habilita una fuente fijada.</string>
+    <string name="global_search_no_enabled_sources">No hay fuentes habilitadas para buscar. Revisa tus extensiones instaladas, idiomas y ajustes de fuentes.</string>
+    <string name="global_search_hidden_errors">Algunas fuentes fallaron. Muestra sus errores para reintentar o abrirlas en WebView.</string>
+    <string name="global_search_all_sources">Buscar en todas las fuentes habilitadas</string>
+    <string name="global_search_show_errors">Mostrar errores</string>
+    <string name="pref_player_buffer_wait">Búfer antes de reproducir</string>
+    <string name="pref_player_buffer_default">Configuración predeterminada de mpv. Los cambios se aplican al volver a abrir el reproductor.</string>
+    <string name="pref_player_buffer_wait_summary">Objetivo de %1$d segundos antes de iniciar, reanudar o cambiar de posición. Puede reanudarse antes al llegar al final del archivo o al límite de caché. Se aplica al volver a abrir el reproductor.</string>
+    <string name="pref_player_max_switches">Cambios automáticos por episodio</string>
+    <string name="pref_player_max_switches_summary">Hasta %1$d alternativas automáticas en total, sumando todos los motivos de fallo. La selección manual no reinicia este límite.</string>
+    <string name="player_switch_budget_exhausted">Se alcanzó el límite de cambios automáticos para este episodio. Elige un servidor para continuar.</string>
+    <string name="player_choose_server">Elegir servidor</string>
+    <string name="player_filling_buffer">Llenando el búfer: aproximadamente %1$d / %2$d s</string>
+    <string name="player_filling_buffer_unknown">Llenando el búfer…</string>
+    <string name="database_opening">Abriendo tus bibliotecas…</string>
+    <string name="database_migrating">Actualizando tus bibliotecas…</string>
+    <string name="database_open_failed">No se pudieron abrir tus bibliotecas</string>
+    <string name="database_open_failed_summary">No se ha reiniciado la base de datos. Copia el diagnóstico para investigar el problema y vuelve a intentarlo cuando se haya resuelto.</string>
 </resources>

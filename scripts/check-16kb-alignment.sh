@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Checks ZIP data offsets, compression, and ELF LOAD alignment for 64-bit libraries.
-# See docs/16kb-page-size.md for dependencies and known blockers.
+# See docs/audits/16kb-page-size.md for dependencies and known blockers.
 # Usage: scripts/check-16kb-alignment.sh <apk> [<apk> ...]
 #        scripts/check-16kb-alignment.sh            # all APKs under app/build
 

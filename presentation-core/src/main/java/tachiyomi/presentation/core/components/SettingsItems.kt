@@ -244,6 +244,8 @@ fun BaseSliderItem(
     valueText: String = value.toString(),
     labelStyle: TextStyle = MaterialTheme.typography.bodyMedium,
     pillColor: Color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    enabled: Boolean = true,
+    supportingText: String? = null,
 ) {
     val haptic = LocalHapticFeedback.current
     Column(
@@ -268,7 +270,16 @@ fun BaseSliderItem(
             )
         }
 
+        if (!supportingText.isNullOrBlank()) {
+            Text(
+                text = supportingText,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
         Slider(
+            enabled = enabled,
             value = value,
             onValueChange = f@{
                 if (it == value) return@f
@@ -320,7 +331,7 @@ fun SelectItem(
                     vertical = SettingsItemsPaddings.Vertical,
                 ),
             label = { Text(text = label) },
-            value = options[selectedIndex].toString(),
+            value = options.getOrNull(selectedIndex)?.toString().orEmpty(),
             onValueChange = {},
             readOnly = true,
             singleLine = true,

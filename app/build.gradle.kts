@@ -25,8 +25,8 @@ android {
     defaultConfig {
         applicationId = "xyz.b1ack0u7.aniyomi.mi"
 
-        versionCode = 136
-        versionName = "0.23.0"
+        versionCode = 137
+        versionName = "0.24.0"
 
         buildConfigField("String", "COMMIT_COUNT", "\"${getCommitCount()}\"")
         buildConfigField("String", "COMMIT_SHA", "\"${getGitSha()}\"")
@@ -315,6 +315,7 @@ dependencies {
 
     // Tests
     testImplementation(libs.bundles.test)
+    testImplementation(libs.sqldelight.sqlite.driver)
 
     // For detecting memory leaks; see https://square.github.io/leakcanary/
     // debugImplementation(libs.leakcanary.android)
