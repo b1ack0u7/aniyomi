@@ -9,13 +9,16 @@ import io.mockk.mockk
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import org.junit.jupiter.api.Test
 import tachiyomi.core.common.preference.Preference
 import tachiyomi.domain.download.service.DownloadPreferences
@@ -626,6 +629,126 @@ class SourceRequestCoordinatorTest {
         fixture.manga.values["challenge_1"] shouldBe true
         val error = runCatching { fixture.coordinator.withReaderRequest(1) {} }.exceptionOrNull()
         (error as SourceRequestPausedException).retryAt shouldBe null
+    }
+
+    @Test
+    fun `reader transient failure streak escalates from 2s to 5s then temporary cooldown and resets on success`() =
+        runTest {
+            val fixture = Fixture { testScheduler.currentTime }
+
+            // Failure #1 -> 2s short pacing, not surfaced as restriction
+            runCatching { fixture.coordinator.withReaderRequest(1) { throw HttpException(503) } }
+            fixture.coordinator.mangaRestriction(1) shouldBe null
+            val firstPause = runCatching { fixture.coordinator.withReaderRequest(1) {} }.exceptionOrNull()
+                as SourceRequestPausedException
+            firstPause.retryAt shouldBe 2_000L
+            firstPause.temporaryCooldown shouldBe false
+            firstPause.rateLimited shouldBe false
+            fixture.coordinator.deadline(LibraryUpdateType.MANGA, 1) shouldBe 0L
+
+            // Failure #2 -> 5s short pacing, still not surfaced
+            advanceTimeBy(2_000L)
+            runCatching { fixture.coordinator.withReaderRequest(1) { throw SocketTimeoutException("timeout") } }
+            fixture.coordinator.mangaRestriction(1) shouldBe null
+            val secondPause = runCatching { fixture.coordinator.withReaderRequest(1) {} }.exceptionOrNull()
+                as SourceRequestPausedException
+            secondPause.retryAt shouldBe 7_000L
+            secondPause.temporaryCooldown shouldBe false
+
+            // Failure #3 -> 15s escalated TemporaryCooldown
+            advanceTimeBy(5_000L)
+            runCatching { fixture.coordinator.withReaderRequest(1) { throw HttpException(502) } }
+            fixture.coordinator.mangaRestriction(1) shouldBe SourceAccessRestriction.TemporaryCooldown(22_000L)
+            val thirdPause = runCatching { fixture.coordinator.withReaderRequest(1) {} }.exceptionOrNull()
+                as SourceRequestPausedException
+            thirdPause.retryAt shouldBe 22_000L
+            thirdPause.temporaryCooldown shouldBe true
+
+            // Failure #4 -> 30s escalated TemporaryCooldown
+            advanceTimeBy(15_000L)
+            runCatching { fixture.coordinator.withReaderRequest(1) { throw HttpException(500) } }
+            fixture.coordinator.mangaRestriction(1) shouldBe SourceAccessRestriction.TemporaryCooldown(52_000L)
+
+            // Failure #5 -> 60s capped TemporaryCooldown
+            advanceTimeBy(30_000L)
+            runCatching { fixture.coordinator.withReaderRequest(1) { throw HttpException(504) } }
+            fixture.coordinator.mangaRestriction(1) shouldBe SourceAccessRestriction.TemporaryCooldown(112_000L)
+
+            // Failure #6 -> stays capped at 60s
+            advanceTimeBy(60_000L)
+            runCatching { fixture.coordinator.withReaderRequest(1) { throw HttpException(504) } }
+            fixture.coordinator.mangaRestriction(1) shouldBe SourceAccessRestriction.TemporaryCooldown(172_000L)
+
+            // Success resets streak completely
+            advanceTimeBy(60_000L)
+            fixture.coordinator.withReaderRequest(1) { "ok" } shouldBe "ok"
+            fixture.coordinator.readerTransientFailures(1) shouldBe 0
+            fixture.coordinator.mangaRestriction(1) shouldBe null
+        }
+
+    @Test
+    fun `background transient error_until does not lock out reader while 429 retry after is strictly enforced`() =
+        runTest {
+            val fixture = Fixture { testScheduler.currentTime }
+
+            fixture.downloadFailure(HttpException(503))
+            fixture.manga.values["error_until_1"] shouldBe 60_000L
+            fixture.coordinator.mangaRestriction(1) shouldBe null
+            fixture.coordinator.withReaderRequest(1) { "reader unaffected" } shouldBe "reader unaffected"
+
+            fixture.downloadFailure(HttpException(429, "120"))
+            fixture.coordinator.mangaRestriction(1) shouldBe SourceAccessRestriction.RateLimited(180_000L)
+            val denied = runCatching { fixture.coordinator.withReaderRequest(1) {} }.exceptionOrNull()
+                as SourceRequestPausedException
+            denied.rateLimited shouldBe true
+            denied.retryAt shouldBe 180_000L
+        }
+
+    @Test
+    fun `cloudflare challenge surfaces restriction and resumeChallenge is per-source and preserves 429`() = runTest {
+        val fixture = Fixture { testScheduler.currentTime }
+
+        // HTTP 403 caused by CloudflareChallengeException classifies as CloudflareChallenge, never Forbidden
+        val cf403 = HttpException(403).apply { initCause(CloudflareChallengeException("cf")) }
+        runCatching { fixture.coordinator.withReaderRequest(1) { throw cf403 } }
+        runCatching { fixture.coordinator.withReaderRequest(2) { throw CloudflareChallengeException("cf2") } }
+
+        fixture.coordinator.forbidden(LibraryUpdateType.MANGA, 1) shouldBe false
+        fixture.coordinator.challenge(LibraryUpdateType.MANGA, 1) shouldBe true
+        fixture.coordinator.mangaRestriction(1) shouldBe SourceAccessRestriction.CloudflareChallenge()
+        val paused = runCatching { fixture.coordinator.withReaderRequest(1) {} }.exceptionOrNull()
+            as SourceRequestPausedException
+        paused.challenge shouldBe true
+        paused.forbidden shouldBe false
+        paused.retryAt shouldBe null
+
+        // Active 429 Retry-After must survive resumeChallenge
+        fixture.downloadFailure(HttpException(429, "600"))
+        fixture.coordinator.mangaRestriction(1) shouldBe SourceAccessRestriction.CloudflareChallenge(600_000L)
+        fixture.coordinator.resumeChallenge(LibraryUpdateType.MANGA, 1) shouldBe true
+        fixture.coordinator.resumeChallenge(LibraryUpdateType.MANGA, 1) shouldBe false
+        fixture.coordinator.challenge(LibraryUpdateType.MANGA, 1) shouldBe false
+        fixture.coordinator.challenge(LibraryUpdateType.MANGA, 2) shouldBe true
+        fixture.coordinator.mangaRestriction(1) shouldBe SourceAccessRestriction.RateLimited(600_000L)
+
+        val stillRateLimited = runCatching { fixture.coordinator.withReaderRequest(1) {} }.exceptionOrNull()
+            as SourceRequestPausedException
+        stillRateLimited.rateLimited shouldBe true
+        stillRateLimited.retryAt shouldBe 600_000L
+    }
+
+    @Test
+    fun `timeout cancellation exception records a reader transient failure instead of being ignored`() = runTest {
+        val fixture = Fixture { testScheduler.currentTime }
+
+        val thrown = runCatching {
+            fixture.coordinator.withReaderRequest(1) {
+                withTimeout(1_000L) { delay(5_000L) }
+            }
+        }.exceptionOrNull()
+
+        (thrown is TimeoutCancellationException) shouldBe true
+        fixture.coordinator.readerTransientFailures(1) shouldBe 1
     }
 
     private class Fixture(smartDownloads: Boolean = true, private val now: () -> Long) {

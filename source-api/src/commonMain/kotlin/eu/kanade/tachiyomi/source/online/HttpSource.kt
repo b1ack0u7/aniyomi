@@ -11,6 +11,9 @@ import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
+import kotlinx.coroutines.InternalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import okhttp3.Headers
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -21,6 +24,7 @@ import uy.kohesive.injekt.injectLazy
 import java.net.URI
 import java.net.URISyntaxException
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 
 /**
  * A simple implementation for sources from a website.
@@ -377,9 +381,13 @@ abstract class HttpSource : CatalogueSource {
      * @since extensions-lib 1.5
      * @param page the page whose source image has to be downloaded.
      */
+    @OptIn(InternalCoroutinesApi::class)
     open suspend fun getImage(page: Page): Response {
-        return client.newCachelessCallWithProgress(imageRequest(page), page)
-            .awaitSuccess()
+        val call = client.newCachelessCallWithProgress(imageRequest(page), page)
+        call.timeout().timeout(IMAGE_TRANSFER_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        // Body reads run after awaitSuccess returns; cancel the call so stalled reads abort on cancellation.
+        currentCoroutineContext()[Job]?.invokeOnCompletion(onCancelling = true) { if (it != null) call.cancel() }
+        return call.awaitSuccess()
     }
 
     /**
@@ -469,3 +477,5 @@ abstract class HttpSource : CatalogueSource {
      */
     override fun getFilterList() = FilterList()
 }
+
+private const val IMAGE_TRANSFER_TIMEOUT_MS = 120_000L

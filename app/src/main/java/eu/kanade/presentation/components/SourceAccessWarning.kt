@@ -57,21 +57,25 @@ internal fun rememberSourceAccessWarning(
     val waiting = seconds > 0
     val combined = restriction.forbidden && restriction.rateLimited
     val title = when {
-        combined && waiting -> AYMR.strings.source_access_denied_rate_limited_title
-        restriction.forbidden -> AYMR.strings.source_access_denied_title
-        else -> AYMR.strings.source_rate_limited_title
+        combined && waiting -> stringResource(AYMR.strings.source_access_denied_rate_limited_title)
+        restriction.forbidden -> stringResource(AYMR.strings.source_access_denied_title)
+        restriction.challenge -> stringResource(MR.strings.information_cloudflare_bypass_failure)
+        else -> stringResource(AYMR.strings.source_rate_limited_title)
     }
     val code = when {
-        combined && waiting -> AYMR.strings.source_access_denied_rate_limited_code
-        combined -> AYMR.strings.source_access_denied_rate_limited_finished_code
-        restriction.forbidden -> AYMR.strings.source_access_denied_code
-        else -> AYMR.strings.source_rate_limited_code
+        combined && waiting -> stringResource(AYMR.strings.source_access_denied_rate_limited_code)
+        combined -> stringResource(AYMR.strings.source_access_denied_rate_limited_finished_code)
+        restriction.forbidden -> stringResource(AYMR.strings.source_access_denied_code)
+        restriction.challenge -> stringResource(AYMR.strings.theme_cloudflare)
+        restriction.temporaryCooldown -> stringResource(AYMR.strings.download_paused)
+        else -> stringResource(AYMR.strings.source_rate_limited_code)
     }
     val message = when {
-        combined && waiting -> AYMR.strings.source_access_denied_rate_limited_summary
-        restriction.forbidden -> AYMR.strings.source_access_denied_summary
-        waiting -> AYMR.strings.source_rate_limited_summary
-        else -> AYMR.strings.source_rate_limited_ready_summary
+        combined && waiting -> stringResource(AYMR.strings.source_access_denied_rate_limited_summary, sourceName)
+        restriction.forbidden -> stringResource(AYMR.strings.source_access_denied_summary, sourceName)
+        restriction.challenge -> stringResource(AYMR.strings.smart_download_challenge)
+        waiting -> stringResource(AYMR.strings.source_rate_limited_summary, sourceName)
+        else -> stringResource(AYMR.strings.source_rate_limited_ready_summary, sourceName)
     }
     val waitMessage = when {
         waiting -> {
@@ -81,13 +85,14 @@ internal fun rememberSourceAccessWarning(
         }
         restriction.forbidden && restriction.retryAt != null ->
             stringResource(AYMR.strings.source_access_denied_wait_finished)
-        restriction.rateLimited -> stringResource(AYMR.strings.source_rate_limited_ready)
+        restriction.rateLimited || restriction.temporaryCooldown ->
+            stringResource(AYMR.strings.source_rate_limited_ready)
         else -> null
     }
     return SourceAccessWarningState(
-        title = stringResource(title),
-        code = stringResource(code),
-        message = stringResource(message, sourceName),
+        title = title,
+        code = code,
+        message = message,
         waitMessage = waitMessage,
         canRetry = restriction.canRetry(now),
     )
@@ -119,6 +124,7 @@ fun SourceAccessWarningDialog(
     restriction: SourceAccessRestriction,
     onRetry: () -> Unit,
     onDismiss: () -> Unit,
+    onOpenInWebView: (() -> Unit)? = null,
 ) {
     val state = rememberSourceAccessWarning(sourceName, restriction)
     AlertDialog(
@@ -126,8 +132,15 @@ fun SourceAccessWarningDialog(
         title = { SourceAccessWarningTitle(state) },
         text = { SourceAccessWarningBody(state) },
         confirmButton = {
-            Button(onClick = onRetry, enabled = state.canRetry) {
-                Text(stringResource(AYMR.strings.action_retry_source))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (restriction.challenge && onOpenInWebView != null) {
+                    TextButton(onClick = onOpenInWebView) {
+                        Text(stringResource(MR.strings.action_open_in_web_view))
+                    }
+                }
+                Button(onClick = onRetry, enabled = state.canRetry) {
+                    Text(stringResource(AYMR.strings.action_retry_source))
+                }
             }
         },
         dismissButton = {

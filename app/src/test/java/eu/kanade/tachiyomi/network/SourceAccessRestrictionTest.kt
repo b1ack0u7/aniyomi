@@ -42,4 +42,30 @@ class SourceAccessRestrictionTest {
         SourceAccessRestriction.Forbidden(60_000).rateLimited shouldBe false
         SourceAccessRestriction.RateLimited(60_000).forbidden shouldBe false
     }
+
+    @Test
+    fun `cloudflare challenge and temporary cooldown never misclassify as forbidden or rate limited`() {
+        val challenge = SourceAccessRestriction.CloudflareChallenge()
+        challenge.forbidden shouldBe false
+        challenge.rateLimited shouldBe false
+        challenge.challenge shouldBe true
+        challenge.temporaryCooldown shouldBe false
+        challenge.canRetry(0) shouldBe true
+
+        val timedChallenge = SourceAccessRestriction.CloudflareChallenge(retryAt = 60_000)
+        timedChallenge.forbidden shouldBe false
+        timedChallenge.rateLimited shouldBe false
+        timedChallenge.challenge shouldBe true
+        timedChallenge.canRetry(59_999) shouldBe false
+        timedChallenge.canRetry(60_000) shouldBe true
+
+        val cooldown = SourceAccessRestriction.TemporaryCooldown(retryAt = 15_000)
+        cooldown.forbidden shouldBe false
+        cooldown.rateLimited shouldBe false
+        cooldown.challenge shouldBe false
+        cooldown.temporaryCooldown shouldBe true
+        cooldown.canRetry(14_999) shouldBe false
+        cooldown.canRetry(15_000) shouldBe true
+        cooldown.remainingSeconds(10_001) shouldBe 5
+    }
 }

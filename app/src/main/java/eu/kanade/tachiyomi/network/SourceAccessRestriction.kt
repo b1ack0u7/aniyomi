@@ -9,9 +9,21 @@ sealed interface SourceAccessRestriction {
 
     data class ForbiddenAndRateLimited(override val retryAt: Long) : SourceAccessRestriction
 
-    val forbidden: Boolean get() = this !is RateLimited
+    data class CloudflareChallenge(override val retryAt: Long? = null) : SourceAccessRestriction
 
-    val rateLimited: Boolean get() = this !is Forbidden
+    data class TemporaryCooldown(override val retryAt: Long) : SourceAccessRestriction
+
+    val forbidden: Boolean
+        get() = this is Forbidden || this is ForbiddenAndRateLimited
+
+    val rateLimited: Boolean
+        get() = this is RateLimited || this is ForbiddenAndRateLimited
+
+    val challenge: Boolean
+        get() = this is CloudflareChallenge
+
+    val temporaryCooldown: Boolean
+        get() = this is TemporaryCooldown
 
     fun remainingSeconds(now: Long): Long {
         val remaining = ((retryAt ?: return 0) - now).coerceAtLeast(0L)
