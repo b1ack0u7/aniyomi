@@ -8,6 +8,7 @@ class ExtensionUpdatePolicyTest {
         val signingKey: String,
         val versionCode: Long,
         val libVersion: Double = 1.4,
+        val hash: String? = null,
     )
 
     private fun select(
@@ -19,6 +20,7 @@ class ExtensionUpdatePolicyTest {
         Candidate::signingKey,
         Candidate::versionCode,
         Candidate::libVersion,
+        Candidate::hash,
     )
 
     @Test
@@ -67,5 +69,70 @@ class ExtensionUpdatePolicyTest {
         matches(version = 2) shouldBe false
         matches(version = 4) shouldBe false
         ExtensionUpdatePolicy.matchesDownloadedApk("pkg", 1, setOf(""), "pkg", 1, "") shouldBe false
+    }
+
+    @Test
+    fun `repository and cloud produce a single highest compatible candidate`() {
+        val repository = Candidate("trusted", 12)
+        val cloud = Candidate("trusted", 11, hash = "cloud11")
+        select(listOf(cloud, repository), setOf("trusted")) shouldBe repository
+        val newerCloud = cloud.copy(versionCode = 13, hash = "cloud13")
+        select(listOf(repository, newerCloud), setOf("trusted")) shouldBe newerCloud
+    }
+
+    @Test
+    fun `matching cloud and repository versions use the exact shared artifact`() {
+        val repository = Candidate("trusted", 12)
+        val cloud = repository.copy(hash = "cloud12")
+        for (signatures in listOf(null, setOf("trusted"))) {
+            select(listOf(cloud, repository), signatures) shouldBe cloud
+            select(listOf(repository, cloud), signatures) shouldBe cloud
+        }
+    }
+
+    @Test
+    fun `different cloud hashes for the same version require review regardless of arrival order`() {
+        val one = Candidate("trusted", 12, hash = "one")
+        val two = one.copy(hash = "two")
+        select(listOf(one, two), setOf("trusted")) shouldBe null
+        select(listOf(two, one), setOf("trusted")) shouldBe null
+    }
+
+    @Test
+    fun `a new installation cannot choose between conflicting cloud signers`() {
+        val one = Candidate("one", 12, hash = "first")
+        val two = Candidate("two", 13, hash = "second")
+        select(listOf(one, two), null) shouldBe null
+        select(listOf(one, two), setOf("one")) shouldBe one
+    }
+
+    @Test
+    fun `a disputed cloud version cannot silently fall back to the same repository version`() {
+        val repository = Candidate("trusted", 12)
+        val one = repository.copy(hash = "one")
+        val two = repository.copy(hash = "two")
+        select(listOf(repository, one, two), setOf("trusted")) shouldBe null
+        select(listOf(two, repository, one), setOf("trusted")) shouldBe null
+        val newerRepository = repository.copy(versionCode = 13)
+        select(listOf(newerRepository, one, two), setOf("trusted")) shouldBe newerRepository
+    }
+
+    @Test
+    fun `repository APK matching version and signer must also match the cloud digest when pinned`() {
+        fun matches(actual: String?, expected: String?) = ExtensionUpdatePolicy.matchesDownloadedApk(
+            "fixture.pkg",
+            12,
+            setOf("trusted"),
+            "fixture.pkg",
+            12,
+            "trusted",
+            actualSha256 = actual,
+            expectedSha256 = expected,
+        )
+
+        matches("same", "same") shouldBe true
+        matches("different", "same") shouldBe false
+        matches(null, "same") shouldBe false
+        matches(null, null) shouldBe true
     }
 }
