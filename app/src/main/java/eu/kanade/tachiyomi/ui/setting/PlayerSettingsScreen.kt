@@ -24,16 +24,15 @@ class PlayerSettingsScreen(private val mainSettings: Boolean) : Screen() {
     @Composable
     override fun Content() {
         val parentNavigator = LocalNavigator.currentOrThrow
-        if (!isTabletUi()) {
+        val embeddedInTwoPane = isTabletUi() && mainSettings
+        if (!isTabletUi() || embeddedInTwoPane) {
             Navigator(
                 screen = PlayerSettingsMainScreen(mainSettings),
                 content = {
-                    val pop: () -> Unit = {
-                        if (it.canPop) {
-                            it.pop()
-                        } else {
-                            parentNavigator.pop()
-                        }
+                    val pop: (() -> Unit)? = when {
+                        it.canPop -> it::pop
+                        embeddedInTwoPane -> null
+                        else -> parentNavigator::pop
                     }
                     CompositionLocalProvider(LocalBackPress provides pop) {
                         DefaultNavigatorScreenTransition(navigator = it)

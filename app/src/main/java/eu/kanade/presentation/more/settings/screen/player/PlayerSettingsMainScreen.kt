@@ -78,7 +78,7 @@ class PlayerSettingsMainScreen(private val mainSettings: Boolean) : Screen() {
     @Composable
     fun Content(twoPane: Boolean) {
         val navigator = LocalNavigator.currentOrThrow
-        val backPress = LocalBackPress.currentOrThrow
+        val backPress = LocalBackPress.current
         val containerColor = if (twoPane) getPalerSurface() else MaterialTheme.colorScheme.surface
         val topBarState = rememberTopAppBarState()
 
@@ -93,7 +93,7 @@ class PlayerSettingsMainScreen(private val mainSettings: Boolean) : Screen() {
                             AYMR.strings.label_player_settings
                         },
                     ),
-                    navigateUp = backPress::invoke,
+                    navigateUp = backPress,
                     actions = {
                         AppBarActions(
                             persistentListOf(
@@ -115,10 +115,12 @@ class PlayerSettingsMainScreen(private val mainSettings: Boolean) : Screen() {
                     items.indexOfFirst { it.screen::class == navigator.items.first()::class }
                         .also {
                             LaunchedEffect(Unit) {
-                                state.animateScrollToItem(it)
-                                if (it > 0) {
-                                    // Lift scroll
-                                    topBarState.contentOffset = topBarState.heightOffsetLimit
+                                if (it >= 0) {
+                                    state.animateScrollToItem(it)
+                                    if (it > 0) {
+                                        // Lift scroll
+                                        topBarState.contentOffset = topBarState.heightOffsetLimit
+                                    }
                                 }
                             }
                         }
