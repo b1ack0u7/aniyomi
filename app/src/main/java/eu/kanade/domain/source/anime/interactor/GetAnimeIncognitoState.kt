@@ -12,21 +12,33 @@ class GetAnimeIncognitoState(
     private val sourcePreferences: SourcePreferences,
     private val extensionManager: AnimeExtensionManager,
 ) {
+    internal val sourceOwnershipGeneration get() = extensionManager.sourceOwnershipGeneration
+    internal val sourceOwnershipChanges get() = extensionManager.sourceOwnershipChanges
+
+    internal fun permitsSeasonDefaults(sourceId: Long): Boolean = true
+
     fun await(sourceId: Long?): Boolean {
         if (basePreferences.incognitoMode().get()) return true
-        if (sourceId == null) return false
-        val extensionPackage = extensionManager.getExtensionPackage(sourceId) ?: return false
-        return extensionPackage in sourcePreferences.incognitoAnimeExtensions().get()
+        if (sourceId == null || sourceId == 0L) return false
+        val privateExtensions = sourcePreferences.incognitoAnimeExtensions().get()
+        // An unresolved package can be a load failure or startup, not evidence of a public source.
+        val extensionPackage = extensionManager.getExtensionPackage(sourceId) ?: return privateExtensions.isNotEmpty()
+        return extensionPackage in privateExtensions
     }
 
     fun subscribe(sourceId: Long?): Flow<Boolean> {
-        if (sourceId == null) return basePreferences.incognitoMode().changes()
+        if (sourceId == null || sourceId == 0L) return basePreferences.incognitoMode().changes()
         return combine(
             basePreferences.incognitoMode().changes(),
             sourcePreferences.incognitoAnimeExtensions().changes(),
             extensionManager.getExtensionPackageAsFlow(sourceId),
         ) { incognito, incognitoExtensions, extensionPackage ->
-            incognito || (extensionPackage in incognitoExtensions)
+            incognito ||
+                if (extensionPackage == null) {
+                    incognitoExtensions.isNotEmpty()
+                } else {
+                    extensionPackage in incognitoExtensions
+                }
         }
             .distinctUntilChanged()
     }
