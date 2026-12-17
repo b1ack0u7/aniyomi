@@ -9,10 +9,13 @@ import eu.kanade.tachiyomi.ui.base.delegate.ThemingDelegate
 import eu.kanade.tachiyomi.ui.base.delegate.ThemingDelegateImpl
 import eu.kanade.tachiyomi.util.system.prepareTabletUiContext
 
-open class BaseActivity :
-    AppCompatActivity(),
-    SecureActivityDelegate by SecureActivityDelegateImpl(),
+open class BaseActivity private constructor(
+    private val secureActivityDelegate: SecureActivityDelegateImpl,
+) : AppCompatActivity(),
+    SecureActivityDelegate by secureActivityDelegate,
     ThemingDelegate by ThemingDelegateImpl() {
+
+    constructor() : this(SecureActivityDelegateImpl())
 
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(newBase.prepareTabletUiContext())

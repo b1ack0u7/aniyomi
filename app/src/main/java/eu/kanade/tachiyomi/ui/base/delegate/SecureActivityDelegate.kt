@@ -8,12 +8,17 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import eu.kanade.domain.base.BasePreferences
+import eu.kanade.domain.source.service.SourcePreferences
 import eu.kanade.tachiyomi.core.security.SecurityPreferences
 import eu.kanade.tachiyomi.ui.security.UnlockActivity
 import eu.kanade.tachiyomi.util.system.AuthenticatorUtil
 import eu.kanade.tachiyomi.util.system.AuthenticatorUtil.isAuthenticationSupported
 import eu.kanade.tachiyomi.util.view.setSecureScreen
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.onEach
 import uy.kohesive.injekt.Injekt
@@ -21,7 +26,11 @@ import uy.kohesive.injekt.api.get
 import uy.kohesive.injekt.injectLazy
 
 interface SecureActivityDelegate {
-    fun registerSecureActivity(activity: AppCompatActivity)
+    fun registerSecureActivity(
+        activity: AppCompatActivity,
+        alwaysSecure: Boolean = false,
+        incognitoFlow: Flow<Boolean>? = null,
+    )
 
     companion object {
         /**
@@ -75,12 +84,21 @@ interface SecureActivityDelegate {
 class SecureActivityDelegateImpl : SecureActivityDelegate, DefaultLifecycleObserver {
 
     private lateinit var activity: AppCompatActivity
+    private var alwaysSecure = false
+    private var incognitoFlow: Flow<Boolean>? = null
 
     private val preferences: BasePreferences by injectLazy()
+    private val sourcePreferences: SourcePreferences by injectLazy()
     private val securityPreferences: SecurityPreferences by injectLazy()
 
-    override fun registerSecureActivity(activity: AppCompatActivity) {
+    override fun registerSecureActivity(
+        activity: AppCompatActivity,
+        alwaysSecure: Boolean,
+        incognitoFlow: Flow<Boolean>?,
+    ) {
         this.activity = activity
+        this.alwaysSecure = alwaysSecure
+        this.incognitoFlow = incognitoFlow
         activity.lifecycle.addObserver(this)
     }
 
@@ -94,12 +112,11 @@ class SecureActivityDelegateImpl : SecureActivityDelegate, DefaultLifecycleObser
 
     private fun setSecureScreen() {
         val secureScreenFlow = securityPreferences.secureScreen().changes()
-        val incognitoModeFlow = preferences.incognitoMode().changes()
+        val incognitoModeFlow = incognitoFlow ?: defaultSecureIncognitoFlow(preferences, sourcePreferences)
         combine(secureScreenFlow, incognitoModeFlow) { secureScreen, incognitoMode ->
-            secureScreen == SecurityPreferences.SecureScreenMode.ALWAYS ||
-                secureScreen == SecurityPreferences.SecureScreenMode.INCOGNITO &&
-                incognitoMode
+            resolveSecureScreen(alwaysSecure, secureScreen, incognitoMode)
         }
+            .distinctUntilChanged()
             .onEach(activity.window::setSecureScreen)
             .launchIn(activity.lifecycleScope)
     }
@@ -119,4 +136,52 @@ class SecureActivityDelegateImpl : SecureActivityDelegate, DefaultLifecycleObser
             securityPreferences.useAuthenticator().set(false)
         }
     }
+}
+
+internal fun resolveSecureScreen(
+    alwaysSecure: Boolean,
+    secureScreen: SecurityPreferences.SecureScreenMode,
+    incognitoMode: Boolean,
+): Boolean {
+    return alwaysSecure ||
+        secureScreen == SecurityPreferences.SecureScreenMode.ALWAYS ||
+        secureScreen == SecurityPreferences.SecureScreenMode.INCOGNITO &&
+        incognitoMode
+}
+
+internal fun defaultSecureIncognitoFlow(
+    basePreferences: BasePreferences,
+    sourcePreferences: SourcePreferences,
+): Flow<Boolean> {
+    return combine(
+        basePreferences.incognitoMode().changes(),
+        sourcePreferences.incognitoMangaExtensions().changes(),
+        sourcePreferences.incognitoAnimeExtensions().changes(),
+    ) { globalIncognito, incognitoManga, incognitoAnime ->
+        globalIncognito || incognitoManga.isNotEmpty() || incognitoAnime.isNotEmpty()
+    }.distinctUntilChanged()
+}
+
+internal fun scopedSecureIncognitoFlow(
+    sourceIdFlow: Flow<Long?>,
+    subscribeIncognito: (Long) -> Flow<Boolean>,
+    basePreferences: BasePreferences,
+    incognitoExtensionsFlow: Flow<Set<String>>,
+    alwaysIncognitoWhenUnresolved: Boolean = false,
+): Flow<Boolean> {
+    return sourceIdFlow.flatMapLatest { sourceId ->
+        if (sourceId != null) {
+            subscribeIncognito(sourceId)
+        } else if (alwaysIncognitoWhenUnresolved) {
+            flowOf(true)
+        } else {
+            // Fail-closed until sourceId resolves if any incognito extension exists.
+            combine(
+                basePreferences.incognitoMode().changes(),
+                incognitoExtensionsFlow,
+            ) { globalIncognito, incognitoExtensions ->
+                globalIncognito || incognitoExtensions.isNotEmpty()
+            }
+        }
+    }.distinctUntilChanged()
 }
