@@ -27,17 +27,21 @@ ON episode.anime_id = max_last_seen.anime_id;
 
 animehistory:
 SELECT
-id,
-animeId,
-episodeId,
-title,
-thumbnailUrl,
-source,
-favorite,
-cover_last_modified,
-episodeNumber,
-seenAt
+animehistoryView.id,
+animehistoryView.animeId,
+animehistoryView.episodeId,
+animehistoryView.title,
+animehistoryView.thumbnailUrl,
+animehistoryView.source,
+animehistoryView.favorite,
+animehistoryView.cover_last_modified,
+animehistoryView.episodeNumber,
+animehistoryView.seenAt,
+HT.remote_url AS editionUrl,
+HI.remote_url AS itemUrl
 FROM animehistoryView
+JOIN anime HT ON HT.id = animehistoryView.animeId
+JOIN episode HI ON HI.id = animehistoryView.episodeId
 WHERE animehistoryView.seenAt > 0
 AND maxSeenAtEpisodeId = animehistoryView.episodeId
 AND lower(animehistoryView.title) LIKE ('%' || :query || '%')
@@ -45,17 +49,21 @@ ORDER BY seenAt DESC;
 
 getLatestAnimeHistory:
 SELECT
-id,
-animeId,
-episodeId,
-title,
-thumbnailUrl,
-source,
-favorite,
-cover_last_modified,
-episodeNumber,
-seenAt
+animehistoryView.id,
+animehistoryView.animeId,
+animehistoryView.episodeId,
+animehistoryView.title,
+animehistoryView.thumbnailUrl,
+animehistoryView.source,
+animehistoryView.favorite,
+animehistoryView.cover_last_modified,
+animehistoryView.episodeNumber,
+animehistoryView.seenAt,
+HT.remote_url AS editionUrl,
+HI.remote_url AS itemUrl
 FROM animehistoryView
+JOIN anime HT ON HT.id = animehistoryView.animeId
+JOIN episode HI ON HI.id = animehistoryView.episodeId
 WHERE animehistoryView.seenAt > 0
 ORDER BY seenAt DESC
 LIMIT 1;

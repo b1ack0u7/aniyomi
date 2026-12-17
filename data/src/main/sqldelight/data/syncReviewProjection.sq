@@ -1,0 +1,333 @@
+CREATE TABLE sync_review_projection_migration (
+    collection_id TEXT NOT NULL,
+    data_epoch TEXT NOT NULL,
+    through_row_id INTEGER NOT NULL,
+    projection_version INTEGER NOT NULL,
+    complete INTEGER NOT NULL CHECK (complete IN (0, 1)),
+    PRIMARY KEY (collection_id, data_epoch)
+);
+
+CREATE TABLE sync_review_projection_event (
+    scope_rowid INTEGER NOT NULL REFERENCES sync_scope_key(id),
+    operation_id TEXT NOT NULL,
+    edition_id TEXT,
+    item_id TEXT,
+    related_edition_id TEXT,
+    projection_kind TEXT NOT NULL CHECK (projection_kind IN ('primary', 'edition-fallback', 'global-fallback', 'privacy', 'other')),
+    event_status TEXT NOT NULL CHECK (event_status IN ('pending', 'applied', 'rejected')),
+    import_source_id TEXT,
+    decision_id TEXT,
+    activity_id TEXT,
+    category_id TEXT,
+    PRIMARY KEY (scope_rowid, operation_id),
+    FOREIGN KEY (scope_rowid, operation_id)
+        REFERENCES sync_event (scope_rowid, operation_id) ON DELETE CASCADE
+);
+
+CREATE INDEX sync_review_projection_edition
+ON sync_review_projection_event(scope_rowid, edition_id, event_status, projection_kind);
+CREATE INDEX sync_review_projection_item
+ON sync_review_projection_event(scope_rowid, item_id)
+WHERE item_id IS NOT NULL;
+CREATE INDEX sync_review_projection_related
+ON sync_review_projection_event(scope_rowid, related_edition_id, event_status, projection_kind)
+WHERE related_edition_id IS NOT NULL;
+CREATE INDEX sync_review_projection_kind
+ON sync_review_projection_event(scope_rowid, projection_kind, event_status);
+CREATE INDEX sync_review_projection_import
+ON sync_review_projection_event(scope_rowid, import_source_id, decision_id, event_status)
+WHERE import_source_id IS NOT NULL;
+CREATE INDEX sync_review_projection_activity
+ON sync_review_projection_event(scope_rowid, activity_id, event_status)
+WHERE activity_id IS NOT NULL;
+CREATE INDEX sync_review_projection_category
+ON sync_review_projection_event(scope_rowid, edition_id, category_id, event_status)
+WHERE category_id IS NOT NULL;
+CREATE INDEX sync_review_projection_pending
+ON sync_review_projection_event(scope_rowid)
+WHERE event_status = 'pending';
+CREATE INDEX sync_review_projection_primary_category ON sync_review_projection_event(scope_rowid, projection_kind, event_status, edition_id, category_id, operation_id) WHERE category_id IS NOT NULL;
+
+CREATE TABLE sync_review_projection_state (
+    scope_rowid INTEGER NOT NULL REFERENCES sync_scope_key(id),
+    edition_id TEXT NOT NULL,
+    projection TEXT NOT NULL,
+    PRIMARY KEY (scope_rowid, edition_id)
+);
+
+migration:
+SELECT through_row_id, complete FROM sync_review_projection_migration
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch AND projection_version = :version;
+
+saveMigration:
+INSERT INTO sync_review_projection_migration(collection_id, data_epoch, through_row_id, projection_version, complete)
+VALUES (:collectionId, :dataEpoch, :throughRowId, :version, :complete)
+ON CONFLICT(collection_id, data_epoch)
+DO UPDATE SET through_row_id = :throughRowId, projection_version = :version, complete = :complete;
+
+unindexedEvents:
+SELECT rowid AS scan_id, projection_bytes, status FROM sync_event NOT INDEXED
+WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND rowid > :afterRowId
+ORDER BY rowid
+LIMIT :batchSize;
+
+putEvent {
+    INSERT INTO sync_scope_key (collection_id, data_epoch)
+    VALUES (:collectionId, :dataEpoch)
+    ON CONFLICT (collection_id, data_epoch) DO NOTHING;
+
+    INSERT INTO sync_review_projection_event(
+        scope_rowid, operation_id, edition_id, item_id, related_edition_id,
+        projection_kind, event_status, import_source_id, decision_id, activity_id, category_id
+    )
+    VALUES (
+        (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch),
+        :operationId, :editionId, :itemId, :relatedEditionId,
+        :projectionKind, :eventStatus, :importSourceId, :decisionId, :activityId, :categoryId
+    )
+    ON CONFLICT(scope_rowid, operation_id)
+    DO UPDATE SET edition_id = :editionId, item_id = :itemId, related_edition_id = :relatedEditionId,
+        projection_kind = :projectionKind, event_status = :eventStatus,
+        import_source_id = :importSourceId, decision_id = :decisionId, activity_id = :activityId,
+        category_id = :categoryId
+    WHERE edition_id IS NOT excluded.edition_id OR item_id IS NOT excluded.item_id
+       OR related_edition_id IS NOT excluded.related_edition_id OR projection_kind IS NOT excluded.projection_kind
+       OR event_status IS NOT excluded.event_status OR import_source_id IS NOT excluded.import_source_id
+       OR decision_id IS NOT excluded.decision_id OR activity_id IS NOT excluded.activity_id
+       OR category_id IS NOT excluded.category_id;
+}
+
+setEventStatus:
+UPDATE sync_review_projection_event SET event_status = :status
+WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND operation_id = :operationId;
+
+hasPending:
+SELECT EXISTS (SELECT 1 FROM sync_review_projection_event
+    WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+    AND event_status = 'pending');
+
+requiresGlobalReplay:
+SELECT EXISTS (SELECT 1 FROM sync_review_projection_event
+    WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+    AND (
+        projection_kind = 'global-fallback'
+        OR (projection_kind = 'privacy' AND edition_id IS NULL)
+    )
+    AND event_status = 'applied')
+OR EXISTS (
+    SELECT 1 FROM sync_control
+    WHERE collection_id = :collectionId AND data_epoch = :dataEpoch
+    AND receipt_bytes IS NULL
+)
+OR EXISTS (
+    SELECT 1 FROM sync_review_projection_event AS dependency
+    JOIN sync_review_projection_event AS other
+    ON other.scope_rowid = dependency.scope_rowid
+    AND other.import_source_id = dependency.import_source_id AND other.decision_id = dependency.decision_id
+    AND other.event_status = 'applied' AND other.operation_id <> dependency.operation_id
+    WHERE dependency.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+    AND dependency.projection_kind = 'other' AND dependency.event_status = 'applied'
+    AND dependency.import_source_id IS NOT NULL
+);
+
+hasUnpreparedLocalRedactions:
+SELECT EXISTS (
+    SELECT 1 FROM sync_review_projection_event AS reference
+    CROSS JOIN sync_event AS event
+    WHERE reference.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+    AND reference.projection_kind = 'privacy' AND reference.event_status IN ('pending', 'applied')
+    AND event.scope_rowid = reference.scope_rowid
+    AND event.operation_id = reference.operation_id
+    AND event.writer_rowid = (SELECT id FROM sync_writer_key WHERE writer_id = :deviceId)
+    AND NOT EXISTS (
+        SELECT 1 FROM sync_control AS control WHERE control.collection_id = :collectionId
+        AND control.data_epoch = :dataEpoch AND control.operation_id = event.operation_id
+    )
+);
+
+hasLocalPrivacyCandidates:
+SELECT EXISTS (
+    SELECT 1 FROM sync_event AS event
+    WHERE event.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+    AND event.writer_rowid = (SELECT id FROM sync_writer_key WHERE writer_id = :deviceId)
+    AND event.status IN ('pending', 'applied') AND NOT EXISTS (
+        SELECT 1 FROM sync_control AS control WHERE control.collection_id = :collectionId
+        AND control.data_epoch = :dataEpoch AND control.operation_id = event.operation_id
+    )
+);
+
+requiresEditionReplay:
+SELECT EXISTS (
+    SELECT 1 FROM sync_review_projection_event
+    WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+    AND event_status = 'applied'
+    AND projection_kind = 'edition-fallback' AND edition_id = :editionId
+    UNION ALL
+    SELECT 1 FROM sync_review_projection_event
+    WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+    AND event_status = 'applied'
+    AND projection_kind = 'edition-fallback' AND related_edition_id = :editionId
+    UNION ALL
+    SELECT 1 FROM sync_review_projection_event AS local
+    WHERE local.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+    AND local.edition_id = :editionId AND local.event_status = 'applied'
+    AND local.import_source_id IS NOT NULL
+    AND EXISTS (
+        SELECT 1 FROM sync_review_projection_event AS other
+        WHERE other.scope_rowid = local.scope_rowid
+        AND other.import_source_id = local.import_source_id AND other.decision_id = local.decision_id
+        AND other.event_status = 'applied' AND (other.edition_id IS NULL OR other.edition_id <> :editionId)
+    )
+    UNION ALL
+    SELECT 1 FROM sync_review_projection_event AS local
+    WHERE local.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+    AND local.edition_id = :editionId AND local.event_status = 'applied' AND local.activity_id IS NOT NULL
+    AND EXISTS (
+        SELECT 1 FROM sync_review_projection_event AS other
+        WHERE other.scope_rowid = local.scope_rowid
+        AND other.activity_id = local.activity_id AND other.event_status = 'applied'
+        AND (other.edition_id IS NULL OR other.edition_id <> :editionId)
+    )
+);
+
+replayEditions:
+SELECT edition_id FROM sync_review_projection_event
+WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND event_status = 'applied'
+AND projection_kind = 'edition-fallback' AND edition_id IN :editionIds
+UNION
+SELECT related_edition_id AS edition_id FROM sync_review_projection_event
+WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND event_status = 'applied'
+AND projection_kind = 'edition-fallback' AND related_edition_id IN :editionIds
+UNION
+SELECT local.edition_id FROM sync_review_projection_event AS local
+WHERE local.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND local.edition_id IN :editionIds AND local.event_status = 'applied'
+AND local.import_source_id IS NOT NULL
+AND EXISTS (
+    SELECT 1 FROM sync_review_projection_event AS other
+    WHERE other.scope_rowid = local.scope_rowid
+    AND other.import_source_id = local.import_source_id AND other.decision_id = local.decision_id
+    AND other.event_status = 'applied' AND (other.edition_id IS NULL OR other.edition_id <> local.edition_id)
+)
+UNION
+SELECT local.edition_id FROM sync_review_projection_event AS local
+WHERE local.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND local.edition_id IN :editionIds AND local.event_status = 'applied' AND local.activity_id IS NOT NULL
+AND EXISTS (
+    SELECT 1 FROM sync_review_projection_event AS other
+    WHERE other.scope_rowid = local.scope_rowid
+    AND other.activity_id = local.activity_id AND other.event_status = 'applied'
+    AND (other.edition_id IS NULL OR other.edition_id <> local.edition_id)
+);
+
+hasForeignImportIdentities:
+SELECT EXISTS (
+    SELECT 1 FROM sync_review_projection_event
+    WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+    AND event_status = 'applied'
+    AND import_source_id = :importSourceId AND decision_id IN :decisionIds
+    AND (edition_id IS NULL OR edition_id <> :editionId)
+);
+
+hasActivityIdentities:
+SELECT EXISTS (
+    SELECT 1 FROM sync_review_projection_event
+    WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+    AND event_status = 'applied'
+    AND activity_id IN :activityIds
+);
+
+hasForeignActivityIdentities:
+SELECT EXISTS (
+    SELECT 1 FROM sync_review_projection_event
+    WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+    AND event_status = 'applied'
+    AND activity_id IN :activityIds
+    AND (edition_id IS NULL OR edition_id <> :editionId)
+);
+
+hasPeerMembershipForCategory:
+SELECT EXISTS (
+    SELECT 1 FROM sync_review_projection_event
+    WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+    AND edition_id = :editionId AND category_id = :categoryId AND category_id IS NOT NULL AND event_status = 'applied'
+    AND operation_id <> :operationId
+    UNION ALL
+    SELECT 1 FROM sync_review_projection_event
+    WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+    AND edition_id = :editionId AND event_status = 'applied' AND projection_kind = 'other'
+    AND operation_id <> :operationId
+);
+
+editionEvents:
+SELECT event.projection_bytes
+FROM (
+    SELECT operation_id FROM sync_review_projection_event
+    WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+    AND edition_id = :editionId AND event_status = 'applied'
+    AND projection_kind IN ('primary', 'privacy')
+    UNION ALL
+    SELECT operation_id FROM sync_review_projection_event
+    WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+    AND event_status = 'applied' AND projection_kind = 'other'
+    UNION ALL
+    SELECT m.operation_id FROM sync_review_projection_event AS m
+    WHERE m.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+    AND m.event_status = 'applied' AND m.projection_kind = 'primary'
+    AND m.category_id IS NOT NULL AND m.edition_id <> :editionId
+    AND (
+        EXISTS (
+            SELECT 1 FROM sync_review_projection_event AS other
+            WHERE other.scope_rowid = m.scope_rowid
+            AND other.edition_id = m.edition_id
+            AND other.category_id = m.category_id
+            AND other.category_id IS NOT NULL
+            AND other.event_status = 'applied'
+            AND other.operation_id <> m.operation_id
+        )
+        OR EXISTS (
+            SELECT 1 FROM sync_review_projection_event AS other
+            WHERE other.scope_rowid = m.scope_rowid
+            AND other.edition_id = m.edition_id
+            AND other.event_status = 'applied'
+            AND other.projection_kind = 'other'
+            AND other.operation_id <> m.operation_id
+        )
+    )
+) AS reference
+CROSS JOIN sync_event AS event
+WHERE event.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND event.operation_id = reference.operation_id
+ORDER BY event.rowid;
+
+projection:
+SELECT projection FROM sync_review_projection_state
+WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND edition_id = :editionId
+AND length(CAST(projection AS BLOB)) <= :maxBytes;
+
+putProjection {
+    INSERT INTO sync_scope_key (collection_id, data_epoch)
+    VALUES (:collectionId, :dataEpoch)
+    ON CONFLICT (collection_id, data_epoch) DO NOTHING;
+
+    INSERT INTO sync_review_projection_state(scope_rowid, edition_id, projection)
+    VALUES (
+        (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch),
+        :editionId, :projection
+    )
+    ON CONFLICT(scope_rowid, edition_id) DO UPDATE SET projection = :projection;
+}
+
+invalidateProjection:
+DELETE FROM sync_review_projection_state
+WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND edition_id = :editionId;
+
+invalidateAllProjections:
+DELETE FROM sync_review_projection_state
+WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch);

@@ -58,6 +58,11 @@ SELECT *
 FROM chapter
 WHERE id = :id;
 
+getChaptersByIds:
+SELECT *
+FROM chapter
+WHERE id IN :chapterIds;
+
 getChaptersByMangaId:
 SELECT C.*
 FROM chapter C

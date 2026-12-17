@@ -1,0 +1,564 @@
+CREATE TABLE sync_incorporation_clock (
+    singleton INTEGER NOT NULL PRIMARY KEY CHECK(singleton = 1),
+    revision INTEGER NOT NULL
+);
+INSERT INTO sync_incorporation_clock VALUES(1, 0);
+
+CREATE TABLE sync_incorporation_row (
+    entity_kind TEXT NOT NULL,
+    local_id INTEGER NOT NULL,
+    generation INTEGER NOT NULL,
+    PRIMARY KEY(entity_kind, local_id)
+);
+
+CREATE TABLE sync_incorporation_job (
+    collection_id TEXT NOT NULL,
+    data_epoch TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    plan TEXT NOT NULL,
+    expected_fingerprint TEXT NOT NULL,
+    completed INTEGER NOT NULL,
+    total INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    plan_revision INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(collection_id, data_epoch, device_id, job_id)
+);
+
+CREATE TABLE sync_incorporation_receipt (
+    scope_rowid INTEGER NOT NULL REFERENCES sync_scope_key(id),
+    stable_id TEXT NOT NULL,
+    local_id INTEGER NOT NULL,
+    generation INTEGER NOT NULL,
+    PRIMARY KEY (scope_rowid, stable_id)
+);
+
+INSERT INTO sync_incorporation_row SELECT 'edition', id, 0 FROM anime;
+
+INSERT INTO sync_incorporation_row SELECT 'item', id, 0 FROM episode;
+
+INSERT INTO sync_incorporation_row SELECT 'category', id, 0 FROM category;
+
+CREATE TRIGGER sync_incorporation_anime_insert AFTER INSERT ON anime
+BEGIN
+    UPDATE sync_incorporation_clock SET revision = revision + 1 WHERE singleton = 1;
+    INSERT OR REPLACE INTO sync_incorporation_row VALUES('edition', new.id, (SELECT revision FROM sync_incorporation_clock WHERE singleton = 1));
+END;
+
+CREATE TRIGGER sync_incorporation_anime_update AFTER UPDATE ON anime
+BEGIN
+    UPDATE sync_incorporation_clock SET revision = revision + 1 WHERE singleton = 1;
+END;
+
+CREATE TRIGGER sync_incorporation_anime_delete AFTER DELETE ON anime
+BEGIN
+    UPDATE sync_incorporation_clock SET revision = revision + 1 WHERE singleton = 1;
+    DELETE FROM sync_incorporation_row WHERE entity_kind = 'edition' AND local_id = old.id;
+END;
+
+CREATE TRIGGER sync_incorporation_episode_insert AFTER INSERT ON episode
+BEGIN
+    UPDATE sync_incorporation_clock SET revision = revision + 1 WHERE singleton = 1;
+    INSERT OR REPLACE INTO sync_incorporation_row VALUES('item', new.id, (SELECT revision FROM sync_incorporation_clock WHERE singleton = 1));
+END;
+
+CREATE TRIGGER sync_incorporation_episode_update AFTER UPDATE ON episode
+BEGIN
+    UPDATE sync_incorporation_clock SET revision = revision + 1 WHERE singleton = 1;
+END;
+
+CREATE TRIGGER sync_incorporation_episode_delete AFTER DELETE ON episode
+BEGIN
+    UPDATE sync_incorporation_clock SET revision = revision + 1 WHERE singleton = 1;
+    DELETE FROM sync_incorporation_row WHERE entity_kind = 'item' AND local_id = old.id;
+END;
+
+CREATE TRIGGER sync_incorporation_category_insert AFTER INSERT ON category
+BEGIN
+    UPDATE sync_incorporation_clock SET revision = revision + 1 WHERE singleton = 1;
+    INSERT OR REPLACE INTO sync_incorporation_row VALUES('category', new.id, (SELECT revision FROM sync_incorporation_clock WHERE singleton = 1));
+END;
+
+CREATE TRIGGER sync_incorporation_category_update AFTER UPDATE ON category
+BEGIN
+    UPDATE sync_incorporation_clock SET revision = revision + 1 WHERE singleton = 1;
+END;
+
+CREATE TRIGGER sync_incorporation_category_delete AFTER DELETE ON category
+BEGIN
+    UPDATE sync_incorporation_clock SET revision = revision + 1 WHERE singleton = 1;
+    DELETE FROM sync_incorporation_row WHERE entity_kind = 'category' AND local_id = old.id;
+END;
+
+CREATE TRIGGER sync_incorporation_anime_category_insert AFTER INSERT ON anime_category
+BEGIN
+    UPDATE sync_incorporation_clock SET revision = revision + 1 WHERE singleton = 1;
+END;
+
+CREATE TRIGGER sync_incorporation_anime_category_update AFTER UPDATE ON anime_category
+BEGIN
+    UPDATE sync_incorporation_clock SET revision = revision + 1 WHERE singleton = 1;
+END;
+
+CREATE TRIGGER sync_incorporation_anime_category_delete AFTER DELETE ON anime_category
+BEGIN
+    UPDATE sync_incorporation_clock SET revision = revision + 1 WHERE singleton = 1;
+END;
+
+CREATE TRIGGER sync_incorporation_anime_history_insert AFTER INSERT ON anime_history
+BEGIN
+    UPDATE sync_incorporation_clock SET revision = revision + 1 WHERE singleton = 1;
+END;
+
+CREATE TRIGGER sync_incorporation_anime_history_update AFTER UPDATE ON anime_history
+BEGIN
+    UPDATE sync_incorporation_clock SET revision = revision + 1 WHERE singleton = 1;
+END;
+
+CREATE TRIGGER sync_incorporation_anime_history_delete AFTER DELETE ON anime_history
+BEGIN
+    UPDATE sync_incorporation_clock SET revision = revision + 1 WHERE singleton = 1;
+END;
+
+CREATE TABLE sync_incorporation_revision (
+    collection_id TEXT NOT NULL,
+    data_epoch TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision >= 0 AND typeof(revision) = 'integer'),
+    PRIMARY KEY(collection_id, data_epoch)
+);
+
+CREATE TABLE sync_incorporation_plan_clock (
+    singleton INTEGER NOT NULL PRIMARY KEY CHECK(singleton = 1),
+    revision INTEGER NOT NULL CHECK (revision >= 0 AND typeof(revision) = 'integer')
+);
+INSERT INTO sync_incorporation_plan_clock VALUES(1, 0);
+
+CREATE TRIGGER sync_incorporation_plan_insert AFTER INSERT ON sync_incorporation_job
+BEGIN
+    UPDATE sync_incorporation_plan_clock SET revision = revision + 1 WHERE singleton = 1;
+    UPDATE sync_incorporation_job SET plan_revision = (SELECT revision FROM sync_incorporation_plan_clock WHERE singleton = 1)
+    WHERE collection_id = new.collection_id AND data_epoch = new.data_epoch AND device_id = new.device_id AND job_id = new.job_id;
+END;
+
+CREATE TRIGGER sync_incorporation_plan_update AFTER UPDATE OF plan ON sync_incorporation_job
+WHEN old.plan IS NOT new.plan
+BEGIN
+    UPDATE sync_incorporation_plan_clock SET revision = revision + 1 WHERE singleton = 1;
+    UPDATE sync_incorporation_job SET plan_revision = (SELECT revision FROM sync_incorporation_plan_clock WHERE singleton = 1)
+    WHERE collection_id = new.collection_id AND data_epoch = new.data_epoch AND device_id = new.device_id AND job_id = new.job_id;
+END;
+
+CREATE TRIGGER sync_incorporation_revision_sync_event_insert AFTER INSERT ON sync_event
+BEGIN
+    INSERT INTO sync_incorporation_revision(collection_id, data_epoch, revision)
+    SELECT k.collection_id, k.data_epoch, 0 FROM sync_scope_key AS k
+    WHERE k.id = new.scope_rowid AND NOT EXISTS (
+        SELECT 1 FROM sync_incorporation_revision AS r
+        WHERE r.collection_id = k.collection_id AND r.data_epoch = k.data_epoch
+    );
+    UPDATE sync_incorporation_revision SET revision = revision + 1
+    WHERE EXISTS (
+        SELECT 1 FROM sync_scope_key AS k
+        WHERE k.id = new.scope_rowid
+          AND k.collection_id = sync_incorporation_revision.collection_id
+          AND k.data_epoch = sync_incorporation_revision.data_epoch
+    );
+END;
+
+CREATE TRIGGER sync_incorporation_revision_sync_event_delete AFTER DELETE ON sync_event
+BEGIN
+    INSERT INTO sync_incorporation_revision(collection_id, data_epoch, revision)
+    SELECT k.collection_id, k.data_epoch, 0 FROM sync_scope_key AS k
+    WHERE k.id = old.scope_rowid AND NOT EXISTS (
+        SELECT 1 FROM sync_incorporation_revision AS r
+        WHERE r.collection_id = k.collection_id AND r.data_epoch = k.data_epoch
+    );
+    UPDATE sync_incorporation_revision SET revision = revision + 1
+    WHERE EXISTS (
+        SELECT 1 FROM sync_scope_key AS k
+        WHERE k.id = old.scope_rowid
+          AND k.collection_id = sync_incorporation_revision.collection_id
+          AND k.data_epoch = sync_incorporation_revision.data_epoch
+    );
+END;
+
+CREATE TRIGGER sync_incorporation_revision_sync_event_update AFTER UPDATE ON sync_event
+WHEN old.scope_rowid IS NOT new.scope_rowid
+    OR old.operation_id IS NOT new.operation_id
+    OR old.writer_rowid IS NOT new.writer_rowid
+    OR old.sequence IS NOT new.sequence
+    OR old.original_hash IS NOT new.original_hash
+    OR old.projection_bytes IS NOT new.projection_bytes
+    OR old.status IS NOT new.status
+BEGIN
+    INSERT INTO sync_incorporation_revision(collection_id, data_epoch, revision)
+    SELECT k.collection_id, k.data_epoch, 0 FROM sync_scope_key AS k
+    WHERE k.id = old.scope_rowid AND NOT EXISTS (
+        SELECT 1 FROM sync_incorporation_revision AS r
+        WHERE r.collection_id = k.collection_id AND r.data_epoch = k.data_epoch
+    );
+    INSERT INTO sync_incorporation_revision(collection_id, data_epoch, revision)
+    SELECT k.collection_id, k.data_epoch, 0 FROM sync_scope_key AS k
+    WHERE k.id = new.scope_rowid AND NOT EXISTS (
+        SELECT 1 FROM sync_incorporation_revision AS r
+        WHERE r.collection_id = k.collection_id AND r.data_epoch = k.data_epoch
+    );
+    UPDATE sync_incorporation_revision SET revision = revision + 1
+    WHERE EXISTS (
+        SELECT 1 FROM sync_scope_key AS k
+        WHERE k.id IN (old.scope_rowid, new.scope_rowid)
+          AND k.collection_id = sync_incorporation_revision.collection_id
+          AND k.data_epoch = sync_incorporation_revision.data_epoch
+    );
+END;
+
+CREATE TRIGGER sync_incorporation_revision_sync_binding_insert AFTER INSERT ON sync_binding
+BEGIN
+    INSERT INTO sync_incorporation_revision(collection_id, data_epoch, revision)
+    SELECT k.collection_id, k.data_epoch, 0 FROM sync_scope_key AS k
+    WHERE k.id = new.scope_rowid AND NOT EXISTS (
+        SELECT 1 FROM sync_incorporation_revision AS r
+        WHERE r.collection_id = k.collection_id AND r.data_epoch = k.data_epoch
+    );
+    UPDATE sync_incorporation_revision SET revision = revision + 1
+    WHERE EXISTS (
+        SELECT 1 FROM sync_scope_key AS k
+        WHERE k.id = new.scope_rowid
+          AND k.collection_id = sync_incorporation_revision.collection_id
+          AND k.data_epoch = sync_incorporation_revision.data_epoch
+    );
+END;
+
+CREATE TRIGGER sync_incorporation_revision_sync_binding_delete AFTER DELETE ON sync_binding
+BEGIN
+    INSERT INTO sync_incorporation_revision(collection_id, data_epoch, revision)
+    SELECT k.collection_id, k.data_epoch, 0 FROM sync_scope_key AS k
+    WHERE k.id = old.scope_rowid AND NOT EXISTS (
+        SELECT 1 FROM sync_incorporation_revision AS r
+        WHERE r.collection_id = k.collection_id AND r.data_epoch = k.data_epoch
+    );
+    UPDATE sync_incorporation_revision SET revision = revision + 1
+    WHERE EXISTS (
+        SELECT 1 FROM sync_scope_key AS k
+        WHERE k.id = old.scope_rowid
+          AND k.collection_id = sync_incorporation_revision.collection_id
+          AND k.data_epoch = sync_incorporation_revision.data_epoch
+    );
+END;
+
+CREATE TRIGGER sync_incorporation_revision_sync_binding_update AFTER UPDATE ON sync_binding
+WHEN old.scope_rowid IS NOT new.scope_rowid
+    OR old.entity_kind IS NOT new.entity_kind
+    OR old.stable_id IS NOT new.stable_id
+    OR old.local_id IS NOT new.local_id
+    OR old.source_id IS NOT new.source_id
+    OR old.parent_stable_id IS NOT new.parent_stable_id
+    OR old.url_fingerprint IS NOT new.url_fingerprint
+BEGIN
+    INSERT INTO sync_incorporation_revision(collection_id, data_epoch, revision)
+    SELECT k.collection_id, k.data_epoch, 0 FROM sync_scope_key AS k
+    WHERE k.id = old.scope_rowid AND NOT EXISTS (
+        SELECT 1 FROM sync_incorporation_revision AS r
+        WHERE r.collection_id = k.collection_id AND r.data_epoch = k.data_epoch
+    );
+    INSERT INTO sync_incorporation_revision(collection_id, data_epoch, revision)
+    SELECT k.collection_id, k.data_epoch, 0 FROM sync_scope_key AS k
+    WHERE k.id = new.scope_rowid AND NOT EXISTS (
+        SELECT 1 FROM sync_incorporation_revision AS r
+        WHERE r.collection_id = k.collection_id AND r.data_epoch = k.data_epoch
+    );
+    UPDATE sync_incorporation_revision SET revision = revision + 1
+    WHERE EXISTS (
+        SELECT 1 FROM sync_scope_key AS k
+        WHERE k.id IN (old.scope_rowid, new.scope_rowid)
+          AND k.collection_id = sync_incorporation_revision.collection_id
+          AND k.data_epoch = sync_incorporation_revision.data_epoch
+    );
+END;
+
+CREATE TRIGGER sync_incorporation_revision_sync_category_binding_insert AFTER INSERT ON sync_category_binding
+BEGIN
+    INSERT INTO sync_incorporation_revision(collection_id, data_epoch, revision)
+    SELECT new.collection_id, new.data_epoch, 0 WHERE NOT EXISTS (
+        SELECT 1 FROM sync_incorporation_revision WHERE collection_id = new.collection_id AND data_epoch = new.data_epoch
+    );
+    UPDATE sync_incorporation_revision SET revision = revision + 1
+    WHERE collection_id = new.collection_id AND data_epoch = new.data_epoch;
+END;
+
+CREATE TRIGGER sync_incorporation_revision_sync_category_binding_delete AFTER DELETE ON sync_category_binding
+BEGIN
+    INSERT INTO sync_incorporation_revision(collection_id, data_epoch, revision)
+    SELECT old.collection_id, old.data_epoch, 0 WHERE NOT EXISTS (
+        SELECT 1 FROM sync_incorporation_revision WHERE collection_id = old.collection_id AND data_epoch = old.data_epoch
+    );
+    UPDATE sync_incorporation_revision SET revision = revision + 1
+    WHERE collection_id = old.collection_id AND data_epoch = old.data_epoch;
+END;
+
+CREATE TRIGGER sync_incorporation_revision_sync_category_binding_update AFTER UPDATE ON sync_category_binding
+WHEN old.collection_id IS NOT new.collection_id
+    OR old.data_epoch IS NOT new.data_epoch
+    OR old.stable_id IS NOT new.stable_id
+    OR old.local_id IS NOT new.local_id
+BEGIN
+    INSERT INTO sync_incorporation_revision(collection_id, data_epoch, revision)
+    SELECT old.collection_id, old.data_epoch, 0 WHERE NOT EXISTS (
+        SELECT 1 FROM sync_incorporation_revision WHERE collection_id = old.collection_id AND data_epoch = old.data_epoch
+    );
+    INSERT INTO sync_incorporation_revision(collection_id, data_epoch, revision)
+    SELECT new.collection_id, new.data_epoch, 0 WHERE NOT EXISTS (
+        SELECT 1 FROM sync_incorporation_revision WHERE collection_id = new.collection_id AND data_epoch = new.data_epoch
+    );
+    UPDATE sync_incorporation_revision SET revision = revision + 1
+    WHERE (collection_id = old.collection_id AND data_epoch = old.data_epoch)
+        OR (collection_id = new.collection_id AND data_epoch = new.data_epoch);
+END;
+
+CREATE TRIGGER sync_incorporation_revision_sync_control_insert AFTER INSERT ON sync_control
+BEGIN
+    INSERT INTO sync_incorporation_revision(collection_id, data_epoch, revision)
+    SELECT new.collection_id, new.data_epoch, 0 WHERE NOT EXISTS (
+        SELECT 1 FROM sync_incorporation_revision WHERE collection_id = new.collection_id AND data_epoch = new.data_epoch
+    );
+    UPDATE sync_incorporation_revision SET revision = revision + 1
+    WHERE collection_id = new.collection_id AND data_epoch = new.data_epoch;
+END;
+
+CREATE TRIGGER sync_incorporation_revision_sync_control_delete AFTER DELETE ON sync_control
+BEGIN
+    INSERT INTO sync_incorporation_revision(collection_id, data_epoch, revision)
+    SELECT old.collection_id, old.data_epoch, 0 WHERE NOT EXISTS (
+        SELECT 1 FROM sync_incorporation_revision WHERE collection_id = old.collection_id AND data_epoch = old.data_epoch
+    );
+    UPDATE sync_incorporation_revision SET revision = revision + 1
+    WHERE collection_id = old.collection_id AND data_epoch = old.data_epoch;
+END;
+
+CREATE TRIGGER sync_incorporation_revision_sync_control_update AFTER UPDATE ON sync_control
+WHEN old.collection_id IS NOT new.collection_id
+    OR old.data_epoch IS NOT new.data_epoch
+    OR old.request_digest IS NOT new.request_digest
+    OR old.operation_id IS NOT new.operation_id
+    OR old.device_id IS NOT new.device_id
+    OR old.sequence IS NOT new.sequence
+    OR old.original_hash IS NOT new.original_hash
+    OR old.request_bytes IS NOT new.request_bytes
+    OR old.receipt_bytes IS NOT new.receipt_bytes
+BEGIN
+    INSERT INTO sync_incorporation_revision(collection_id, data_epoch, revision)
+    SELECT old.collection_id, old.data_epoch, 0 WHERE NOT EXISTS (
+        SELECT 1 FROM sync_incorporation_revision WHERE collection_id = old.collection_id AND data_epoch = old.data_epoch
+    );
+    INSERT INTO sync_incorporation_revision(collection_id, data_epoch, revision)
+    SELECT new.collection_id, new.data_epoch, 0 WHERE NOT EXISTS (
+        SELECT 1 FROM sync_incorporation_revision WHERE collection_id = new.collection_id AND data_epoch = new.data_epoch
+    );
+    UPDATE sync_incorporation_revision SET revision = revision + 1
+    WHERE (collection_id = old.collection_id AND data_epoch = old.data_epoch)
+        OR (collection_id = new.collection_id AND data_epoch = new.data_epoch);
+END;
+
+invalidationRevision:
+SELECT native.revision AS native_revision,
+    COALESCE((SELECT revision FROM sync_incorporation_revision
+        WHERE collection_id = :collectionId AND data_epoch = :dataEpoch), 0) AS sync_revision
+FROM sync_incorporation_clock AS native WHERE native.singleton = 1;
+
+jobRow:
+SELECT job_id, expected_fingerprint, completed, total, status, length(CAST(plan AS BLOB)) AS plan_size
+FROM sync_incorporation_job
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch AND device_id = :deviceId AND job_id = :jobId;
+
+planRevision:
+SELECT plan_revision FROM sync_incorporation_job
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch AND device_id = :deviceId AND job_id = :jobId;
+
+revision:
+SELECT revision FROM sync_incorporation_clock WHERE singleton = 1;
+
+generation:
+SELECT generation FROM sync_incorporation_row WHERE entity_kind = :kind AND local_id = :localId;
+
+generations:
+SELECT local_id, generation FROM sync_incorporation_row WHERE entity_kind = :kind AND local_id IN :localIds;
+
+jobs:
+SELECT * FROM sync_incorporation_job
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch AND device_id = :deviceId
+ORDER BY job_id;
+
+jobRows:
+SELECT job_id, expected_fingerprint, completed, total, status, length(CAST(plan AS BLOB)) AS plan_size
+FROM sync_incorporation_job
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch AND device_id = :deviceId
+ORDER BY job_id;
+
+planChunk:
+SELECT CAST(substr(CAST(plan AS BLOB), CAST(:start AS INTEGER), CAST(:size AS INTEGER)) AS BLOB)
+FROM sync_incorporation_job
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch AND device_id = :deviceId AND job_id = :jobId;
+
+latestJobStatus:
+SELECT status FROM sync_incorporation_job
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch AND device_id = :deviceId
+ORDER BY rowid DESC LIMIT 1;
+
+saveJob:
+INSERT INTO sync_incorporation_job(collection_id, data_epoch, device_id, job_id, plan, expected_fingerprint, completed, total, status)
+VALUES (:collectionId, :dataEpoch, :deviceId, :jobId, :plan, :fingerprint, :completed, :total, :status)
+ON CONFLICT(collection_id, data_epoch, device_id, job_id) DO UPDATE SET
+    plan = excluded.plan, expected_fingerprint = excluded.expected_fingerprint,
+    completed = excluded.completed, total = excluded.total, status = excluded.status;
+
+updateJobProgress:
+UPDATE sync_incorporation_job
+SET expected_fingerprint = :fingerprint, completed = :completed, total = :total, status = :status
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch AND device_id = :deviceId AND job_id = :jobId;
+
+receipts:
+SELECT * FROM sync_incorporation_receipt
+WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch);
+
+receipt:
+SELECT generation FROM sync_incorporation_receipt
+WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND stable_id = :stableId AND local_id = :localId;
+
+saveReceipt {
+    INSERT INTO sync_scope_key (collection_id, data_epoch)
+    VALUES (:collectionId, :dataEpoch)
+    ON CONFLICT (collection_id, data_epoch) DO NOTHING;
+
+    INSERT OR REPLACE INTO sync_incorporation_receipt (scope_rowid, stable_id, local_id, generation)
+    VALUES (
+        (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch),
+        :stableId, :localId, :generation
+    );
+}
+
+categories:
+SELECT id, name, sort FROM category WHERE id > 0 ORDER BY sort, id;
+
+titles:
+SELECT T.id, T.source_id, T.remote_url, T.remote_title, T.favorite, T.parent_id, T.remote_season_number, T.remote_season_source_order
+FROM anime T WHERE T.favorite = 1 OR EXISTS (SELECT 1 FROM episode I LEFT JOIN anime_history H ON H.episode_id = I.id WHERE I.anime_id = T.id AND (I.user_seen = 1 OR I.user_bookmark = 1 OR I.user_last_second_seen > 0 OR H.last_seen > 0 OR I.user_fillermark = 1)) OR EXISTS (SELECT 1 FROM anime_category M WHERE M.anime_id = T.id) OR EXISTS (SELECT 1 FROM sync_binding B WHERE B.entity_kind = 'edition' AND B.local_id = T.id) OR T.parent_id IS NOT NULL OR EXISTS (SELECT 1 FROM anime C WHERE C.parent_id = T.id)
+ORDER BY T.id;
+
+titlesByIds:
+SELECT T.id, T.source_id, T.remote_url, T.remote_title, T.favorite, T.parent_id, T.remote_season_number, T.remote_season_source_order
+FROM anime T WHERE T.id IN :localIds AND (T.favorite = 1 OR EXISTS (SELECT 1 FROM episode I LEFT JOIN anime_history H ON H.episode_id = I.id WHERE I.anime_id = T.id AND (I.user_seen = 1 OR I.user_bookmark = 1 OR I.user_last_second_seen > 0 OR H.last_seen > 0 OR I.user_fillermark = 1)) OR EXISTS (SELECT 1 FROM anime_category M WHERE M.anime_id = T.id) OR EXISTS (SELECT 1 FROM sync_binding B WHERE B.entity_kind = 'edition' AND B.local_id = T.id) OR T.parent_id IS NOT NULL OR EXISTS (SELECT 1 FROM anime C WHERE C.parent_id = T.id))
+ORDER BY T.id;
+
+projectionTitle:
+SELECT T.id, T.source_id, T.remote_url, T.remote_title, T.favorite, T.parent_id, T.remote_season_number, T.remote_season_source_order
+FROM anime T WHERE T.id = :id;
+
+items:
+SELECT I.id, I.anime_id, I.remote_url, I.remote_name, I.user_seen, I.user_bookmark, I.user_last_second_seen, I.user_fillermark, H.last_seen
+FROM episode I LEFT JOIN anime_history H ON H.episode_id = I.id
+WHERE I.anime_id = :localId ORDER BY I.id;
+
+allIncorporationItems:
+SELECT I.id, I.anime_id, I.remote_url, I.remote_name, I.user_seen, I.user_bookmark, I.user_last_second_seen, I.user_fillermark, H.last_seen
+FROM episode I LEFT JOIN anime_history H ON H.episode_id = I.id
+WHERE I.anime_id IN :localIds
+ORDER BY I.anime_id, I.id;
+
+memberships:
+SELECT category_id FROM anime_category WHERE anime_id = :localId ORDER BY category_id;
+
+allIncorporationMemberships:
+SELECT anime_id AS parent_id, category_id FROM anime_category
+WHERE anime_id IN :localIds
+ORDER BY anime_id, category_id;
+
+sourcesByIds:
+SELECT id, name FROM source WHERE id IN :sourceIds;
+
+findTitle:
+SELECT id FROM anime WHERE source_id = :sourceId AND remote_url = :url;
+
+isUntouchedBrowseStub:
+SELECT EXISTS (
+    SELECT 1 FROM anime T
+    WHERE T.id = :localId
+    AND T.favorite = 0
+    AND T.parent_id IS NULL
+    AND NOT EXISTS (SELECT 1 FROM anime C WHERE C.parent_id = T.id)
+    AND NOT EXISTS (
+        SELECT 1 FROM episode I LEFT JOIN anime_history H ON H.episode_id = I.id
+        WHERE I.anime_id = T.id
+        AND (I.user_seen = 1 OR I.user_bookmark = 1 OR I.user_last_second_seen > 0 OR H.last_seen > 0 OR I.user_fillermark = 1)
+    )
+    AND NOT EXISTS (SELECT 1 FROM anime_category M WHERE M.anime_id = T.id)
+    AND NOT EXISTS (
+        SELECT 1 FROM sync_binding B
+        WHERE (B.entity_kind = 'edition' AND B.local_id = T.id)
+            OR (B.entity_kind = 'item' AND B.local_id IN (SELECT I.id FROM episode I WHERE I.anime_id = T.id))
+    )
+);
+
+isTitleInitialized:
+SELECT EXISTS (
+    SELECT 1 FROM anime WHERE id = :localId AND state_initialized = 1
+);
+
+alignTitleUrl:
+UPDATE anime SET remote_url = :url WHERE id = :id;
+
+findItem:
+SELECT id FROM episode WHERE anime_id = :parentId AND remote_url = :url;
+
+alignItemUrl:
+UPDATE episode SET remote_url = :url WHERE id = :id;
+
+createTitle:
+INSERT INTO anime (source_id, remote_url, remote_title, remote_status, favorite, state_initialized, user_viewer, user_episode_flags, state_cover_last_modified, date_added, user_season_flags, remote_season_number, remote_season_source_order, state_background_last_modified)
+VALUES (:sourceId, :url, :name, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0);
+
+backfillBlankTitle:
+UPDATE anime SET remote_title = :name
+WHERE id = :id AND trim(remote_title) = '';
+
+createItem:
+INSERT INTO episode (anime_id, remote_url, remote_name, user_seen, user_bookmark, user_last_second_seen, remote_episode_number, remote_source_order, state_date_fetch, remote_date_upload, remote_total_seconds, user_fillermark)
+VALUES (:parentId, :url, :name, 0, 0, 0, :episodeNumber, 0, 0, 0, 0, 0);
+
+allJobs:
+SELECT * FROM sync_incorporation_job
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch;
+
+allJobRows:
+SELECT device_id, job_id, length(CAST(plan AS BLOB)) AS plan_size
+FROM sync_incorporation_job
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch;
+
+rewritePlan:
+UPDATE sync_incorporation_job SET plan = :plan
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch AND device_id = :deviceId AND job_id = :jobId;
+
+foreignContentOwners:
+SELECT B.local_id FROM sync_binding B
+WHERE B.local_id IS NOT NULL
+AND B.scope_rowid IS NOT (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND ((B.entity_kind = 'edition' AND EXISTS (SELECT 1 FROM anime T WHERE T.id = B.local_id))
+    OR (B.entity_kind = 'item' AND EXISTS (SELECT 1 FROM episode I WHERE I.id = B.local_id)));
+
+foreignCategoryOwners:
+SELECT B.local_id FROM sync_category_binding B JOIN category C ON C.id = B.local_id
+WHERE B.collection_id != :collectionId OR B.data_epoch != :dataEpoch;
+
+
+suppressNativeHistory:
+DELETE FROM anime_history
+WHERE episode_id IN (
+    SELECT I.id FROM episode I
+    WHERE I.id IN :itemIds
+    AND NOT EXISTS (
+        SELECT 1 FROM sync_binding B
+        WHERE B.scope_rowid IS NOT (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+        AND ((B.entity_kind = 'item' AND B.local_id = I.id)
+            OR (B.entity_kind = 'edition' AND B.local_id = I.anime_id))
+    )
+);

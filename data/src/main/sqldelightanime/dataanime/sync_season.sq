@@ -1,0 +1,50 @@
+CREATE TABLE sync_season_projection (
+    collection_id TEXT NOT NULL,
+    data_epoch TEXT NOT NULL,
+    edition_id TEXT NOT NULL,
+    local_id INTEGER NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+    parent_edition_id TEXT,
+    descriptive_number TEXT,
+    projection_status TEXT NOT NULL,
+    PRIMARY KEY (collection_id, data_epoch, edition_id)
+);
+
+CREATE INDEX sync_season_projection_local_id_index ON sync_season_projection(local_id);
+
+getAnimeParentLinks:
+SELECT id, parent_id FROM anime WHERE parent_id IS NOT NULL;
+
+putSeasonProjection:
+INSERT INTO sync_season_projection(collection_id, data_epoch, edition_id, local_id, parent_edition_id,
+    descriptive_number, projection_status)
+VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(collection_id, data_epoch, edition_id) DO UPDATE SET
+    local_id = excluded.local_id,
+    parent_edition_id = excluded.parent_edition_id,
+    descriptive_number = excluded.descriptive_number,
+    projection_status = excluded.projection_status;
+
+projectSeason:
+UPDATE anime SET parent_id = :parentId, remote_season_number = :seasonNumber,
+    remote_season_source_order = :seasonOrder
+WHERE id = :localId AND (parent_id IS NOT :parentId OR remote_season_number != :seasonNumber
+    OR remote_season_source_order != :seasonOrder);
+
+markSeasonProjectionsStale:
+UPDATE sync_season_projection SET projection_status = 'stale'
+WHERE collection_id = ? AND data_epoch = ? AND projection_status != 'stale';
+
+updateLocalSeasonFlags:
+UPDATE anime SET user_season_flags = (user_season_flags & ~:mask) | (:flag & :mask)
+WHERE id = :localId;
+
+getSeasonProjections:
+SELECT * FROM sync_season_projection WHERE collection_id = :collectionId AND data_epoch = :dataEpoch;
+
+getSeasonProjection:
+SELECT * FROM sync_season_projection
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch AND edition_id = :editionId;
+
+getManagedSeasonLocalIds:
+SELECT DISTINCT local_id FROM sync_season_projection
+WHERE local_id IN :localIds AND projection_status != 'stale';

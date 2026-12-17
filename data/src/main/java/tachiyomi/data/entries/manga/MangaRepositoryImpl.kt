@@ -69,6 +69,7 @@ class MangaRepositoryImpl(
                 afterId = afterId,
                 upToId = upToId,
                 includeReadEntries = if (includeReadEntries) 1 else 0,
+                projectionVersion = aniyomi.data.sync.causal.ReviewedProjectionIndex.VERSION,
                 limit = limit,
                 mapper = MangaMapper::mapManga,
             )
@@ -78,6 +79,9 @@ class MangaRepositoryImpl(
     override suspend fun getLibraryManga(): List<LibraryManga> {
         return handler.awaitList { libraryViewQueries.library(MangaMapper::mapLibraryManga) }
     }
+
+    override fun getLibraryMangaChanges(): Flow<Unit> =
+        handler.subscribeToChanges { libraryViewQueries.library(MangaMapper::mapLibraryManga) }
 
     override fun getLibraryMangaAsFlow(): Flow<List<LibraryManga>> {
         return handler.subscribeToList { libraryViewQueries.library(MangaMapper::mapLibraryManga) }
@@ -110,12 +114,22 @@ class MangaRepositoryImpl(
         }
     }
 
-    override suspend fun setMangaCategories(mangaId: Long, categoryIds: List<Long>) {
+    override suspend fun setMangaCategories(mangaId: Long, categoryIds: List<Long>) =
+        setMangaCategories(mangaId, categoryIds) { true }
+
+    override suspend fun setMangaCategories(
+        mangaId: Long,
+        categoryIds: List<Long>,
+        isCurrent: () -> Boolean,
+    ) {
         handler.await(inTransaction = true) {
+            check(isCurrent()) { "Category assignment context expired" }
             manga_categoryQueries.deleteMangaCategoryByMangaId(mangaId)
-            categoryIds.map { categoryId ->
+            categoryIds.forEach { categoryId ->
+                check(isCurrent()) { "Category assignment context expired" }
                 manga_categoryQueries.insert(mangaId, categoryId)
             }
+            check(isCurrent()) { "Category assignment context expired" }
         }
     }
 

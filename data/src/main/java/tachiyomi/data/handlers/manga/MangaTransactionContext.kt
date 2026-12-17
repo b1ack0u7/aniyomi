@@ -21,6 +21,10 @@ internal suspend fun AndroidMangaDatabaseHandler.getCurrentMangaDatabaseContext(
     return coroutineContext[TransactionElement]?.transactionDispatcher ?: queryDispatcher
 }
 
+internal suspend fun AndroidMangaDatabaseHandler.isInMangaTransaction(): Boolean {
+    return coroutineContext[TransactionElement] != null
+}
+
 /**
  * Calls the specified suspending [block] in a database transaction. The transaction will be
  * marked as successful unless an exception is thrown in the suspending [block] or the coroutine

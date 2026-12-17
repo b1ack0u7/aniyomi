@@ -1,0 +1,86 @@
+CREATE TABLE sync_backup_import_job (
+    collection_id TEXT NOT NULL,
+    data_epoch TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    plan TEXT NOT NULL,
+    expected_fingerprint TEXT NOT NULL,
+    completed INTEGER NOT NULL,
+    total INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    PRIMARY KEY(collection_id, data_epoch, device_id, job_id)
+);
+
+CREATE TABLE sync_backup_import_manifest (
+    collection_id TEXT NOT NULL,
+    data_epoch TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    PRIMARY KEY(collection_id, data_epoch, source_id, entity_id)
+);
+
+CREATE TABLE sync_backup_import_observation (
+    collection_id TEXT NOT NULL,
+    data_epoch TEXT NOT NULL,
+    observation_id TEXT NOT NULL,
+    PRIMARY KEY(collection_id, data_epoch, observation_id)
+);
+
+CREATE TABLE sync_backup_import_projection (
+    collection_id TEXT NOT NULL,
+    data_epoch TEXT NOT NULL,
+    field_id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    PRIMARY KEY(collection_id, data_epoch, field_id)
+);
+
+jobs:
+SELECT job_id, expected_fingerprint, completed, total, status, length(CAST(plan AS BLOB)) AS plan_size
+FROM sync_backup_import_job
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch AND device_id = :deviceId
+ORDER BY job_id;
+
+allJobs:
+SELECT device_id, job_id, length(CAST(plan AS BLOB)) AS plan_size
+FROM sync_backup_import_job
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch;
+
+planChunk:
+SELECT CAST(substr(CAST(plan AS BLOB), CAST(:start AS INTEGER), CAST(:size AS INTEGER)) AS BLOB)
+FROM sync_backup_import_job
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch AND device_id = :deviceId AND job_id = :jobId;
+
+hasRunningJob:
+SELECT EXISTS (
+    SELECT 1 FROM sync_backup_import_job
+    WHERE collection_id = :collectionId AND data_epoch = :dataEpoch AND device_id = :deviceId AND status = 'RUNNING'
+);
+
+saveJob:
+INSERT OR REPLACE INTO sync_backup_import_job
+VALUES (:collectionId, :dataEpoch, :deviceId, :jobId, :plan, :fingerprint, :completed, :total, :status);
+
+rewritePlan:
+UPDATE sync_backup_import_job SET plan = :plan
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch AND device_id = :deviceId AND job_id = :jobId;
+
+manifest:
+SELECT entity_id FROM sync_backup_import_manifest
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch AND source_id = :sourceId;
+
+accept:
+INSERT OR IGNORE INTO sync_backup_import_manifest VALUES (:collectionId, :dataEpoch, :sourceId, :entityId);
+
+observations:
+SELECT observation_id FROM sync_backup_import_observation
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch;
+
+observe:
+INSERT OR IGNORE INTO sync_backup_import_observation VALUES (:collectionId, :dataEpoch, :observationId);
+
+projections:
+SELECT field_id, fingerprint FROM sync_backup_import_projection
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch;
+
+projected:
+INSERT OR REPLACE INTO sync_backup_import_projection VALUES (:collectionId, :dataEpoch, :fieldId, :fingerprint);

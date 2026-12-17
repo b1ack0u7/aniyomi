@@ -4,9 +4,12 @@ import androidx.paging.PagingSource
 import app.cash.sqldelight.ExecutableQuery
 import app.cash.sqldelight.Query
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
 import tachiyomi.data.Database
 
 interface MangaDatabaseHandler {
+
+    suspend fun isInTransaction(): Boolean = false
 
     suspend fun <T> await(inTransaction: Boolean = false, block: suspend Database.() -> T): T
 
@@ -36,6 +39,9 @@ interface MangaDatabaseHandler {
     ): T?
 
     fun <T : Any> subscribeToList(block: Database.() -> Query<T>): Flow<List<T>>
+
+    fun <T : Any> subscribeToChanges(block: Database.() -> Query<T>): Flow<Unit> =
+        subscribeToList(block).map { }
 
     fun <T : Any> subscribeToOne(block: Database.() -> Query<T>): Flow<T>
 

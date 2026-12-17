@@ -1,0 +1,106 @@
+CREATE TABLE sync_category_binding (
+    collection_id TEXT NOT NULL,
+    data_epoch TEXT NOT NULL,
+    stable_id TEXT NOT NULL,
+    local_id INTEGER CHECK (local_id > 0),
+    PRIMARY KEY (collection_id, data_epoch, stable_id),
+    FOREIGN KEY (local_id) REFERENCES category(id) ON DELETE SET NULL
+);
+
+CREATE INDEX sync_category_binding_local_id_index ON sync_category_binding(local_id);
+
+getCategoryBindings:
+SELECT * FROM sync_category_binding
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch
+ORDER BY stable_id;
+
+getCategoryOwners:
+SELECT * FROM sync_category_binding WHERE local_id = :localId;
+
+bindCategory:
+INSERT INTO sync_category_binding(collection_id, data_epoch, stable_id, local_id)
+VALUES (:collectionId, :dataEpoch, :stableId, :localId)
+ON CONFLICT(collection_id, data_epoch, stable_id) DO UPDATE SET local_id = :localId;
+
+getCategoryRow:
+SELECT * FROM category WHERE id = :localId AND id > 0;
+
+createCategory:
+INSERT INTO category(name, sort, flags, hidden)
+VALUES (:name, COALESCE((SELECT MAX(sort) + 1 FROM category WHERE id > 0), 1), 0, 0);
+
+lastCategoryId:
+SELECT last_insert_rowid();
+
+renameCategory:
+UPDATE category SET name = :name WHERE id = :localId AND id > 0 AND name IS NOT :name;
+
+toggleCategoryHidden:
+UPDATE category SET hidden = CASE WHEN hidden = 0 THEN 1 ELSE 0 END WHERE id = :localId AND id > 0;
+
+orderCategory:
+UPDATE category SET sort = :sort WHERE id = :localId AND id > 0 AND sort IS NOT :sort;
+
+removeCategory:
+DELETE FROM category WHERE id = :localId AND id > 0;
+
+categoryMembers:
+SELECT manga_id FROM manga_category WHERE category_id = :categoryId;
+
+addCategoryMember:
+INSERT OR IGNORE INTO manga_category(manga_id, category_id) VALUES (:editionId, :categoryId);
+
+removeCategoryMember:
+DELETE FROM manga_category WHERE manga_id = :editionId AND category_id = :categoryId;
+
+CREATE TABLE sync_category_archive (
+    collection_id TEXT NOT NULL,
+    data_epoch TEXT NOT NULL,
+    stable_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    sort INTEGER NOT NULL,
+    flags INTEGER NOT NULL,
+    hidden INTEGER NOT NULL,
+    PRIMARY KEY(collection_id, data_epoch, stable_id)
+);
+
+CREATE TABLE sync_category_member_archive (
+    collection_id TEXT NOT NULL,
+    data_epoch TEXT NOT NULL,
+    stable_id TEXT NOT NULL,
+    local_id INTEGER NOT NULL,
+    source_id INTEGER NOT NULL,
+    remote_url TEXT NOT NULL,
+    PRIMARY KEY(collection_id, data_epoch, stable_id, local_id)
+);
+
+getCategoryArchive:
+SELECT * FROM sync_category_archive
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch AND stable_id = :stableId;
+
+archiveCategory:
+INSERT OR REPLACE INTO sync_category_archive(collection_id, data_epoch, stable_id, name, sort, flags, hidden)
+SELECT :collectionId, :dataEpoch, :stableId, name, sort, flags, hidden FROM category WHERE id = :localId;
+
+archiveMembers:
+INSERT OR REPLACE INTO sync_category_member_archive(collection_id, data_epoch, stable_id, local_id, source_id, remote_url)
+SELECT :collectionId, :dataEpoch, :stableId, T.id, T.source_id, T.remote_url
+FROM manga T JOIN manga_category M ON T.id = M.manga_id WHERE M.category_id = :localId;
+
+restoreCategory:
+INSERT INTO category(name, sort, flags, hidden)
+SELECT name, sort, flags, hidden FROM sync_category_archive
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch AND stable_id = :stableId;
+
+restoreMembers:
+INSERT OR IGNORE INTO manga_category(manga_id, category_id)
+SELECT T.id, :categoryId FROM manga T JOIN sync_category_member_archive A
+ON T.id = A.local_id AND T.source_id = A.source_id AND T.remote_url = A.remote_url
+WHERE A.collection_id = :collectionId AND A.data_epoch = :dataEpoch AND A.stable_id = :stableId;
+
+clearArchivedMembers:
+DELETE FROM sync_category_member_archive
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch AND stable_id = :stableId;
+
+getBoundCategoryCount:
+SELECT COUNT(*) FROM sync_category_binding WHERE local_id IS NOT NULL;

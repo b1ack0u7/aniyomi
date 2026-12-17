@@ -1,0 +1,102 @@
+childSetProofRows:
+SELECT C.id AS item_id,
+       C.anime_id AS parent_id,
+       C.remote_url AS item_url,
+       R.generation AS row_generation,
+       K.collection_id AS binding_collection,
+       K.data_epoch AS binding_epoch,
+       B.stable_id AS binding_id,
+       B.source_id AS binding_source,
+       B.parent_stable_id AS binding_parent,
+       B.url_fingerprint AS binding_url
+FROM episode C
+LEFT JOIN sync_incorporation_row R ON R.entity_kind = 'item' AND R.local_id = C.id
+LEFT JOIN sync_binding B ON B.entity_kind = 'item' AND B.local_id = C.id
+LEFT JOIN sync_scope_key K ON K.id = B.scope_rowid
+WHERE C.anime_id IN :parentIds
+ORDER BY C.anime_id, C.id, K.collection_id, K.data_epoch, B.stable_id;
+
+updateBrowseLocalPresentation:
+UPDATE anime SET
+    user_episode_flags = coalesce(:flags, user_episode_flags),
+    state_cover_last_modified = coalesce(:coverModified, state_cover_last_modified),
+    state_background_last_modified = coalesce(:backgroundModified, state_background_last_modified)
+WHERE id = :parentId;
+
+rowGenerations:
+SELECT entity_kind, local_id, generation FROM sync_incorporation_row
+WHERE entity_kind = :kind AND local_id IN :localIds;
+
+rowBindings:
+SELECT scope.collection_id, scope.data_epoch, B.entity_kind, B.stable_id, B.local_id, B.source_id, B.parent_stable_id, B.url_fingerprint
+FROM sync_binding AS B
+JOIN sync_scope_key AS scope ON scope.id = B.scope_rowid
+WHERE B.entity_kind = :kind AND B.local_id IN :localIds;
+
+bindingParents:
+SELECT id, source_id, remote_url FROM anime WHERE id IN :parentIds;
+
+bindingItems:
+SELECT id, anime_id AS parent_id, remote_url FROM episode WHERE id IN :itemIds;
+
+
+sparseCatalogItems:
+SELECT I.id, I.anime_id AS parent_id, I.remote_url, I.remote_name,
+       I.user_seen AS completed, I.user_bookmark AS bookmark, I.user_last_second_seen AS position,
+       I.user_fillermark AS filler, R.generation,
+       EXISTS (SELECT 1 FROM anime_history H WHERE H.episode_id = I.id AND H.last_seen > 0) AS has_history
+FROM episode I
+LEFT JOIN sync_incorporation_row R ON R.entity_kind = 'item' AND R.local_id = I.id
+WHERE I.id IN :itemIds;
+
+
+catalogScopeWriter:
+SELECT device_id FROM sync_scope
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch
+ORDER BY next_sequence DESC, device_id
+LIMIT 1;
+
+
+sparseRetainedItems:
+SELECT scope.collection_id, scope.data_epoch, B.entity_kind, B.stable_id, B.local_id, B.source_id, B.parent_stable_id, B.url_fingerprint
+FROM sync_scope_key AS scope
+JOIN sync_binding AS B ON B.scope_rowid = scope.id
+WHERE scope.collection_id = :collectionId AND scope.data_epoch = :dataEpoch
+AND B.entity_kind = 'item' AND B.stable_id IN :stableIds;
+
+
+sparseKnownItems:
+SELECT DISTINCT item_id FROM sync_review_projection_event
+WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND item_id IN :itemIds AND event_status = 'applied';
+
+
+catalogProjectionParents:
+SELECT B.local_id FROM sync_binding B
+WHERE B.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND B.entity_kind = 'edition' AND B.local_id IS NOT NULL
+AND (:allParents = 1 OR B.local_id IN :parentIds)
+AND EXISTS (SELECT 1 FROM episode I WHERE I.anime_id = B.local_id AND NOT EXISTS (
+    SELECT 1 FROM sync_binding C WHERE C.entity_kind = 'item' AND C.local_id = I.id
+))
+AND (EXISTS (
+    SELECT 1 FROM sync_review_projection_event R
+    WHERE R.scope_rowid = B.scope_rowid
+    AND R.edition_id = B.stable_id AND R.item_id IS NOT NULL AND R.event_status = 'applied'
+    AND NOT EXISTS (
+        SELECT 1 FROM sync_binding S JOIN episode I ON I.id = S.local_id
+        WHERE S.scope_rowid = B.scope_rowid
+        AND S.entity_kind = 'item' AND S.stable_id = R.item_id
+        AND S.parent_stable_id = B.stable_id AND I.anime_id = B.local_id
+    )
+) OR NOT EXISTS (
+    SELECT 1 FROM sync_review_projection_migration M
+    WHERE M.collection_id = :collectionId AND M.data_epoch = :dataEpoch
+    AND M.projection_version = :projectionVersion AND M.complete = 1
+));
+
+unboundCatalogChildren:
+SELECT I.id FROM episode I
+WHERE I.anime_id = :parentId AND NOT EXISTS (
+    SELECT 1 FROM sync_binding B WHERE B.entity_kind = 'item' AND B.local_id = I.id
+);

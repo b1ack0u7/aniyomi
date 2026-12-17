@@ -13,6 +13,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import tachiyomi.data.Database
 
@@ -25,6 +26,10 @@ class AndroidMangaDatabaseHandler(
 ) : MangaDatabaseHandler {
 
     val suspendingTransactionId = ThreadLocal<Int>()
+
+    override suspend fun isInTransaction(): Boolean {
+        return driver.currentTransaction() != null || isInMangaTransaction()
+    }
 
     override suspend fun <T> await(inTransaction: Boolean, block: suspend Database.() -> T): T {
         return dispatch(inTransaction, block)
@@ -63,6 +68,11 @@ class AndroidMangaDatabaseHandler(
         block: suspend Database.() -> ExecutableQuery<T>,
     ): T? {
         return dispatch(inTransaction) { block(db).executeAsOneOrNull() }
+    }
+
+    override fun <T : Any> subscribeToChanges(block: Database.() -> Query<T>): Flow<Unit> = flow {
+        awaitReady()
+        emitAll(block(db).asFlow().map { })
     }
 
     override fun <T : Any> subscribeToList(block: Database.() -> Query<T>): Flow<List<T>> {

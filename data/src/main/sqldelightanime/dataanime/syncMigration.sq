@@ -1,0 +1,366 @@
+CREATE TABLE sync_migration_receipt (
+    plan_id TEXT NOT NULL PRIMARY KEY,
+    scope_identity TEXT NOT NULL,
+    commitment TEXT NOT NULL,
+    source_identity TEXT NOT NULL,
+    destination_identity TEXT NOT NULL
+);
+
+INSERT INTO sync_incorporation_row SELECT 'track', id, 0 FROM anime_track;
+
+CREATE TRIGGER sync_migration_track_insert AFTER INSERT ON anime_track
+BEGIN
+    UPDATE sync_incorporation_clock SET revision = revision + 1 WHERE singleton = 1;
+    INSERT OR REPLACE INTO sync_incorporation_row VALUES('track', new.id, (SELECT revision FROM sync_incorporation_clock WHERE singleton = 1));
+END;
+
+CREATE TRIGGER sync_migration_track_update AFTER UPDATE ON anime_track
+BEGIN
+    UPDATE sync_incorporation_clock SET revision = revision + 1 WHERE singleton = 1;
+    UPDATE sync_incorporation_row SET generation = (SELECT revision FROM sync_incorporation_clock WHERE singleton = 1)
+    WHERE entity_kind = 'track' AND local_id = new.id;
+    INSERT INTO sync_incorporation_row
+    SELECT 'track', new.id, revision FROM sync_incorporation_clock WHERE singleton = 1
+    AND NOT EXISTS (SELECT 1 FROM sync_incorporation_row WHERE entity_kind = 'track' AND local_id = new.id);
+END;
+
+CREATE TRIGGER sync_migration_track_delete AFTER DELETE ON anime_track
+BEGIN
+    UPDATE sync_incorporation_clock SET revision = revision + 1 WHERE singleton = 1;
+    DELETE FROM sync_incorporation_row WHERE entity_kind = 'track' AND local_id = old.id;
+END;
+
+receipt:
+SELECT * FROM sync_migration_receipt WHERE plan_id = :planId;
+
+accept:
+INSERT INTO sync_migration_receipt VALUES (:planId, :scopeIdentity, :commitment, :sourceIdentity, :destinationIdentity);
+
+applyProgress:
+UPDATE episode SET user_seen = :completed, user_bookmark = :bookmark,
+    user_last_second_seen = :position, user_fillermark = :filler
+WHERE id = :itemId;
+
+copyDefaults:
+UPDATE anime SET user_viewer = :viewer, user_episode_flags = :flags WHERE id = :parentId;
+
+setFavorite:
+UPDATE anime SET favorite = :favorite, date_added = :dateAdded WHERE id = :parentId;
+
+copyAssociations:
+INSERT INTO anime_track(anime_id, sync_id, remote_id, library_id, title, last_episode_seen,
+    total_episodes, status, score, remote_url, start_date, finish_date, private)
+SELECT :destinationId, sync_id, remote_id, library_id, title, last_episode_seen,
+    total_episodes, status, score, remote_url, start_date, finish_date, private
+FROM anime_track WHERE anime_id = :sourceId;
+
+allAssociations:
+SELECT * FROM anime_track WHERE anime_id IN :parentIds ORDER BY id;
+
+previousReceipts:
+SELECT plan_id FROM sync_migration_receipt
+WHERE scope_identity = :scopeIdentity AND source_identity = :sourceIdentity AND destination_identity = :destinationIdentity
+ORDER BY rowid DESC;
+
+insertCatalog:
+INSERT INTO episode(anime_id, remote_url, remote_name, user_seen, user_bookmark, user_last_second_seen, remote_total_seconds,
+    remote_episode_number, remote_source_order, state_date_fetch, remote_date_upload, user_fillermark)
+VALUES (:parentId, :url, :name, 0, 0, 0, 0, :number, :sourceOrder, :fetchedAt, :uploadedAt, 0)
+ON CONFLICT(anime_id, remote_url) DO UPDATE SET remote_episode_number = excluded.remote_episode_number
+WHERE episode.remote_episode_number = -1.0 AND excluded.remote_episode_number >= 0.0;
+
+preserveDateAdded:
+UPDATE anime SET date_added = :dateAdded WHERE id = :parentId;
+
+CREATE TABLE sync_migration_link (
+    migration_id TEXT NOT NULL PRIMARY KEY,
+    format_version INTEGER NOT NULL CHECK(format_version = 1),
+    scope_identity TEXT NOT NULL,
+    collection_id TEXT,
+    source_edition_identity TEXT NOT NULL,
+    destination_edition_identity TEXT NOT NULL,
+    source_source_id INTEGER NOT NULL,
+    source_url TEXT NOT NULL,
+    destination_source_id INTEGER NOT NULL,
+    destination_url TEXT NOT NULL,
+    replaces_source INTEGER NOT NULL CHECK(replaces_source IN (0, 1)),
+    baseline_version INTEGER NOT NULL DEFAULT 1 CHECK(baseline_version IN (1, 2)),
+    following_disabled INTEGER NOT NULL DEFAULT 0 CHECK(following_disabled IN (0, 1)),
+    following_paused INTEGER NOT NULL DEFAULT 0 CHECK(following_paused IN (0, 1))
+);
+
+CREATE INDEX sync_migration_link_source ON sync_migration_link(scope_identity, source_source_id, source_url);
+
+CREATE TABLE sync_migration_link_item (
+    migration_id TEXT NOT NULL,
+    source_item_url TEXT NOT NULL,
+    destination_item_url TEXT NOT NULL,
+    source_identity TEXT NOT NULL,
+    destination_identity TEXT NOT NULL,
+    source_baseline TEXT NOT NULL,
+    destination_baseline TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('WAITING_FOR_SERVER', 'NEEDS_REVIEW', 'NEEDS_POSITION_REVIEW', 'WAITING_FOR_CATALOG')),
+    source_field_baselines TEXT,
+    PRIMARY KEY(migration_id, source_item_url),
+    UNIQUE(migration_id, destination_item_url),
+    FOREIGN KEY(migration_id) REFERENCES sync_migration_link(migration_id)
+);
+
+continuityLinks:
+SELECT * FROM sync_migration_link WHERE scope_identity = :scopeIdentity ORDER BY rowid;
+
+continuityPairs:
+SELECT * FROM sync_migration_link_item WHERE migration_id = :migrationId ORDER BY source_item_url;
+
+insertContinuityLink:
+INSERT INTO sync_migration_link VALUES (:migrationId, 1, :scopeIdentity, :collectionId,
+    :sourceEditionIdentity, :destinationEditionIdentity, :sourceSourceId, :sourceUrl,
+    :destinationSourceId, :destinationUrl, :replacesSource, :baselineVersion, 0, 0);
+
+insertContinuityPair:
+INSERT INTO sync_migration_link_item(migration_id, source_item_url, destination_item_url,
+    source_identity, destination_identity, source_baseline, destination_baseline, status, source_field_baselines)
+VALUES (:migrationId, :sourceItemUrl, :destinationItemUrl, :sourceIdentity, :destinationIdentity,
+    :sourceBaseline, :destinationBaseline, 'WAITING_FOR_SERVER', :sourceFieldBaselines);
+
+updateContinuityPair:
+UPDATE sync_migration_link_item SET source_baseline = :sourceBaseline,
+    destination_baseline = :destinationBaseline, status = :status, source_field_baselines = :sourceFieldBaselines
+WHERE migration_id = :migrationId AND source_item_url = :sourceItemUrl;
+
+continuityNativeItem:
+SELECT parent.id AS parent_id, child.id AS item_id, parent.remote_title AS title_name,
+    child.remote_name AS item_name, child.user_seen AS completed,
+    child.user_bookmark AS bookmark, child.user_last_second_seen AS position,
+    child.user_fillermark AS filler, COALESCE(intent.revision, 0) AS intent_revision,
+    COALESCE(intent.completion_intent, 0) AS completion_intent,
+    COALESCE(intent.bookmark_intent, 0) AS bookmark_intent,
+    COALESCE(intent.position_intent, 0) AS position_intent,
+    COALESCE(intent.filler_intent, 0) AS filler_intent
+FROM anime AS parent JOIN episode AS child ON child.anime_id = parent.id
+LEFT JOIN sync_migration_personal_intent AS intent ON intent.source_id = parent.source_id
+AND intent.title_url = parent.remote_url AND intent.item_url = child.remote_url
+WHERE parent.source_id = :sourceId AND parent.remote_url = :titleUrl AND child.remote_url = :itemUrl;
+
+CREATE TABLE sync_migration_position_review (
+    review_id TEXT NOT NULL PRIMARY KEY,
+    migration_id TEXT NOT NULL,
+    FOREIGN KEY(migration_id) REFERENCES sync_migration_link(migration_id)
+);
+
+hasContinuityLinks:
+SELECT EXISTS(SELECT 1 FROM sync_migration_link WHERE scope_identity = :scopeIdentity);
+
+hasPositionReview:
+SELECT EXISTS(SELECT 1 FROM sync_migration_position_review WHERE review_id = :reviewId);
+
+acceptPositionReview:
+INSERT INTO sync_migration_position_review VALUES (:reviewId, :migrationId);
+
+CREATE INDEX sync_migration_source_edition ON sync_migration_link(scope_identity, source_edition_identity);
+CREATE INDEX sync_migration_destination_edition ON sync_migration_link(scope_identity, destination_edition_identity);
+CREATE INDEX sync_migration_source_item ON sync_migration_link_item(source_identity);
+CREATE INDEX sync_migration_destination_item ON sync_migration_link_item(destination_identity);
+
+CREATE TABLE sync_migration_personal_intent (
+    source_id INTEGER NOT NULL,
+    title_url TEXT NOT NULL,
+    item_url TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK(revision > 0),
+    completion_intent INTEGER NOT NULL DEFAULT 0,
+    bookmark_intent INTEGER NOT NULL DEFAULT 0,
+    position_intent INTEGER NOT NULL DEFAULT 0,
+    filler_intent INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(source_id, title_url, item_url)
+);
+
+continuityAffected:
+SELECT link.migration_id, link.format_version, link.scope_identity, link.collection_id,
+    link.source_source_id, link.source_url, link.destination_source_id, link.destination_url, link.replaces_source, link.baseline_version, link.following_disabled, link.following_paused,
+    pair.source_item_url, pair.destination_item_url, pair.source_baseline, pair.destination_baseline, pair.status, pair.source_field_baselines
+FROM sync_migration_link_item AS pair CROSS JOIN sync_migration_link AS link
+WHERE link.migration_id = pair.migration_id AND link.scope_identity = :scopeIdentity AND link.replaces_source = 1 AND pair.source_identity IN :itemIdentities
+UNION
+SELECT link.migration_id, link.format_version, link.scope_identity, link.collection_id,
+    link.source_source_id, link.source_url, link.destination_source_id, link.destination_url, link.replaces_source, link.baseline_version, link.following_disabled, link.following_paused,
+    pair.source_item_url, pair.destination_item_url, pair.source_baseline, pair.destination_baseline, pair.status, pair.source_field_baselines
+FROM sync_migration_link_item AS pair CROSS JOIN sync_migration_link AS link
+WHERE link.migration_id = pair.migration_id AND link.scope_identity = :scopeIdentity AND link.replaces_source = 1 AND pair.destination_identity IN :itemIdentities
+UNION
+SELECT link.migration_id, link.format_version, link.scope_identity, link.collection_id,
+    link.source_source_id, link.source_url, link.destination_source_id, link.destination_url, link.replaces_source, link.baseline_version, link.following_disabled, link.following_paused,
+    pair.source_item_url, pair.destination_item_url, pair.source_baseline, pair.destination_baseline, pair.status, pair.source_field_baselines
+FROM sync_migration_link AS link JOIN sync_migration_link_item AS pair USING (migration_id)
+WHERE link.scope_identity = :scopeIdentity AND link.replaces_source = 1 AND link.source_edition_identity IN :editionIdentities
+UNION
+SELECT link.migration_id, link.format_version, link.scope_identity, link.collection_id,
+    link.source_source_id, link.source_url, link.destination_source_id, link.destination_url, link.replaces_source, link.baseline_version, link.following_disabled, link.following_paused,
+    pair.source_item_url, pair.destination_item_url, pair.source_baseline, pair.destination_baseline, pair.status, pair.source_field_baselines
+FROM sync_migration_link AS link JOIN sync_migration_link_item AS pair USING (migration_id)
+WHERE link.scope_identity = :scopeIdentity AND link.replaces_source = 1 AND link.destination_edition_identity IN :editionIdentities;
+
+recordContinuityIntent:
+INSERT INTO sync_migration_personal_intent(source_id, title_url, item_url, revision,
+    completion_intent, bookmark_intent, position_intent, filler_intent)
+VALUES (:sourceId, :titleUrl, :itemUrl, 1, :completionIntent, :bookmarkIntent, :positionIntent, :fillerIntent)
+ON CONFLICT(source_id, title_url, item_url) DO UPDATE SET revision = revision + 1,
+    completion_intent = completion_intent + excluded.completion_intent,
+    bookmark_intent = bookmark_intent + excluded.bookmark_intent,
+    position_intent = position_intent + excluded.position_intent,
+    filler_intent = filler_intent + excluded.filler_intent;
+
+continuityLegacyAffected:
+SELECT child.id AS item_id, parent.source_id, parent.remote_url AS title_url, child.remote_url AS item_url
+FROM anime AS parent JOIN episode AS child ON child.anime_id = parent.id
+WHERE child.id IN :itemIds;
+
+continuityArchivedItem:
+SELECT saved.completed, saved.bookmark, saved.position, saved.filler, saved.item_name,
+    COALESCE(intent.revision, 0) AS intent_revision,
+    COALESCE(intent.completion_intent, 0) AS completion_intent,
+    COALESCE(intent.bookmark_intent, 0) AS bookmark_intent,
+    COALESCE(intent.position_intent, 0) AS position_intent,
+    COALESCE(intent.filler_intent, 0) AS filler_intent
+FROM catalog_personal_state AS saved
+LEFT JOIN sync_migration_personal_intent AS intent ON intent.source_id = saved.source_id
+AND intent.title_url = saved.edition_url AND intent.item_url = saved.item_url
+WHERE saved.collection_id = '' AND saved.data_epoch = '' AND saved.source_id = :sourceId
+AND saved.edition_fingerprint = :editionFingerprint AND saved.item_fingerprint = :itemFingerprint;
+
+CREATE TABLE sync_migration_transport (
+    migration_id TEXT NOT NULL PRIMARY KEY,
+    scope_identity TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    remote_revision INTEGER CHECK(remote_revision > 0),
+    remote_digest TEXT,
+    rejection_code TEXT,
+    remote_retired INTEGER NOT NULL DEFAULT 0 CHECK(remote_retired IN (0, 1)),
+    status_revision INTEGER NOT NULL DEFAULT 0,
+    server_validated INTEGER NOT NULL DEFAULT 1 CHECK(server_validated IN (0, 1)),
+    observed_context TEXT,
+    retired_context TEXT,
+    FOREIGN KEY(migration_id) REFERENCES sync_migration_link(migration_id)
+);
+
+CREATE INDEX sync_migration_transport_scope ON sync_migration_transport(scope_identity, remote_revision);
+
+CREATE TABLE sync_migration_cursor (
+    scope_identity TEXT NOT NULL PRIMARY KEY,
+    revision INTEGER NOT NULL CHECK(revision >= 0),
+    server_context TEXT,
+    activated_revision INTEGER NOT NULL DEFAULT -1 CHECK(activated_revision >= -1)
+);
+
+continuityTransport:
+SELECT * FROM sync_migration_transport WHERE migration_id = :migrationId AND scope_identity = :scopeIdentity;
+
+insertContinuityTransport:
+INSERT INTO sync_migration_transport(migration_id, scope_identity, payload)
+VALUES (:migrationId, :scopeIdentity, :payload);
+
+confirmContinuityTransport:
+UPDATE sync_migration_transport SET remote_revision = COALESCE(remote_revision, :revision),
+    remote_digest = :digest, server_validated = 1
+WHERE migration_id = :migrationId AND scope_identity = :scopeIdentity;
+
+rejectContinuityTransport:
+UPDATE sync_migration_transport SET rejection_code = :code
+WHERE migration_id = :migrationId AND scope_identity = :scopeIdentity AND remote_revision IS NULL;
+
+continuityCursor:
+SELECT revision FROM sync_migration_cursor WHERE scope_identity = :scopeIdentity;
+
+saveContinuityCursor:
+INSERT INTO sync_migration_cursor(scope_identity, revision) VALUES (:scopeIdentity, :revision)
+ON CONFLICT(scope_identity) DO UPDATE SET revision = excluded.revision;
+
+
+continuityTopologyPayloads:
+SELECT event.projection_bytes FROM sync_review_projection_event AS reference
+JOIN sync_event AS event ON event.scope_rowid = reference.scope_rowid
+AND event.operation_id = reference.operation_id
+WHERE reference.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND reference.projection_kind = 'global-fallback' AND event.status = 'applied'
+AND (instr(CAST(event.projection_bytes AS TEXT), 'AliasEdition') > 0 OR instr(CAST(event.projection_bytes AS TEXT), 'AliasItem') > 0);
+
+continuityUnindexedTopologyPayloads:
+SELECT event.projection_bytes FROM sync_event AS event
+WHERE event.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND event.status = 'applied'
+AND NOT EXISTS (SELECT 1 FROM sync_review_projection_event AS reference WHERE reference.scope_rowid = event.scope_rowid
+AND reference.operation_id = event.operation_id)
+AND (instr(CAST(event.projection_bytes AS TEXT), 'AliasEdition') > 0 OR instr(CAST(event.projection_bytes AS TEXT), 'AliasItem') > 0);
+
+pendingContinuityTransfers:
+SELECT * FROM sync_migration_link AS link
+WHERE link.scope_identity = :scopeIdentity AND link.following_disabled = 0 AND NOT EXISTS (
+    SELECT 1 FROM sync_migration_transport AS transport
+    WHERE transport.migration_id = link.migration_id
+    AND (transport.remote_revision IS NOT NULL OR transport.rejection_code IS NOT NULL)
+)
+ORDER BY link.rowid LIMIT :maximum;
+
+
+disableContinuityFollowing:
+UPDATE sync_migration_link SET following_disabled = 1
+WHERE migration_id = :migrationId AND scope_identity = :scopeIdentity;
+
+pendingContinuityRetirements:
+SELECT transport.* FROM sync_migration_transport AS transport
+JOIN sync_migration_link AS link USING (migration_id)
+WHERE transport.scope_identity = :scopeIdentity AND (link.following_disabled = 1 OR transport.remote_retired = 1)
+AND transport.remote_revision IS NOT NULL AND (transport.remote_retired = 0 OR (
+    (SELECT server_context FROM sync_migration_cursor WHERE scope_identity = :scopeIdentity) IS NOT NULL
+    AND COALESCE(transport.retired_context, '') != (
+        SELECT server_context FROM sync_migration_cursor WHERE scope_identity = :scopeIdentity
+    )
+))
+AND transport.rejection_code IS NULL AND (transport.server_validated = 1 OR
+    transport.observed_context = (SELECT server_context FROM sync_migration_cursor WHERE scope_identity = :scopeIdentity))
+ORDER BY link.rowid LIMIT :maximum;
+
+retireContinuityTransport:
+UPDATE sync_migration_transport SET remote_retired = 1, status_revision = :revision, server_validated = 1,
+    retired_context = (SELECT server_context FROM sync_migration_cursor WHERE scope_identity = :scopeIdentity)
+WHERE migration_id = :migrationId AND scope_identity = :scopeIdentity;
+
+continuityServerContext:
+SELECT server_context FROM sync_migration_cursor WHERE scope_identity = :scopeIdentity;
+
+resetContinuityServerContext:
+INSERT INTO sync_migration_cursor(scope_identity, revision, server_context) VALUES (:scopeIdentity, 0, :context)
+ON CONFLICT(scope_identity) DO UPDATE SET revision = 0, server_context = excluded.server_context, activated_revision = -1;
+
+invalidateContinuityServerValidation:
+UPDATE sync_migration_transport SET server_validated = 0
+WHERE scope_identity = :scopeIdentity AND remote_revision IS NOT NULL;
+
+observeContinuityTransport:
+UPDATE sync_migration_transport SET observed_context = :context, server_validated = 0
+WHERE migration_id = :migrationId AND scope_identity = :scopeIdentity;
+
+validateObservedContinuity:
+UPDATE sync_migration_transport SET server_validated = 1
+WHERE scope_identity = :scopeIdentity AND observed_context = :context AND rejection_code IS NULL;
+
+setContinuityFollowingPaused:
+UPDATE sync_migration_link SET following_paused = :paused
+WHERE migration_id = :migrationId AND scope_identity = :scopeIdentity;
+
+retryContinuityTransport:
+UPDATE sync_migration_transport SET rejection_code = NULL
+WHERE migration_id = :migrationId AND scope_identity = :scopeIdentity AND remote_revision IS NULL
+AND rejection_code IN ('migration-conflict', 'migration-cycle');
+
+continuityNeedsActivation:
+SELECT EXISTS(SELECT 1 FROM sync_migration_cursor
+WHERE scope_identity = :scopeIdentity AND revision != activated_revision);
+
+activateContinuityCursor:
+UPDATE sync_migration_cursor SET activated_revision = revision WHERE scope_identity = :scopeIdentity;
+
+continuityPublicationEnabled:
+SELECT EXISTS(SELECT 1 FROM sync_migration_link AS link
+LEFT JOIN sync_migration_transport AS transport USING (migration_id)
+WHERE link.migration_id = :migrationId AND link.scope_identity = :scopeIdentity
+AND link.following_disabled = 0 AND transport.remote_revision IS NULL AND transport.rejection_code IS NULL);

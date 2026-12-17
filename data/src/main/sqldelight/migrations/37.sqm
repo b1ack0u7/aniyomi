@@ -1,0 +1,3 @@
+CREATE INDEX IF NOT EXISTS manga_category_category_id_index ON manga_category(category_id);
+CREATE INDEX IF NOT EXISTS sync_category_binding_local_id_index ON sync_category_binding(local_id);
+CREATE INDEX IF NOT EXISTS sync_outbox_publishable_index ON sync_outbox(scope_rowid, writer_rowid, sequence) WHERE suppressed = 0;

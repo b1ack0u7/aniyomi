@@ -1,5 +1,23 @@
 import java.util.Date;
 
+CREATE TABLE legacy_history_clear (
+    source_id INTEGER NOT NULL,
+    edition_hash TEXT NOT NULL,
+    item_hash TEXT NOT NULL,
+    PRIMARY KEY (source_id, edition_hash, item_hash)
+);
+
+rememberLegacyHistoryClear:
+INSERT OR IGNORE INTO legacy_history_clear(source_id, edition_hash, item_hash)
+VALUES (:sourceId, :editionHash, :itemHash);
+
+legacyRestoreHistoryBlocked:
+SELECT EXISTS (
+    SELECT 1 FROM legacy_history_clear
+    WHERE (source_id = 0 AND edition_hash = '' AND item_hash = '')
+        OR (source_id = :sourceId AND edition_hash = :editionHash AND item_hash IN ('', :itemHash))
+);
+
 CREATE TABLE history(
     id INTEGER NOT NULL PRIMARY KEY,
     chapter_id INTEGER NOT NULL UNIQUE,

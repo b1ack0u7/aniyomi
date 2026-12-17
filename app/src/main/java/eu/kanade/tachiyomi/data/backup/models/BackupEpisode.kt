@@ -30,11 +30,13 @@ data class BackupEpisode(
     @ProtoNumber(501) var fillermark: Boolean = false,
     @ProtoNumber(502) var summary: String? = null,
     @ProtoNumber(503) var previewUrl: String? = null,
+    @ProtoNumber(504) var catalogAvailable: Boolean = true,
 
 ) {
     fun historyMetadata() = BackupEpisode(
         url = url,
         name = name,
+        catalogAvailable = catalogAvailable,
         scanlator = scanlator,
         dateFetch = dateFetch,
         dateUpload = dateUpload,

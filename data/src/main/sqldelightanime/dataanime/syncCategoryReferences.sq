@@ -1,0 +1,94 @@
+CREATE TABLE sync_category_local_identity (
+    local_id INTEGER NOT NULL PRIMARY KEY,
+    identity TEXT NOT NULL
+);
+
+INSERT INTO sync_category_local_identity
+SELECT id, lower(hex(randomblob(16))) FROM category WHERE id > 0;
+
+CREATE TABLE sync_category_reference_boundary (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    local_id INTEGER NOT NULL,
+    previous_identity TEXT NOT NULL,
+    reason TEXT NOT NULL
+);
+
+CREATE TRIGGER sync_category_reference_replace BEFORE INSERT ON category WHEN new.id > 0
+BEGIN
+    INSERT INTO sync_category_reference_boundary(local_id, previous_identity, reason)
+    SELECT local_id, identity, 'replace' FROM sync_category_local_identity WHERE local_id = new.id;
+END;
+
+CREATE TRIGGER sync_category_reference_insert AFTER INSERT ON category WHEN new.id > 0
+BEGIN
+    INSERT OR REPLACE INTO sync_category_local_identity VALUES(new.id, lower(hex(randomblob(16))));
+END;
+
+CREATE TRIGGER sync_category_reference_delete BEFORE DELETE ON category WHEN old.id > 0
+BEGIN
+    INSERT INTO sync_category_reference_boundary(local_id, previous_identity, reason)
+    SELECT local_id, identity, 'delete' FROM sync_category_local_identity WHERE local_id = old.id;
+    DELETE FROM sync_category_local_identity WHERE local_id = old.id;
+END;
+
+CREATE TRIGGER sync_category_reference_move AFTER UPDATE OF id ON category WHEN old.id != new.id
+BEGIN
+    INSERT INTO sync_category_reference_boundary(local_id, previous_identity, reason)
+    SELECT local_id, identity, 'row-moved' FROM sync_category_local_identity WHERE local_id = old.id;
+    DELETE FROM sync_category_local_identity WHERE local_id = old.id;
+    INSERT OR REPLACE INTO sync_category_local_identity
+    SELECT new.id, lower(hex(randomblob(16))) WHERE new.id > 0;
+END;
+
+CREATE TRIGGER sync_category_reference_bind AFTER INSERT ON sync_category_binding WHEN new.local_id IS NOT NULL
+BEGIN
+    INSERT INTO sync_category_reference_boundary(local_id, previous_identity, reason)
+    SELECT local_id, identity, 'binding' FROM sync_category_local_identity WHERE local_id = new.local_id;
+    UPDATE sync_category_local_identity SET identity = lower(hex(randomblob(16))) WHERE local_id = new.local_id;
+END;
+
+CREATE TRIGGER sync_category_reference_rebind AFTER UPDATE ON sync_category_binding
+WHEN old.local_id IS NOT new.local_id OR old.collection_id != new.collection_id
+    OR old.data_epoch != new.data_epoch OR old.stable_id != new.stable_id
+BEGIN
+    INSERT INTO sync_category_reference_boundary(local_id, previous_identity, reason)
+    SELECT local_id, identity, 'binding' FROM sync_category_local_identity
+    WHERE local_id = old.local_id OR local_id = new.local_id;
+    UPDATE sync_category_local_identity SET identity = lower(hex(randomblob(16)))
+    WHERE local_id = old.local_id OR local_id = new.local_id;
+END;
+
+CREATE TRIGGER sync_category_reference_unbind AFTER DELETE ON sync_category_binding WHEN old.local_id IS NOT NULL
+BEGIN
+    INSERT INTO sync_category_reference_boundary(local_id, previous_identity, reason)
+    SELECT local_id, identity, 'binding' FROM sync_category_local_identity WHERE local_id = old.local_id;
+    UPDATE sync_category_local_identity SET identity = lower(hex(randomblob(16))) WHERE local_id = old.local_id;
+END;
+
+categoryReferenceIdentities:
+SELECT * FROM sync_category_local_identity ORDER BY local_id;
+
+categoryReferenceIdentity:
+SELECT * FROM sync_category_local_identity WHERE local_id = :localId;
+
+categoryReferenceBoundaries:
+SELECT * FROM sync_category_reference_boundary ORDER BY id;
+
+acknowledgeCategoryReferenceBoundary:
+DELETE FROM sync_category_reference_boundary WHERE id = :id;
+
+categoryWithReference:
+SELECT C.id, C.name, C.sort AS category_order, C.flags, C.hidden, I.identity AS reference_identity
+FROM category C LEFT JOIN sync_category_local_identity I ON I.local_id = C.id
+WHERE C.id = :localId;
+
+categoriesWithReference:
+SELECT C.id, C.name, C.sort AS category_order, C.flags, C.hidden, I.identity AS reference_identity
+FROM category C LEFT JOIN sync_category_local_identity I ON I.local_id = C.id
+ORDER BY C.sort;
+
+visibleCategoriesWithReference:
+SELECT C.id, C.name, C.sort AS category_order, C.flags, C.hidden, I.identity AS reference_identity
+FROM category C LEFT JOIN sync_category_local_identity I ON I.local_id = C.id
+WHERE C.hidden = 0
+ORDER BY C.sort;

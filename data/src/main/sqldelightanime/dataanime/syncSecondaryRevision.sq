@@ -1,0 +1,85 @@
+CREATE TABLE sync_secondary_revision (
+    parent_id INTEGER NOT NULL PRIMARY KEY REFERENCES anime(id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL DEFAULT 0 CHECK (revision >= 0 AND typeof(revision) = 'integer')
+);
+
+INSERT INTO sync_secondary_revision(parent_id) SELECT id FROM anime;
+
+CREATE TRIGGER sync_secondary_parent_insert AFTER INSERT ON anime
+BEGIN
+    INSERT INTO sync_secondary_revision(parent_id) VALUES(new.id);
+END;
+
+CREATE TRIGGER sync_secondary_parent_delete AFTER DELETE ON anime
+BEGIN
+    DELETE FROM sync_secondary_revision WHERE parent_id = old.id;
+END;
+
+CREATE TRIGGER sync_secondary_child_insert AFTER INSERT ON episode
+BEGIN
+    UPDATE sync_secondary_revision SET revision = revision + 1 WHERE parent_id = new.anime_id;
+END;
+
+CREATE TRIGGER sync_secondary_child_delete AFTER DELETE ON episode
+BEGIN
+    UPDATE sync_secondary_revision SET revision = revision + 1 WHERE parent_id = old.anime_id;
+END;
+
+CREATE TRIGGER sync_secondary_child_update AFTER UPDATE OF id, anime_id, remote_url ON episode
+WHEN old.id IS NOT new.id OR old.anime_id IS NOT new.anime_id OR old.remote_url IS NOT new.remote_url
+BEGIN
+    UPDATE sync_secondary_revision SET revision = revision + 1
+    WHERE parent_id IN (old.anime_id, new.anime_id);
+END;
+
+CREATE TRIGGER sync_secondary_generation_insert AFTER INSERT ON sync_incorporation_row
+WHEN new.entity_kind = 'item'
+BEGIN
+    UPDATE sync_secondary_revision SET revision = revision + 1 WHERE parent_id IN (SELECT anime_id FROM episode WHERE id = new.local_id);
+END;
+
+CREATE TRIGGER sync_secondary_generation_delete AFTER DELETE ON sync_incorporation_row
+WHEN old.entity_kind = 'item'
+BEGIN
+    UPDATE sync_secondary_revision SET revision = revision + 1 WHERE parent_id IN (SELECT anime_id FROM episode WHERE id = old.local_id);
+END;
+
+CREATE TRIGGER sync_secondary_generation_update AFTER UPDATE ON sync_incorporation_row
+WHEN (old.entity_kind = 'item' OR new.entity_kind = 'item') AND
+    (old.entity_kind IS NOT new.entity_kind OR old.local_id IS NOT new.local_id OR old.generation IS NOT new.generation)
+BEGIN
+    UPDATE sync_secondary_revision SET revision = revision + 1 WHERE parent_id IN (SELECT anime_id FROM episode WHERE (old.entity_kind = 'item' AND id = old.local_id) OR (new.entity_kind = 'item' AND id = new.local_id));
+END;
+
+CREATE TRIGGER sync_secondary_binding_insert AFTER INSERT ON sync_binding
+WHEN new.entity_kind = 'item'
+BEGIN
+    UPDATE sync_secondary_revision SET revision = revision + 1 WHERE parent_id IN (SELECT anime_id FROM episode WHERE id = new.local_id);
+END;
+
+CREATE TRIGGER sync_secondary_binding_delete AFTER DELETE ON sync_binding
+WHEN old.entity_kind = 'item'
+BEGIN
+    UPDATE sync_secondary_revision SET revision = revision + 1 WHERE parent_id IN (SELECT anime_id FROM episode WHERE id = old.local_id);
+END;
+
+CREATE TRIGGER sync_secondary_binding_update AFTER UPDATE ON sync_binding
+WHEN (old.entity_kind = 'item' OR new.entity_kind = 'item') AND (
+    old.scope_rowid IS NOT new.scope_rowid OR
+    old.entity_kind IS NOT new.entity_kind OR
+    old.stable_id IS NOT new.stable_id OR
+    old.local_id IS NOT new.local_id OR
+    old.source_id IS NOT new.source_id OR
+    old.parent_stable_id IS NOT new.parent_stable_id OR
+    old.url_fingerprint IS NOT new.url_fingerprint
+)
+BEGIN
+    UPDATE sync_secondary_revision SET revision = revision + 1 WHERE parent_id IN (SELECT anime_id FROM episode WHERE (old.entity_kind = 'item' AND id = old.local_id) OR (new.entity_kind = 'item' AND id = new.local_id));
+END;
+
+childSetRevisions:
+SELECT P.id AS parent_id, G.generation AS parent_generation, R.revision
+FROM anime P
+LEFT JOIN sync_incorporation_row G ON G.entity_kind = 'edition' AND G.local_id = P.id
+LEFT JOIN sync_secondary_revision R ON R.parent_id = P.id
+WHERE P.id IN :parentIds;

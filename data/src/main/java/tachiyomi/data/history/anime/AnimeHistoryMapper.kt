@@ -3,6 +3,7 @@ package tachiyomi.data.history.anime
 import tachiyomi.domain.entries.anime.model.AnimeCover
 import tachiyomi.domain.history.anime.model.AnimeHistory
 import tachiyomi.domain.history.anime.model.AnimeHistoryWithRelations
+import tachiyomi.domain.history.model.HistoryEntryIdentity
 import java.util.Date
 
 object AnimeHistoryMapper {
@@ -27,6 +28,8 @@ object AnimeHistoryMapper {
         coverLastModified: Long,
         episodeNumber: Double,
         seenAt: Date?,
+        editionUrl: String,
+        itemUrl: String,
     ): AnimeHistoryWithRelations = AnimeHistoryWithRelations(
         id = historyId,
         episodeId = episodeId,
@@ -41,5 +44,6 @@ object AnimeHistoryMapper {
             url = thumbnailUrl,
             lastModified = coverLastModified,
         ),
+        identity = HistoryEntryIdentity(sourceId, editionUrl, itemUrl),
     )
 }

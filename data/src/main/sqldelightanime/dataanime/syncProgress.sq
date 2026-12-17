@@ -1,0 +1,67 @@
+localSummary:
+WITH eligible(id) AS (
+    SELECT T.id FROM anime T
+    WHERE T.source_id != 0 AND (
+        T.favorite = 1
+        OR EXISTS (
+            SELECT 1 FROM episode I LEFT JOIN anime_history H ON H.episode_id = I.id
+            WHERE I.anime_id = T.id
+              AND (I.user_seen = 1 OR I.user_bookmark = 1 OR I.user_last_second_seen > 0 OR H.last_seen > 0 OR I.user_fillermark = 1)
+        )
+        OR EXISTS (SELECT 1 FROM anime_category M WHERE M.anime_id = T.id)
+        OR EXISTS (SELECT 1 FROM sync_binding B WHERE B.entity_kind = 'edition' AND B.local_id = T.id)
+        OR T.parent_id IS NOT NULL
+        OR EXISTS (SELECT 1 FROM anime C WHERE C.parent_id = T.id)
+    )
+)
+SELECT
+    (SELECT COUNT(*) FROM eligible) AS titles,
+    (SELECT COUNT(*) FROM anime WHERE source_id != 0 AND favorite = 1) AS favorites,
+    (SELECT COUNT(*) FROM episode WHERE anime_id IN (SELECT id FROM eligible)) AS items,
+    (SELECT COUNT(*) FROM category WHERE id > 0) AS categories;
+
+publicationCounts:
+SELECT
+    (SELECT COUNT(*) FROM sync_outbox
+     WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+     AND writer_rowid = (SELECT id FROM sync_writer_key WHERE writer_id = :deviceId)
+     AND suppressed = 0) AS pending,
+    COALESCE(
+        (SELECT pruned_receipt_count FROM sync_delivery_cursor
+         WHERE data_epoch = :dataEpoch AND writer_id = :deviceId),
+        0
+    ) + (SELECT COUNT(*) FROM sync_delivery_receipt
+     WHERE data_epoch = :dataEpoch AND writer_id = :deviceId) AS confirmed;
+
+publicationTitleSequences:
+SELECT reference.edition_id, MAX(event.sequence) AS last_sequence
+FROM sync_event AS event
+CROSS JOIN sync_review_projection_event AS reference
+WHERE reference.scope_rowid = event.scope_rowid
+AND reference.operation_id = event.operation_id
+AND event.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND event.writer_rowid = (SELECT id FROM sync_writer_key WHERE writer_id = :deviceId)
+AND reference.projection_kind = 'primary' AND reference.edition_id IS NOT NULL
+GROUP BY reference.edition_id;
+
+publicationNonPrimaryEvents:
+SELECT event.sequence, event.projection_bytes
+FROM sync_event AS event
+CROSS JOIN sync_review_projection_event AS reference
+WHERE reference.scope_rowid = event.scope_rowid
+AND reference.operation_id = event.operation_id
+AND event.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND event.writer_rowid = (SELECT id FROM sync_writer_key WHERE writer_id = :deviceId)
+AND event.sequence > :afterSequence AND reference.projection_kind <> 'primary'
+ORDER BY event.sequence
+LIMIT :batchSize;
+
+publicationConfirmedThrough:
+SELECT COALESCE(
+    (SELECT MIN(sequence) - 1 FROM sync_outbox
+     WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+     AND writer_rowid = (SELECT id FROM sync_writer_key WHERE writer_id = :deviceId)),
+    (SELECT next_sequence - 1 FROM sync_scope
+     WHERE collection_id = :collectionId AND data_epoch = :dataEpoch AND device_id = :deviceId),
+    0
+) AS confirmed_through;

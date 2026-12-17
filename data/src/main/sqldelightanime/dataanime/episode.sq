@@ -60,6 +60,11 @@ SELECT *
 FROM episode
 WHERE id = :id;
 
+getEpisodesByIds:
+SELECT *
+FROM episode
+WHERE id IN :episodeIds;
+
 getEpisodesByAnimeId:
 SELECT *
 FROM episode

@@ -1,0 +1,388 @@
+CREATE TABLE sync_delivery_owner (
+    slot INTEGER PRIMARY KEY CHECK (slot = 1),
+    account_id TEXT NOT NULL,
+    collection_id TEXT NOT NULL
+);
+
+CREATE TABLE sync_delivery_cursor (
+    data_epoch TEXT NOT NULL,
+    writer_id TEXT NOT NULL,
+    snapshot_id TEXT NOT NULL,
+    manifest_hash TEXT NOT NULL,
+    baseline_revision INTEGER NOT NULL CHECK (baseline_revision >= 0),
+    applied_revision INTEGER NOT NULL CHECK (applied_revision >= baseline_revision),
+    confirmed_contiguous_sequence INTEGER NOT NULL DEFAULT 0,
+    pruned_receipt_count INTEGER NOT NULL DEFAULT 0,
+    inbox_pruned_through INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (data_epoch, writer_id)
+);
+
+CREATE TABLE sync_delivery_inbox (
+    data_epoch TEXT NOT NULL,
+    writer_id TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    operation_id TEXT NOT NULL,
+    original_hash TEXT NOT NULL,
+    operation_writer TEXT NOT NULL,
+    operation_sequence INTEGER NOT NULL CHECK (operation_sequence > 0),
+    PRIMARY KEY (data_epoch, writer_id, revision),
+    UNIQUE (data_epoch, writer_id, operation_id),
+    UNIQUE (data_epoch, writer_id, operation_writer, operation_sequence),
+    FOREIGN KEY (data_epoch, writer_id) REFERENCES sync_delivery_cursor(data_epoch, writer_id)
+);
+
+CREATE TABLE sync_delivery_snapshot_witness (
+    data_epoch TEXT NOT NULL,
+    writer_id TEXT NOT NULL,
+    snapshot_id TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    original_hash TEXT NOT NULL,
+    operation_writer TEXT NOT NULL,
+    operation_sequence INTEGER NOT NULL CHECK (operation_sequence > 0),
+    PRIMARY KEY (data_epoch, writer_id, snapshot_id, operation_id),
+    FOREIGN KEY (data_epoch, writer_id) REFERENCES sync_delivery_cursor(data_epoch, writer_id)
+);
+
+CREATE TABLE sync_delivery_receipt (
+    data_epoch TEXT NOT NULL,
+    writer_id TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    operation_hash TEXT NOT NULL,
+    authority_receipt BLOB NOT NULL,
+    PRIMARY KEY (data_epoch, writer_id, operation_id),
+    FOREIGN KEY (data_epoch, writer_id) REFERENCES sync_delivery_cursor(data_epoch, writer_id)
+);
+
+CREATE TABLE sync_delivery_provenance (
+    data_epoch TEXT NOT NULL,
+    writer_id TEXT NOT NULL,
+    snapshot_id TEXT NOT NULL,
+    source_epoch TEXT NOT NULL,
+    source_revision INTEGER NOT NULL CHECK (source_revision > 0),
+    operation_id TEXT NOT NULL,
+    original_hash TEXT NOT NULL,
+    operation_writer TEXT NOT NULL,
+    operation_sequence INTEGER NOT NULL CHECK (operation_sequence > 0),
+    control INTEGER NOT NULL CHECK (control IN (0, 1)),
+    privacy_outcome TEXT CHECK (privacy_outcome IN ('CANCELLED', 'SUPPRESSED')),
+    PRIMARY KEY (data_epoch, writer_id, snapshot_id, operation_id),
+    FOREIGN KEY (data_epoch, writer_id) REFERENCES sync_delivery_cursor(data_epoch, writer_id)
+);
+
+CREATE TABLE sync_delivery_archive (
+    data_epoch TEXT NOT NULL,
+    writer_id TEXT NOT NULL,
+    source_epoch TEXT NOT NULL,
+    source_writer TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    operation_hash TEXT NOT NULL,
+    operation_sequence INTEGER NOT NULL CHECK (operation_sequence > 0),
+    snapshot_id TEXT NOT NULL,
+    manifest_hash TEXT NOT NULL,
+    applied_revision INTEGER NOT NULL CHECK (applied_revision >= 0),
+    review_hash TEXT NOT NULL,
+    CHECK (source_epoch != data_epoch),
+    PRIMARY KEY (data_epoch, writer_id, source_epoch, source_writer, operation_id),
+    FOREIGN KEY (data_epoch, writer_id) REFERENCES sync_delivery_cursor(data_epoch, writer_id)
+);
+
+CREATE INDEX sync_delivery_archive_review ON sync_delivery_archive(data_epoch, writer_id, review_hash);
+
+CREATE TABLE sync_delivery_reentry (
+    data_epoch TEXT NOT NULL,
+    writer_id TEXT NOT NULL,
+    snapshot_id TEXT NOT NULL,
+    manifest_hash TEXT NOT NULL,
+    review_hash TEXT NOT NULL,
+    source_epoch_count INTEGER NOT NULL CHECK (source_epoch_count > 0),
+    baseline_revision INTEGER NOT NULL CHECK (baseline_revision >= 0),
+    through_revision INTEGER NOT NULL CHECK (through_revision >= baseline_revision),
+    approved INTEGER NOT NULL CHECK (approved IN (0, 1)),
+    PRIMARY KEY (data_epoch, writer_id)
+);
+
+CREATE TABLE sync_delivery_volume (
+    slot INTEGER PRIMARY KEY CHECK (slot = 1),
+    destination_epoch TEXT NOT NULL,
+    destination_writer TEXT NOT NULL,
+    anchor BLOB NOT NULL
+);
+
+getOwner:
+SELECT account_id, collection_id FROM sync_delivery_owner WHERE slot = 1;
+
+claimOwner:
+INSERT INTO sync_delivery_owner(slot, account_id, collection_id) VALUES (1, :accountId, :collectionId);
+
+getEpochs:
+SELECT DISTINCT data_epoch FROM sync_delivery_cursor;
+
+getCursor:
+SELECT snapshot_id, manifest_hash, baseline_revision, applied_revision,
+    confirmed_contiguous_sequence, pruned_receipt_count, inbox_pruned_through
+FROM sync_delivery_cursor
+WHERE data_epoch = :dataEpoch AND writer_id = :writerId;
+
+insertCursor:
+INSERT INTO sync_delivery_cursor
+    (data_epoch, writer_id, snapshot_id, manifest_hash, baseline_revision, applied_revision,
+     confirmed_contiguous_sequence, pruned_receipt_count, inbox_pruned_through)
+VALUES (:dataEpoch, :writerId, :snapshotId, :manifestHash, :baselineRevision, :baselineRevision,
+     0, 0, :baselineRevision);
+
+replaceCursor:
+UPDATE sync_delivery_cursor SET
+    snapshot_id = :snapshotId, manifest_hash = :manifestHash,
+    baseline_revision = :baselineRevision, applied_revision = :baselineRevision,
+    confirmed_contiguous_sequence = 0, pruned_receipt_count = 0, inbox_pruned_through = :baselineRevision
+WHERE data_epoch = :dataEpoch AND writer_id = :writerId;
+
+advanceCursor:
+UPDATE sync_delivery_cursor SET applied_revision = :appliedRevision
+WHERE data_epoch = :dataEpoch AND writer_id = :writerId;
+
+getInbox:
+SELECT operation_id, original_hash, operation_writer, operation_sequence FROM sync_delivery_inbox
+WHERE data_epoch = :dataEpoch AND writer_id = :writerId AND revision = :revision;
+
+insertInbox:
+INSERT INTO sync_delivery_inbox
+    (data_epoch, writer_id, revision, operation_id, original_hash, operation_writer, operation_sequence)
+VALUES (:dataEpoch, :writerId, :revision, :operationId, :originalHash, :operationWriter, :operationSequence);
+
+discardInbox:
+DELETE FROM sync_delivery_inbox WHERE data_epoch = :dataEpoch AND writer_id = :writerId;
+
+insertSnapshotWitness:
+INSERT OR IGNORE INTO sync_delivery_snapshot_witness (
+    data_epoch, writer_id, snapshot_id, operation_id, original_hash, operation_writer, operation_sequence
+) VALUES (:dataEpoch, :writerId, :snapshotId, :operationId, :originalHash, :operationWriter, :operationSequence);
+
+discardSnapshotWitnesses:
+DELETE FROM sync_delivery_snapshot_witness WHERE data_epoch = :dataEpoch AND writer_id = :writerId;
+
+hasUnconfirmedPublication:
+SELECT EXISTS (
+    SELECT 1 FROM sync_event AS event
+    LEFT JOIN sync_control AS control
+    ON control.collection_id = :collectionId AND control.data_epoch = :dataEpoch
+    AND control.operation_id = event.operation_id
+    LEFT JOIN sync_delivery_receipt AS receipt
+    ON receipt.data_epoch = :dataEpoch AND receipt.writer_id = :deviceId
+    AND receipt.operation_id = event.operation_id AND receipt.operation_hash = event.original_hash
+    WHERE event.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+    AND event.writer_rowid = (SELECT id FROM sync_writer_key WHERE writer_id = :deviceId)
+    AND event.sequence <= :throughSequence
+    AND event.sequence > COALESCE(
+        (SELECT confirmed_contiguous_sequence FROM sync_delivery_cursor
+         WHERE data_epoch = :dataEpoch AND writer_id = :deviceId),
+        0
+    )
+    AND (
+        (receipt.operation_id IS NULL AND control.receipt_bytes IS NULL)
+        OR (control.operation_id IS NOT NULL AND control.receipt_bytes IS NULL)
+        OR EXISTS (
+            SELECT 1 FROM sync_outbox AS pending
+            WHERE pending.scope_rowid = event.scope_rowid
+            AND pending.operation_id = event.operation_id
+        )
+    )
+);
+
+isInOutbox:
+SELECT EXISTS (
+    SELECT 1 FROM sync_outbox
+    WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+    AND operation_id = :operationId
+);
+
+nextUnconfirmedLocalSequence:
+SELECT event.sequence FROM sync_event AS event
+LEFT JOIN sync_control AS control
+ON control.collection_id = :collectionId AND control.data_epoch = :dataEpoch
+AND control.operation_id = event.operation_id
+LEFT JOIN sync_delivery_receipt AS receipt
+ON receipt.data_epoch = :dataEpoch AND receipt.writer_id = :deviceId
+AND receipt.operation_id = event.operation_id AND receipt.operation_hash = event.original_hash
+WHERE event.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND event.writer_rowid = (SELECT id FROM sync_writer_key WHERE writer_id = :deviceId)
+AND event.sequence > :afterSequence
+AND (
+    (receipt.operation_id IS NULL AND control.receipt_bytes IS NULL)
+    OR (control.operation_id IS NOT NULL AND control.receipt_bytes IS NULL)
+    OR EXISTS (
+        SELECT 1 FROM sync_outbox AS pending
+        WHERE pending.scope_rowid = event.scope_rowid
+        AND pending.operation_id = event.operation_id
+    )
+)
+ORDER BY event.sequence ASC
+LIMIT 1;
+
+maxLocalEventSequence:
+SELECT sequence FROM sync_event
+WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND writer_rowid = (SELECT id FROM sync_writer_key WHERE writer_id = :deviceId)
+ORDER BY sequence DESC
+LIMIT 1;
+
+countPrunableReceipts:
+SELECT COUNT(*) FROM sync_delivery_receipt AS receipt
+WHERE receipt.data_epoch = :dataEpoch AND receipt.writer_id = :writerId
+AND EXISTS (
+    SELECT 1 FROM sync_event AS event
+    WHERE event.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+    AND event.writer_rowid = (SELECT id FROM sync_writer_key WHERE writer_id = :writerId)
+    AND event.operation_id = receipt.operation_id
+    AND event.sequence <= :throughSequence
+);
+
+pruneReceipts:
+DELETE FROM sync_delivery_receipt
+WHERE data_epoch = :dataEpoch AND writer_id = :writerId
+AND EXISTS (
+    SELECT 1 FROM sync_event AS event
+    WHERE event.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+    AND event.writer_rowid = (SELECT id FROM sync_writer_key WHERE writer_id = :writerId)
+    AND event.operation_id = sync_delivery_receipt.operation_id
+    AND event.sequence <= :throughSequence
+);
+
+updateReceiptWatermark:
+UPDATE sync_delivery_cursor
+SET confirmed_contiguous_sequence = :confirmedContiguousSequence,
+    pruned_receipt_count = pruned_receipt_count + :prunedDelta
+WHERE data_epoch = :dataEpoch AND writer_id = :writerId;
+
+firstProtectedInboxRevision:
+SELECT inbox.revision FROM sync_delivery_inbox AS inbox
+WHERE inbox.data_epoch = :dataEpoch AND inbox.writer_id = :writerId
+AND inbox.revision > :afterRevision AND inbox.revision <= :throughRevision
+AND EXISTS (
+    SELECT 1 FROM sync_scope_key AS scope
+    CROSS JOIN sync_outbox AS outgoing
+    WHERE scope.data_epoch = inbox.data_epoch
+      AND outgoing.scope_rowid = scope.id
+      AND outgoing.operation_id = inbox.operation_id
+)
+ORDER BY inbox.revision ASC
+LIMIT 1;
+
+pruneInboxThrough:
+DELETE FROM sync_delivery_inbox
+WHERE data_epoch = :dataEpoch AND writer_id = :writerId
+AND revision <= :throughRevision
+AND NOT EXISTS (
+    SELECT 1 FROM sync_scope_key AS scope
+    CROSS JOIN sync_outbox AS outgoing
+    WHERE scope.data_epoch = sync_delivery_inbox.data_epoch
+      AND outgoing.scope_rowid = scope.id
+      AND outgoing.operation_id = sync_delivery_inbox.operation_id
+);
+
+advanceInboxPrunedThrough:
+UPDATE sync_delivery_cursor
+SET inbox_pruned_through = :inboxPrunedThrough
+WHERE data_epoch = :dataEpoch AND writer_id = :writerId
+AND inbox_pruned_through < :inboxPrunedThrough;
+
+getReceipt:
+SELECT operation_hash, authority_receipt FROM sync_delivery_receipt
+WHERE data_epoch = :dataEpoch AND writer_id = :writerId AND operation_id = :operationId;
+
+getReceipts:
+SELECT operation_id, operation_hash, authority_receipt FROM sync_delivery_receipt
+WHERE data_epoch = :dataEpoch AND writer_id = :writerId AND operation_id IN :operationIds;
+
+insertReceipt:
+INSERT INTO sync_delivery_receipt (data_epoch, writer_id, operation_id, operation_hash, authority_receipt)
+VALUES (:dataEpoch, :writerId, :operationId, :operationHash, :authorityReceipt);
+
+insertProvenance:
+INSERT INTO sync_delivery_provenance
+    (data_epoch, writer_id, snapshot_id, source_epoch, source_revision, operation_id, original_hash,
+    operation_writer, operation_sequence, control, privacy_outcome)
+VALUES (:dataEpoch, :writerId, :snapshotId, :sourceEpoch, :sourceRevision, :operationId, :originalHash,
+    :operationWriter, :operationSequence, :control, :privacyOutcome);
+
+getPriorOutbox:
+SELECT scope.data_epoch, writer.writer_id AS device_id, outgoing.operation_id, outgoing.sequence,
+    outgoing.original_hash, outgoing.original_bytes, outgoing.suppressed,
+    CASE WHEN EXISTS (
+        SELECT 1 FROM sync_delivery_inbox AS inbox
+        WHERE inbox.data_epoch = :dataEpoch AND inbox.writer_id = :writerId
+        AND scope.data_epoch = inbox.data_epoch
+        AND inbox.operation_id = outgoing.operation_id AND inbox.original_hash = outgoing.original_hash
+        AND inbox.operation_writer = writer.writer_id AND inbox.operation_sequence = outgoing.sequence
+    ) OR EXISTS (
+        SELECT 1 FROM sync_delivery_snapshot_witness AS witness
+        JOIN sync_delivery_cursor AS active ON active.data_epoch = witness.data_epoch
+            AND active.writer_id = witness.writer_id AND active.snapshot_id = witness.snapshot_id
+        WHERE witness.data_epoch = :dataEpoch AND witness.writer_id = :writerId
+        AND scope.data_epoch = witness.data_epoch
+        AND witness.operation_id = outgoing.operation_id AND witness.original_hash = outgoing.original_hash
+        AND witness.operation_writer = writer.writer_id AND witness.operation_sequence = outgoing.sequence
+    ) OR EXISTS (
+        SELECT 1 FROM sync_delivery_provenance AS proof
+        JOIN sync_delivery_cursor AS active ON active.data_epoch = proof.data_epoch
+            AND active.writer_id = proof.writer_id AND active.snapshot_id = proof.snapshot_id
+        WHERE proof.data_epoch = :dataEpoch AND proof.writer_id = :writerId
+        AND proof.source_epoch = scope.data_epoch AND proof.control = 0
+        AND proof.operation_id = outgoing.operation_id AND proof.original_hash = outgoing.original_hash
+        AND proof.operation_writer = writer.writer_id AND proof.operation_sequence = outgoing.sequence
+    ) THEN 1 ELSE 0 END AS confirmed,
+    CASE WHEN EXISTS (
+        SELECT 1 FROM sync_delivery_archive AS decision
+        WHERE decision.data_epoch = :dataEpoch AND decision.writer_id = :writerId
+        AND decision.source_epoch = scope.data_epoch AND decision.source_writer = writer.writer_id
+        AND decision.operation_id = outgoing.operation_id AND decision.operation_hash = outgoing.original_hash
+        AND decision.operation_sequence = outgoing.sequence
+    ) THEN 1 ELSE 0 END AS archived
+FROM sync_outbox AS outgoing
+JOIN sync_scope_key AS scope ON scope.id = outgoing.scope_rowid
+JOIN sync_writer_key AS writer ON writer.id = outgoing.writer_rowid
+JOIN sync_delivery_cursor AS prior ON prior.data_epoch = scope.data_epoch AND prior.writer_id = writer.writer_id
+WHERE scope.collection_id = :collectionId
+AND (scope.data_epoch != :dataEpoch OR writer.writer_id != :writerId)
+ORDER BY scope.data_epoch, writer.writer_id, outgoing.sequence;
+
+getArchiveSize:
+SELECT COUNT(*) FROM sync_delivery_archive
+WHERE data_epoch = :dataEpoch AND writer_id = :writerId AND review_hash = :reviewHash;
+
+archiveDraft:
+INSERT INTO sync_delivery_archive (
+    data_epoch, writer_id, source_epoch, source_writer, operation_id, operation_hash, operation_sequence,
+    snapshot_id, manifest_hash, applied_revision, review_hash
+) VALUES (
+    :dataEpoch, :writerId, :sourceEpoch, :sourceWriter, :operationId, :operationHash, :operationSequence,
+    :snapshotId, :manifestHash, :appliedRevision, :reviewHash
+);
+
+getEpochReentry:
+SELECT snapshot_id, manifest_hash, review_hash, source_epoch_count, baseline_revision, through_revision, approved
+FROM sync_delivery_reentry WHERE data_epoch = :dataEpoch AND writer_id = :writerId;
+
+stageEpochReentry:
+INSERT INTO sync_delivery_reentry(
+    data_epoch, writer_id, snapshot_id, manifest_hash, review_hash,
+    source_epoch_count, baseline_revision, through_revision, approved
+) VALUES (
+    :dataEpoch, :writerId, :snapshotId, :manifestHash, :reviewHash, :sourceEpochCount, :baselineRevision,
+    :throughRevision, 0
+)
+ON CONFLICT (data_epoch, writer_id) DO UPDATE SET
+    snapshot_id = :snapshotId, manifest_hash = :manifestHash, review_hash = :reviewHash,
+    source_epoch_count = :sourceEpochCount, baseline_revision = :baselineRevision, through_revision = :throughRevision,
+    approved = 0;
+
+approveEpochReentry:
+UPDATE sync_delivery_reentry SET approved = 1
+WHERE data_epoch = :dataEpoch AND writer_id = :writerId AND review_hash = :reviewHash;
+
+getAttachedVolume:
+SELECT destination_epoch, destination_writer, anchor FROM sync_delivery_volume WHERE slot = 1;
+
+attachRetainedVolume:
+INSERT INTO sync_delivery_volume(slot, destination_epoch, destination_writer, anchor)
+VALUES (1, :destinationEpoch, :destinationWriter, :anchor);

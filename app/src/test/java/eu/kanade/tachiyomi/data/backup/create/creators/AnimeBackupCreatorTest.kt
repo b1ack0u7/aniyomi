@@ -1,7 +1,7 @@
 package eu.kanade.tachiyomi.data.backup.create.creators
 
 import dataanime.GetBackupHistoryByAnimeIds
-import dataanime.GetCategoryOrdersByAnimeIds
+import dataanime.GetCategoryIdsByAnimeIds
 import eu.kanade.tachiyomi.animesource.model.FetchType
 import eu.kanade.tachiyomi.data.backup.create.BackupOptions
 import eu.kanade.tachiyomi.data.backup.models.BackupAnimeHistory
@@ -26,6 +26,10 @@ class AnimeBackupCreatorTest {
     private val repository = mockk<AnimeRepository>()
     private val creator = AnimeBackupCreator(handler, repository)
     private val options = BackupOptions(chapters = false, categories = false, tracking = false, history = false)
+
+    init {
+        coEvery { handler.await<Any>(any(), any()) } returns emptyMap<Long, Any>()
+    }
 
     @Test
     fun `entries are requested lazily with a fixed upper bound and stop on cancellation`() = runBlocking<Unit> {
@@ -194,7 +198,7 @@ class AnimeBackupCreatorTest {
         coEvery { repository.getBackupAnimeBatch(2, 2, 100, true) } returns emptyList()
         coEvery { handler.awaitList<Any>(any(), any()) } returnsMany listOf(
             listOf(child),
-            listOf(GetCategoryOrdersByAnimeIds(2, 7), GetCategoryOrdersByAnimeIds(1, 3)),
+            listOf(GetCategoryIdsByAnimeIds(2, 7), GetCategoryIdsByAnimeIds(1, 3)),
             listOf(track),
         )
 

@@ -1,0 +1,676 @@
+import kotlin.Boolean;
+
+CREATE TABLE sync_scope_key (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    collection_id TEXT NOT NULL,
+    data_epoch TEXT NOT NULL,
+    UNIQUE (collection_id, data_epoch)
+);
+
+CREATE TABLE sync_writer_key (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    writer_id TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE sync_scope (
+    collection_id TEXT NOT NULL,
+    data_epoch TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    next_sequence INTEGER NOT NULL CHECK (next_sequence > 0),
+    PRIMARY KEY (collection_id, data_epoch, device_id)
+);
+
+CREATE TABLE sync_event (
+    scope_rowid INTEGER NOT NULL REFERENCES sync_scope_key(id),
+    operation_id TEXT NOT NULL,
+    writer_rowid INTEGER NOT NULL REFERENCES sync_writer_key(id),
+    sequence INTEGER NOT NULL CHECK (sequence > 0),
+    original_hash TEXT NOT NULL,
+    projection_bytes BLOB NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('pending', 'applied', 'rejected')),
+    PRIMARY KEY (scope_rowid, operation_id),
+    UNIQUE (scope_rowid, writer_rowid, sequence)
+);
+
+CREATE TABLE sync_outbox (
+    scope_rowid INTEGER NOT NULL REFERENCES sync_scope_key(id),
+    operation_id TEXT NOT NULL,
+    writer_rowid INTEGER NOT NULL REFERENCES sync_writer_key(id),
+    sequence INTEGER NOT NULL CHECK (sequence > 0),
+    original_hash TEXT NOT NULL,
+    original_bytes BLOB NOT NULL,
+    suppressed INTEGER NOT NULL DEFAULT 0 CHECK (suppressed IN (0, 1)),
+    PRIMARY KEY (scope_rowid, operation_id),
+    UNIQUE (scope_rowid, writer_rowid, sequence),
+    FOREIGN KEY (scope_rowid, operation_id)
+        REFERENCES sync_event (scope_rowid, operation_id)
+);
+
+CREATE INDEX sync_outbox_publishable_index ON sync_outbox(scope_rowid, writer_rowid, sequence) WHERE suppressed = 0;
+
+CREATE TABLE sync_checkpoint (
+    collection_id TEXT NOT NULL,
+    data_epoch TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    contiguous_sequence INTEGER NOT NULL CHECK (contiguous_sequence >= 0),
+    PRIMARY KEY (collection_id, data_epoch, device_id)
+);
+
+CREATE TABLE sync_binding (
+    scope_rowid INTEGER NOT NULL REFERENCES sync_scope_key(id),
+    entity_kind TEXT NOT NULL CHECK (entity_kind IN ('edition', 'item')),
+    stable_id TEXT NOT NULL,
+    local_id INTEGER,
+    source_id INTEGER,
+    parent_stable_id TEXT,
+    url_fingerprint TEXT NOT NULL,
+    PRIMARY KEY (scope_rowid, entity_kind, stable_id)
+);
+
+CREATE INDEX sync_binding_ownership ON sync_binding(entity_kind, local_id, scope_rowid);
+CREATE INDEX sync_binding_identity ON sync_binding(entity_kind, source_id, url_fingerprint);
+
+CREATE TRIGGER sync_event_receipt_immutable
+BEFORE UPDATE OF scope_rowid, operation_id, writer_rowid, sequence, original_hash ON sync_event
+BEGIN
+    SELECT RAISE(ABORT, 'immutable-sync-receipt');
+END;
+
+CREATE TRIGGER sync_outbox_bytes_immutable
+BEFORE UPDATE OF scope_rowid, operation_id, writer_rowid, sequence, original_hash ON sync_outbox
+BEGIN
+    SELECT RAISE(ABORT, 'immutable-sync-outbox');
+END;
+
+CREATE TRIGGER sync_outbox_payload_erasure_only
+BEFORE UPDATE OF original_bytes ON sync_outbox
+WHEN old.suppressed != 1 OR new.suppressed != 1 OR length(new.original_bytes) != 0
+BEGIN
+    SELECT RAISE(ABORT, 'immutable-sync-outbox');
+END;
+
+CREATE TRIGGER sync_outbox_suppression_monotonic
+BEFORE UPDATE OF suppressed ON sync_outbox
+WHEN old.suppressed = 1 AND new.suppressed = 0
+BEGIN
+    SELECT RAISE(ABORT, 'suppressed-sync-outbox');
+END;
+
+CREATE TABLE sync_control (
+    collection_id TEXT NOT NULL,
+    data_epoch TEXT NOT NULL,
+    request_digest TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    sequence INTEGER NOT NULL CHECK (sequence > 0),
+    original_hash TEXT NOT NULL,
+    request_bytes BLOB NOT NULL,
+    receipt_bytes BLOB,
+    PRIMARY KEY (collection_id, data_epoch, request_digest),
+    UNIQUE (collection_id, data_epoch, operation_id),
+    UNIQUE (collection_id, data_epoch, device_id, sequence)
+);
+
+CREATE TRIGGER sync_control_request_immutable
+BEFORE UPDATE OF collection_id, data_epoch, request_digest, operation_id, device_id, sequence,
+    original_hash, request_bytes ON sync_control
+BEGIN
+    SELECT RAISE(ABORT, 'immutable-sync-control');
+END;
+
+CREATE TRIGGER sync_control_receipt_terminal
+BEFORE UPDATE OF receipt_bytes ON sync_control
+WHEN old.receipt_bytes IS NOT NULL
+BEGIN
+    SELECT RAISE(ABORT, 'terminal-sync-control');
+END;
+
+ensureScopeKey:
+INSERT INTO sync_scope_key (collection_id, data_epoch)
+VALUES (:collectionId, :dataEpoch)
+ON CONFLICT (collection_id, data_epoch) DO NOTHING;
+
+getScopeKeyId:
+SELECT id FROM sync_scope_key
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch;
+
+ensureWriterKey:
+INSERT INTO sync_writer_key (writer_id)
+VALUES (:writerId)
+ON CONFLICT (writer_id) DO NOTHING;
+
+getWriterKeyId:
+SELECT id FROM sync_writer_key
+WHERE writer_id = :writerId;
+
+getScope:
+SELECT * FROM sync_scope
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch AND device_id = :deviceId;
+
+insertScope:
+INSERT OR IGNORE INTO sync_scope (collection_id, data_epoch, device_id, next_sequence)
+VALUES (:collectionId, :dataEpoch, :deviceId, 1);
+
+updateSequence:
+UPDATE sync_scope SET next_sequence = :nextSequence
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch AND device_id = :deviceId;
+
+getEvent:
+SELECT * FROM sync_event
+WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND operation_id = :operationId;
+
+getSessionEvents:
+SELECT projection_bytes FROM sync_event
+WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND writer_rowid = (SELECT id FROM sync_writer_key WHERE writer_id = :deviceId)
+AND operation_id >= :prefix AND operation_id < :upperBound
+ORDER BY sequence;
+
+getEventByDot:
+SELECT * FROM sync_event
+WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND writer_rowid = (SELECT id FROM sync_writer_key WHERE writer_id = :deviceId)
+AND sequence = :sequence;
+
+eventFingerprints:
+SELECT event.operation_id, event.original_hash, event.status,
+    CAST(CASE WHEN EXISTS (
+        SELECT 1 FROM sync_review_projection_migration
+        WHERE collection_id = :collectionId AND data_epoch = :dataEpoch
+        AND projection_version = :projectionVersion AND complete = 1
+    ) AND reference.operation_id IS NOT NULL
+      AND reference.event_status = event.status
+      AND reference.projection_kind IN ('primary', 'edition-fallback', 'global-fallback', 'other')
+    THEN NULL ELSE event.projection_bytes END AS BLOB) AS projection_to_hash
+FROM sync_event AS event
+LEFT JOIN sync_review_projection_event AS reference
+ON reference.scope_rowid = event.scope_rowid
+AND reference.operation_id = event.operation_id
+WHERE event.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch);
+
+largeOpeningJournal:
+SELECT EXISTS (
+    SELECT 1 FROM sync_event
+    WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+    LIMIT 1 OFFSET 2048
+);
+
+openingEventPayloads:
+SELECT projection_bytes, status FROM sync_event
+WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+ORDER BY writer_rowid, sequence;
+
+getEvents:
+SELECT * FROM sync_event
+WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+ORDER BY writer_rowid, sequence;
+
+insertEvent {
+    INSERT INTO sync_scope_key (collection_id, data_epoch)
+    VALUES (:collectionId, :dataEpoch)
+    ON CONFLICT (collection_id, data_epoch) DO NOTHING;
+
+    INSERT INTO sync_writer_key (writer_id)
+    VALUES (:deviceId)
+    ON CONFLICT (writer_id) DO NOTHING;
+
+    INSERT INTO sync_event (
+        scope_rowid, operation_id, writer_rowid, sequence, original_hash, projection_bytes, status
+    ) VALUES (
+        (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch),
+        :operationId,
+        (SELECT id FROM sync_writer_key WHERE writer_id = :deviceId),
+        :sequence, :originalHash, :projectionBytes, :status
+    );
+}
+
+updateEventProjection:
+UPDATE sync_event SET projection_bytes = :projectionBytes
+WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND operation_id = :operationId;
+
+getEventStatus:
+SELECT status FROM sync_event
+WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND operation_id = :operationId;
+
+appliedDeliveryMetadata:
+SELECT event.operation_id, writer.writer_id AS device_id, event.sequence, event.original_hash, event.status
+FROM sync_event AS event
+JOIN sync_writer_key AS writer ON writer.id = event.writer_rowid
+WHERE event.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND event.operation_id IN :operationIds;
+
+matchesAppliedDelivery:
+SELECT EXISTS (
+    SELECT 1 FROM sync_event
+    WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+    AND operation_id = :operationId
+    AND writer_rowid = (SELECT id FROM sync_writer_key WHERE writer_id = :deviceId)
+    AND sequence = :sequence AND original_hash = :operationHash AND status = 'applied'
+);
+
+updateEventStatus:
+UPDATE sync_event SET status = :status
+WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND operation_id = :operationId;
+
+getOutbox:
+SELECT outbox.operation_id, writer.writer_id AS device_id, outbox.original_bytes
+FROM sync_outbox AS outbox
+JOIN sync_writer_key AS writer ON writer.id = outbox.writer_rowid
+WHERE outbox.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+  AND outbox.suppressed = 0
+ORDER BY outbox.writer_rowid, outbox.sequence;
+
+matchesAppliedPublication:
+SELECT EXISTS (
+    SELECT 1 FROM sync_outbox AS queued
+    JOIN sync_event AS event USING (scope_rowid, operation_id)
+    WHERE queued.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+    AND queued.operation_id = :operationId
+    AND queued.writer_rowid = (SELECT id FROM sync_writer_key WHERE writer_id = :deviceId)
+    AND queued.sequence = :sequence AND queued.original_hash = :operationHash
+    AND queued.suppressed = 0 AND event.status = 'applied'
+);
+
+firstPublishable:
+SELECT original_bytes FROM sync_outbox
+WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND writer_rowid = (SELECT id FROM sync_writer_key WHERE writer_id = :deviceId)
+AND suppressed = 0
+ORDER BY sequence
+LIMIT 1;
+
+publicationQueue:
+SELECT sequence, original_bytes, suppressed FROM sync_outbox
+WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND writer_rowid = (SELECT id FROM sync_writer_key WHERE writer_id = :deviceId)
+ORDER BY sequence
+LIMIT :maxOperations;
+
+publicationConfirmationPrefix:
+SELECT queued.operation_id, queued.sequence, queued.original_hash, queued.original_bytes, event.status
+FROM sync_outbox AS queued
+LEFT JOIN sync_event AS event USING (scope_rowid, operation_id)
+WHERE queued.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND queued.writer_rowid = (SELECT id FROM sync_writer_key WHERE writer_id = :deviceId)
+AND queued.suppressed = 0
+ORDER BY queued.sequence
+LIMIT :maxOperations;
+
+getOutboxReceipt:
+SELECT outbox.operation_id, writer.writer_id AS device_id, outbox.sequence, outbox.original_hash, outbox.suppressed
+FROM sync_outbox AS outbox
+JOIN sync_writer_key AS writer ON writer.id = outbox.writer_rowid
+WHERE outbox.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND outbox.operation_id = :operationId;
+
+insertOutbox {
+    INSERT INTO sync_scope_key (collection_id, data_epoch)
+    VALUES (:collectionId, :dataEpoch)
+    ON CONFLICT (collection_id, data_epoch) DO NOTHING;
+
+    INSERT INTO sync_writer_key (writer_id)
+    VALUES (:deviceId)
+    ON CONFLICT (writer_id) DO NOTHING;
+
+    INSERT INTO sync_outbox (
+        scope_rowid, operation_id, writer_rowid, sequence, original_hash, original_bytes
+    ) VALUES (
+        (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch),
+        :operationId,
+        (SELECT id FROM sync_writer_key WHERE writer_id = :deviceId),
+        :sequence, :originalHash, :originalBytes
+    );
+}
+
+suppressOutbox:
+UPDATE sync_outbox SET suppressed = 1
+WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND operation_id = :operationId;
+
+eraseSuppressedOutbox:
+UPDATE sync_outbox SET original_bytes = CAST('' AS BLOB)
+WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND operation_id = :operationId AND suppressed = 1;
+
+deleteOutboxExact:
+DELETE FROM sync_outbox
+WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+AND operation_id = :operationId
+AND writer_rowid = (SELECT id FROM sync_writer_key WHERE writer_id = :deviceId)
+AND sequence = :sequence AND original_hash = :originalHash;
+
+getCheckpoints:
+SELECT * FROM sync_checkpoint
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch
+ORDER BY device_id;
+
+upsertCheckpoint:
+INSERT INTO sync_checkpoint (collection_id, data_epoch, device_id, contiguous_sequence)
+VALUES (:collectionId, :dataEpoch, :deviceId, :contiguousSequence)
+ON CONFLICT (collection_id, data_epoch, device_id)
+DO UPDATE SET contiguous_sequence = :contiguousSequence;
+
+getBindings:
+SELECT scope.collection_id, scope.data_epoch, B.entity_kind, B.stable_id, B.local_id, B.source_id, B.parent_stable_id, B.url_fingerprint
+FROM sync_scope_key AS scope
+JOIN sync_binding AS B ON B.scope_rowid = scope.id
+WHERE scope.collection_id = :collectionId AND scope.data_epoch = :dataEpoch
+ORDER BY B.entity_kind, B.stable_id;
+
+getBinding:
+SELECT scope.collection_id, scope.data_epoch, B.entity_kind, B.stable_id, B.local_id, B.source_id, B.parent_stable_id, B.url_fingerprint
+FROM sync_scope_key AS scope
+JOIN sync_binding AS B ON B.scope_rowid = scope.id
+WHERE scope.collection_id = :collectionId AND scope.data_epoch = :dataEpoch
+AND B.entity_kind = :entityKind AND B.stable_id = :stableId;
+
+getBindingsByIds:
+SELECT scope.collection_id, scope.data_epoch, B.entity_kind, B.stable_id, B.local_id, B.source_id, B.parent_stable_id, B.url_fingerprint
+FROM sync_scope_key AS scope
+JOIN sync_binding AS B ON B.scope_rowid = scope.id
+WHERE scope.collection_id = :collectionId AND scope.data_epoch = :dataEpoch
+AND B.entity_kind = :entityKind AND B.stable_id IN :stableIds;
+
+getBindingsForLocal:
+SELECT scope.collection_id, scope.data_epoch, B.entity_kind, B.stable_id, B.local_id, B.source_id, B.parent_stable_id, B.url_fingerprint
+FROM sync_binding AS B
+JOIN sync_scope_key AS scope ON scope.id = B.scope_rowid
+WHERE B.entity_kind = :entityKind AND B.local_id = :localId;
+
+getBindingsForLocals:
+SELECT scope.collection_id, scope.data_epoch, B.entity_kind, B.stable_id, B.local_id, B.source_id, B.parent_stable_id, B.url_fingerprint
+FROM sync_binding AS B
+JOIN sync_scope_key AS scope ON scope.id = B.scope_rowid
+WHERE B.entity_kind = :entityKind AND B.local_id IN :localIds;
+
+upsertBinding {
+    INSERT INTO sync_scope_key (collection_id, data_epoch)
+    VALUES (:collectionId, :dataEpoch)
+    ON CONFLICT (collection_id, data_epoch) DO NOTHING;
+
+    INSERT INTO sync_binding (
+        scope_rowid, entity_kind, stable_id, local_id, source_id, parent_stable_id, url_fingerprint
+    ) VALUES (
+        (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch),
+        :entityKind, :stableId, :localId, :sourceId, :parentStableId, :urlFingerprint
+    )
+    ON CONFLICT (scope_rowid, entity_kind, stable_id)
+    DO UPDATE SET local_id = :localId, source_id = :sourceId,
+        parent_stable_id = :parentStableId, url_fingerprint = :urlFingerprint;
+}
+
+projectFavorite:
+UPDATE anime SET favorite = :value WHERE id = :id AND favorite IS NOT :value;
+
+projectLocalFavorite:
+UPDATE anime SET favorite = :value,
+    date_added = CASE WHEN favorite = 0 AND :value = 1 THEN :dateAdded ELSE date_added END
+WHERE id = :id AND favorite IS NOT :value;
+
+projectCompletion:
+UPDATE episode SET user_seen = :value WHERE id = :id AND user_seen IS NOT :value;
+
+projectPosition:
+UPDATE episode SET user_last_second_seen = :value WHERE id = :id AND user_last_second_seen IS NOT :value;
+
+projectBookmark:
+UPDATE episode SET user_bookmark = :value WHERE id = :id AND user_bookmark IS NOT :value;
+
+projectFiller:
+UPDATE episode SET user_fillermark = :value WHERE id = :id AND user_fillermark IS NOT :value;
+
+historyOwnershipConflicts:
+SELECT I.id FROM episode I
+WHERE (:editionId IS NULL OR I.anime_id = :editionId)
+AND (:itemId IS NULL OR I.id = :itemId)
+AND (
+    EXISTS (
+        SELECT 1 FROM sync_binding B
+        WHERE B.entity_kind = 'item' AND B.local_id = I.id
+        AND B.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+    )
+    OR EXISTS (
+        SELECT 1 FROM sync_binding B
+        WHERE B.entity_kind = 'edition' AND B.local_id = I.anime_id
+        AND B.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+    )
+)
+AND (
+    EXISTS (
+        SELECT 1 FROM sync_binding B
+        WHERE B.entity_kind = 'item' AND B.local_id = I.id
+        AND B.scope_rowid IS NOT (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+    )
+    OR EXISTS (
+        SELECT 1 FROM sync_binding B
+        WHERE B.entity_kind = 'edition' AND B.local_id = I.anime_id
+        AND B.scope_rowid IS NOT (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+    )
+)
+UNION ALL
+SELECT T.id FROM anime T
+WHERE :itemId IS NULL AND (:editionId IS NULL OR T.id = :editionId)
+AND EXISTS (
+    SELECT 1 FROM sync_binding B
+    WHERE B.entity_kind = 'edition' AND B.local_id = T.id
+    AND B.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+)
+AND EXISTS (
+    SELECT 1 FROM sync_binding B
+    WHERE B.entity_kind = 'edition' AND B.local_id = T.id
+    AND B.scope_rowid IS NOT (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+)
+UNION ALL
+SELECT I.id FROM episode I JOIN anime_history H ON H.episode_id = I.id
+WHERE :editionId IS NULL AND :itemId IS NULL AND H.last_seen > 0
+AND (
+    EXISTS (
+        SELECT 1 FROM sync_binding B
+        WHERE B.entity_kind = 'item' AND B.local_id = I.id
+        AND B.scope_rowid IS NOT (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+    )
+    OR EXISTS (
+        SELECT 1 FROM sync_binding B
+        WHERE B.entity_kind = 'edition' AND B.local_id = I.anime_id
+        AND B.scope_rowid IS NOT (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+    )
+);
+
+legacyHistoryIdentityBlocked:
+SELECT COUNT(*) FROM sync_binding
+WHERE entity_kind = 'edition' AND source_id = :sourceId AND url_fingerprint = :titleFingerprint;
+
+legacyRestoreBlocked:
+SELECT CASE WHEN EXISTS (SELECT 1 FROM sync_scope)
+    OR EXISTS (SELECT 1 FROM sync_event)
+    OR EXISTS (SELECT 1 FROM sync_binding)
+    OR EXISTS (SELECT 1 FROM sync_snapshot_job)
+THEN 1 ELSE 0 END;
+
+legacyHistoryDeletionBlocked:
+SELECT COUNT(*) FROM sync_binding B
+WHERE B.local_id IS NOT NULL
+AND (
+    (:editionId IS NULL AND :itemId IS NULL)
+    OR (:itemId IS NOT NULL AND (
+        (B.entity_kind = 'item' AND B.local_id = :itemId)
+        OR (B.entity_kind = 'edition' AND B.local_id IN (SELECT anime_id FROM episode WHERE id = :itemId))
+    ))
+    OR (:itemId IS NULL AND :editionId IS NOT NULL AND (
+        (B.entity_kind = 'edition' AND B.local_id = :editionId)
+        OR (B.entity_kind = 'item' AND B.local_id IN (SELECT id FROM episode WHERE anime_id = :editionId))
+    ))
+);
+
+clearProjectedHistory:
+DELETE FROM anime_history
+WHERE episode_id IN (
+    SELECT id FROM episode
+    WHERE (:editionId IS NULL OR anime_id = :editionId)
+    AND (:itemId IS NULL OR id = :itemId)
+    AND id NOT IN :preservedItems
+    AND NOT EXISTS (
+        SELECT 1 FROM sync_binding B
+        WHERE B.scope_rowid IS NOT (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+        AND ((B.entity_kind = 'item' AND B.local_id = episode.id)
+            OR (B.entity_kind = 'edition' AND B.local_id = episode.anime_id))
+    )
+);
+
+upsertProjectedHistory:
+INSERT INTO anime_history (episode_id, last_seen)
+VALUES (:itemId, :occurredAt)
+ON CONFLICT (episode_id) DO UPDATE SET last_seen = :occurredAt
+WHERE anime_history.last_seen IS NOT :occurredAt;
+
+getControls:
+SELECT request_bytes, receipt_bytes FROM sync_control
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch
+ORDER BY device_id, sequence;
+
+hasUnconfirmedControls:
+SELECT EXISTS (
+    SELECT 1 FROM sync_control
+    WHERE collection_id = :collectionId AND data_epoch = :dataEpoch AND receipt_bytes IS NULL
+);
+
+controlStats:
+SELECT
+    COUNT(*) AS total_count,
+    COUNT(receipt_bytes) AS confirmed_count,
+    CAST(COALESCE(MAX(rowid), 0) AS INTEGER) AS max_row_id,
+    CAST(COALESCE(SUM(length(request_bytes)), 0) AS INTEGER) AS request_bytes_sum,
+    CAST(COALESCE(SUM(COALESCE(length(receipt_bytes), 0)), 0) AS INTEGER) AS receipt_bytes_sum
+FROM sync_control
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch;
+
+insertControl:
+INSERT INTO sync_control (
+    collection_id, data_epoch, request_digest, operation_id, device_id, sequence,
+    original_hash, request_bytes
+) VALUES (:collectionId, :dataEpoch, :requestDigest, :operationId, :deviceId, :sequence,
+    :originalHash, :requestBytes);
+
+completeControl:
+UPDATE sync_control SET receipt_bytes = :receiptBytes
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch AND request_digest = :requestDigest
+AND receipt_bytes IS NULL;
+
+deleteUnconfirmedControl:
+DELETE FROM sync_control
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch AND request_digest = :requestDigest
+AND receipt_bytes IS NULL;
+
+setContentDuration:
+UPDATE episode SET remote_total_seconds = :durationMs
+WHERE id = :itemId AND remote_total_seconds IS NOT :durationMs;
+
+historyEditionBindings:
+SELECT * FROM sync_binding WHERE entity_kind = 'edition';
+
+getHeldOutbox:
+SELECT event.operation_id, event.original_hash, writer.writer_id AS device_id, event.sequence
+FROM sync_outbox AS outbox
+JOIN sync_event AS event
+  ON event.scope_rowid = outbox.scope_rowid
+ AND event.operation_id = outbox.operation_id
+JOIN sync_writer_key AS writer ON writer.id = event.writer_rowid
+WHERE outbox.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+  AND outbox.writer_rowid = (SELECT id FROM sync_writer_key WHERE writer_id = :deviceId)
+  AND outbox.suppressed = 1
+ORDER BY writer.writer_id, event.sequence;
+
+unsuppressedOutboxIds:
+SELECT operation_id FROM sync_outbox
+WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+  AND suppressed = 0;
+
+suppressOutboxBatch:
+UPDATE sync_outbox SET suppressed = 1
+WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+  AND operation_id IN :operationIds AND suppressed = 0;
+
+eraseSuppressedOutboxBatch:
+UPDATE sync_outbox SET original_bytes = CAST('' AS BLOB)
+WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+  AND operation_id IN :operationIds AND suppressed = 1 AND length(original_bytes) > 0;
+
+getEventsByIds:
+SELECT * FROM sync_event
+WHERE scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+  AND operation_id IN :operationIds;
+
+validEditionBindingCandidates:
+SELECT B.entity_kind, B.stable_id, B.local_id, B.source_id, B.parent_stable_id, B.url_fingerprint,
+       T.remote_url AS local_url
+FROM sync_binding B
+JOIN anime T ON T.id = B.local_id
+WHERE B.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+  AND B.entity_kind = 'edition' AND B.local_id IS NOT NULL AND B.source_id = T.source_id;
+
+validEditionBindingCandidatesByIds:
+SELECT B.entity_kind, B.stable_id, B.local_id, B.source_id, B.parent_stable_id, B.url_fingerprint,
+       T.remote_url AS local_url
+FROM sync_binding B
+JOIN anime T ON T.id = B.local_id
+WHERE B.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+  AND B.entity_kind = 'edition' AND B.local_id IS NOT NULL AND B.source_id = T.source_id
+  AND B.stable_id IN :stableIds;
+
+validItemBindingCandidates:
+SELECT B.entity_kind, B.stable_id, B.local_id, B.source_id, B.parent_stable_id, B.url_fingerprint,
+       I.anime_id AS local_parent_id, I.remote_url AS local_url
+FROM sync_binding B
+JOIN episode I ON I.id = B.local_id
+WHERE B.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+  AND B.entity_kind = 'item' AND B.local_id IS NOT NULL;
+
+validItemBindingCandidatesByIds:
+SELECT B.entity_kind, B.stable_id, B.local_id, B.source_id, B.parent_stable_id, B.url_fingerprint,
+       I.anime_id AS local_parent_id, I.remote_url AS local_url
+FROM sync_binding B
+JOIN episode I ON I.id = B.local_id
+WHERE B.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+  AND B.entity_kind = 'item' AND B.local_id IS NOT NULL
+  AND B.stable_id IN :stableIds;
+
+itemParentsByLocalIds:
+SELECT id, anime_id AS parent_id
+FROM episode
+WHERE id IN :localIds;
+
+historyCandidateItems:
+SELECT H.episode_id FROM anime_history H
+JOIN episode I ON I.id = H.episode_id
+WHERE (:editionId IS NULL OR I.anime_id = :editionId)
+  AND (:itemId IS NULL OR I.id = :itemId)
+  AND NOT EXISTS (
+      SELECT 1 FROM sync_binding B
+      WHERE B.scope_rowid IS NOT (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+      AND ((B.entity_kind = 'item' AND B.local_id = I.id)
+          OR (B.entity_kind = 'edition' AND B.local_id = I.anime_id))
+  );
+
+clearProjectedHistoryBatch:
+DELETE FROM anime_history
+WHERE episode_id IN (
+    SELECT id FROM episode
+    WHERE id IN :itemIds
+    AND NOT EXISTS (
+        SELECT 1 FROM sync_binding B
+        WHERE B.scope_rowid IS NOT (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+        AND ((B.entity_kind = 'item' AND B.local_id = episode.id)
+            OR (B.entity_kind = 'edition' AND B.local_id = episode.anime_id))
+    )
+);
+
+boundEditionTitles:
+SELECT B.stable_id, T.id AS local_id, T.remote_title
+FROM sync_binding B
+JOIN anime T ON T.id = B.local_id
+WHERE B.scope_rowid = (SELECT id FROM sync_scope_key WHERE collection_id = :collectionId AND data_epoch = :dataEpoch)
+  AND B.entity_kind = 'edition' AND B.local_id IS NOT NULL AND B.stable_id IN :stableIds;

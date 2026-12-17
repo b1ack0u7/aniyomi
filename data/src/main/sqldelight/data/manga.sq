@@ -93,11 +93,43 @@ getBackupMangaBatch:
 SELECT *
 FROM manga
 WHERE id > :afterId AND id <= :upToId
-AND (favorite = 1 OR (:includeReadEntries = 1 AND EXISTS (
-    SELECT 1 FROM chapter
-    WHERE manga_id = manga.id AND (
-        user_read = 1 OR user_last_page_read != 0 OR EXISTS (
-            SELECT 1 FROM history WHERE chapter_id = chapter.id
+AND (favorite = 1 OR (:includeReadEntries = 1 AND (
+    EXISTS (
+        SELECT 1 FROM chapter
+        WHERE manga_id = manga.id AND (
+            user_read = 1 OR user_last_page_read != 0 OR EXISTS (
+                SELECT 1 FROM history WHERE chapter_id = chapter.id
+            )
+        )
+    ) OR EXISTS (
+        SELECT 1 FROM catalog_personal_state
+        WHERE collection_id = '' AND data_epoch = '' AND source_id = manga.source_id
+        AND edition_url = manga.remote_url AND (completed = 1 OR position != 0 OR history_at IS NOT NULL)
+    ) OR EXISTS (
+        SELECT 1 FROM sync_binding B
+        JOIN sync_scope_key K ON K.id = B.scope_rowid
+        WHERE B.entity_kind = 'edition' AND B.local_id = manga.id AND B.source_id = manga.source_id
+        AND NOT EXISTS (
+            SELECT 1 FROM sync_binding F
+            WHERE F.entity_kind = 'edition' AND F.local_id = manga.id
+            AND F.scope_rowid != B.scope_rowid
+        )
+        AND (
+            NOT EXISTS (
+                SELECT 1 FROM sync_review_projection_migration M
+                WHERE M.collection_id = K.collection_id AND M.data_epoch = K.data_epoch
+                AND M.complete = 1 AND M.projection_version = :projectionVersion
+            ) OR EXISTS (
+                SELECT 1 FROM sync_review_projection_event R
+                WHERE R.scope_rowid = B.scope_rowid
+                AND R.edition_id = B.stable_id AND R.item_id IS NOT NULL
+                AND R.event_status = 'applied' AND R.projection_kind = 'primary'
+                AND NOT EXISTS (
+                    SELECT 1 FROM sync_binding I JOIN chapter C ON C.id = I.local_id
+                    WHERE I.scope_rowid = B.scope_rowid
+                    AND I.entity_kind = 'item' AND I.stable_id = R.item_id AND C.manga_id = manga.id
+                )
+            )
         )
     )
 )))

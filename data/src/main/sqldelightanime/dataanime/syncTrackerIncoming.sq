@@ -1,0 +1,14 @@
+CREATE TABLE sync_tracker_incoming_receipt (
+    plan_id TEXT NOT NULL PRIMARY KEY,
+    collection_id TEXT,
+    data_epoch TEXT,
+    device_id TEXT,
+    fingerprint TEXT NOT NULL
+);
+
+receipt:
+SELECT * FROM sync_tracker_incoming_receipt WHERE plan_id = :planId;
+
+record:
+INSERT INTO sync_tracker_incoming_receipt(plan_id, collection_id, data_epoch, device_id, fingerprint)
+VALUES (?, ?, ?, ?, ?);

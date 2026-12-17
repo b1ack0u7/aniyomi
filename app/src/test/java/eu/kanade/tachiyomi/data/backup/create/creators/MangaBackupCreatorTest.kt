@@ -1,7 +1,7 @@
 package eu.kanade.tachiyomi.data.backup.create.creators
 
 import data.GetBackupHistoryByMangaIds
-import data.GetCategoryOrdersByMangaIds
+import data.GetCategoryIdsByMangaIds
 import eu.kanade.tachiyomi.data.backup.create.BackupOptions
 import eu.kanade.tachiyomi.data.backup.models.BackupHistory
 import io.kotest.matchers.shouldBe
@@ -28,6 +28,10 @@ class MangaBackupCreatorTest {
     private val repository = mockk<MangaRepository>()
     private val creator = MangaBackupCreator(handler, repository)
     private val options = BackupOptions(chapters = false, categories = false, tracking = false, history = false)
+
+    init {
+        coEvery { handler.await<Any>(any(), any()) } returns emptyMap<Long, Any>()
+    }
 
     @Test
     fun `entries are requested lazily with a fixed upper bound and stop on cancellation`() = runBlocking<Unit> {
@@ -188,7 +192,7 @@ class MangaBackupCreatorTest {
         coEvery { repository.getBackupMangaBatch(2, 2, 100, true) } returns emptyList()
         coEvery { handler.awaitList<Any>(any(), any()) } returnsMany listOf(
             listOf(child),
-            listOf(GetCategoryOrdersByMangaIds(2, 7), GetCategoryOrdersByMangaIds(1, 3)),
+            listOf(GetCategoryIdsByMangaIds(2, 7), GetCategoryIdsByMangaIds(1, 3)),
             listOf(track),
             listOf(Excluded_scanlators(2, "Excluded group")),
         )

@@ -25,10 +25,13 @@ data class BackupChapter(
     @ProtoNumber(11) var lastModifiedAt: Long = 0,
     @ProtoNumber(12) var version: Long = 0,
     @ProtoNumber(13) var memo: ByteArray = EMPTY_JSON_OBJECT_BYTES,
+    @ProtoNumber(14) var catalogAvailable: Boolean = true,
+
 ) {
     fun historyMetadata() = BackupChapter(
         url = url,
         name = name,
+        catalogAvailable = catalogAvailable,
         scanlator = scanlator,
         dateFetch = dateFetch,
         dateUpload = dateUpload,

@@ -3,6 +3,7 @@ package tachiyomi.data.history.manga
 import tachiyomi.domain.entries.manga.model.MangaCover
 import tachiyomi.domain.history.manga.model.MangaHistory
 import tachiyomi.domain.history.manga.model.MangaHistoryWithRelations
+import tachiyomi.domain.history.model.HistoryEntryIdentity
 import java.util.Date
 
 object MangaHistoryMapper {
@@ -30,6 +31,8 @@ object MangaHistoryMapper {
         chapterNumber: Double,
         readAt: Date?,
         readDuration: Long,
+        editionUrl: String,
+        itemUrl: String,
     ): MangaHistoryWithRelations = MangaHistoryWithRelations(
         id = historyId,
         chapterId = chapterId,
@@ -45,5 +48,6 @@ object MangaHistoryMapper {
             url = thumbnailUrl,
             lastModified = coverLastModified,
         ),
+        identity = HistoryEntryIdentity(sourceId, editionUrl, itemUrl),
     )
 }

@@ -1,0 +1,93 @@
+CREATE TABLE sync_snapshot_job (
+    collection_id TEXT NOT NULL,
+    data_epoch TEXT NOT NULL,
+    snapshot_id TEXT NOT NULL,
+    owner_device TEXT NOT NULL,
+    manifest BLOB NOT NULL,
+    source BLOB,
+    phase TEXT NOT NULL,
+    imported INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    admission_authority TEXT,
+    admission_proof TEXT,
+    generation INTEGER NOT NULL DEFAULT 0,
+    activated_checkpoint TEXT,
+    PRIMARY KEY (collection_id, data_epoch, snapshot_id)
+);
+
+CREATE TABLE sync_snapshot_chunk (
+    collection_id TEXT NOT NULL,
+    data_epoch TEXT NOT NULL,
+    snapshot_id TEXT NOT NULL,
+    chunk_index INTEGER NOT NULL,
+    bytes BLOB NOT NULL,
+    PRIMARY KEY (collection_id, data_epoch, snapshot_id, chunk_index),
+    FOREIGN KEY (collection_id, data_epoch, snapshot_id)
+        REFERENCES sync_snapshot_job (collection_id, data_epoch, snapshot_id) ON DELETE CASCADE
+);
+
+CREATE TRIGGER sync_snapshot_chunk_immutable
+BEFORE UPDATE ON sync_snapshot_chunk
+BEGIN
+    SELECT RAISE(ABORT, 'immutable-sync-snapshot-chunk');
+END;
+
+CREATE TRIGGER sync_snapshot_manifest_immutable
+BEFORE UPDATE OF manifest, collection_id, data_epoch, snapshot_id, owner_device, imported, expires_at, admission_authority, admission_proof ON sync_snapshot_job
+BEGIN
+    SELECT RAISE(ABORT, 'immutable-sync-snapshot-manifest');
+END;
+
+CREATE TRIGGER sync_snapshot_activation_checkpoint_immutable
+BEFORE UPDATE OF activated_checkpoint ON sync_snapshot_job
+WHEN old.activated_checkpoint IS NOT NULL AND new.activated_checkpoint IS NOT old.activated_checkpoint
+BEGIN
+    SELECT RAISE(ABORT, 'immutable-sync-snapshot-activation');
+END;
+
+getJobs:
+SELECT collection_id, data_epoch, snapshot_id, owner_device, manifest, phase, imported, expires_at,
+    admission_authority, admission_proof, generation, activated_checkpoint
+FROM sync_snapshot_job WHERE collection_id = ? AND data_epoch = ? AND owner_device = ? ORDER BY snapshot_id;
+
+insertJob:
+INSERT INTO sync_snapshot_job(collection_id, data_epoch, snapshot_id, owner_device, manifest, source, phase, imported, expires_at, admission_authority, admission_proof)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+setPhase:
+UPDATE sync_snapshot_job SET phase = ?, generation = ?, activated_checkpoint = coalesce(?, activated_checkpoint)
+WHERE collection_id = ? AND data_epoch = ? AND snapshot_id = ?;
+
+eraseSource:
+UPDATE sync_snapshot_job SET source = NULL WHERE collection_id = ? AND data_epoch = ? AND snapshot_id = ?;
+
+invalidate:
+UPDATE sync_snapshot_job SET source = NULL, phase = 'INVALID' WHERE collection_id = ? AND data_epoch = ?;
+
+getChunks:
+SELECT * FROM sync_snapshot_chunk WHERE collection_id = ? AND data_epoch = ? AND snapshot_id = ? ORDER BY chunk_index;
+
+insertChunk:
+INSERT INTO sync_snapshot_chunk VALUES (?, ?, ?, ?, ?);
+
+invalidateJob:
+UPDATE sync_snapshot_job SET source = NULL, phase = 'INVALID'
+WHERE collection_id = ? AND data_epoch = ? AND snapshot_id = ?;
+
+eraseJobChunks:
+DELETE FROM sync_snapshot_chunk WHERE collection_id = ? AND data_epoch = ? AND snapshot_id = ?;
+
+countChunks:
+SELECT count(*) FROM sync_snapshot_chunk WHERE collection_id = ? AND data_epoch = ? AND snapshot_id = ?;
+
+getJob:
+SELECT * FROM sync_snapshot_job
+WHERE collection_id = ? AND data_epoch = ? AND owner_device = ? AND snapshot_id = ?;
+
+invalidateExcept:
+UPDATE sync_snapshot_job SET source = NULL, phase = 'INVALID'
+WHERE collection_id = ? AND data_epoch = ? AND snapshot_id != coalesce(:protectedSnapshot, '');
+
+eraseChunksExcept:
+DELETE FROM sync_snapshot_chunk
+WHERE collection_id = ? AND data_epoch = ? AND snapshot_id != coalesce(:protectedSnapshot, '');

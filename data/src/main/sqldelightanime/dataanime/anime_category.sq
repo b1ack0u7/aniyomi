@@ -9,6 +9,8 @@ CREATE TABLE anime_category(
     ON DELETE CASCADE
 );
 
+CREATE INDEX anime_category_category_id_index ON anime_category(category_id);
+
 CREATE TRIGGER insert_anime_category_update_version AFTER INSERT ON anime_category
 BEGIN
     UPDATE anime

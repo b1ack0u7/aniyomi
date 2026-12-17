@@ -10,6 +10,7 @@ import tachiyomi.data.StringListColumnAdapter
 import tachiyomi.data.handlers.anime.AnimeDatabaseHandler
 import tachiyomi.domain.entries.anime.model.Anime
 import tachiyomi.domain.entries.anime.model.AnimeUpdate
+import tachiyomi.domain.entries.anime.model.ObservedAnime
 import tachiyomi.domain.entries.anime.repository.AnimeRepository
 import tachiyomi.domain.library.anime.LibraryAnime
 import tachiyomi.domain.source.anime.model.DeletableAnime
@@ -26,6 +27,14 @@ class AnimeRepositoryImpl(
 
     override suspend fun getAnimeByIdAsFlow(id: Long): Flow<Anime> {
         return handler.subscribeToOne { animeQueries.getAnimeById(id, AnimeMapper::mapAnime) }
+    }
+
+    override suspend fun getObservedAnimeById(id: Long): ObservedAnime {
+        return handler.awaitOne { animeQueries.getObservedAnimeById(id, AnimeMapper::mapObservedAnime) }
+    }
+
+    override fun getObservedAnimeByIdAsFlow(id: Long): Flow<ObservedAnime> {
+        return handler.subscribeToOne { animeQueries.getObservedAnimeById(id, AnimeMapper::mapObservedAnime) }
     }
 
     override suspend fun getAnimeByUrlAndSourceId(url: String, sourceId: Long): Anime? {
@@ -71,6 +80,7 @@ class AnimeRepositoryImpl(
                 afterId = afterId,
                 upToId = upToId,
                 includeReadEntries = if (includeReadEntries) 1 else 0,
+                projectionVersion = aniyomi.data.sync.causal.ReviewedProjectionIndex.VERSION,
                 limit = limit,
                 mapper = AnimeMapper::mapAnime,
             )
@@ -80,6 +90,9 @@ class AnimeRepositoryImpl(
     override suspend fun getLibraryAnime(): List<LibraryAnime> {
         return handler.awaitList { animelibViewQueries.animelib(AnimeMapper::mapLibraryAnime) }
     }
+
+    override fun getLibraryAnimeChanges(): Flow<Unit> =
+        handler.subscribeToChanges { animelibViewQueries.animelib(AnimeMapper::mapLibraryAnime) }
 
     override fun getLibraryAnimeAsFlow(): Flow<List<LibraryAnime>> {
         return handler.subscribeToList { animelibViewQueries.animelib(AnimeMapper::mapLibraryAnime) }
@@ -112,17 +125,30 @@ class AnimeRepositoryImpl(
         }
     }
 
-    override suspend fun setAnimeCategories(animeId: Long, categoryIds: List<Long>) {
+    override suspend fun setAnimeCategories(animeId: Long, categoryIds: List<Long>) =
+        setAnimeCategories(animeId, categoryIds) { true }
+
+    override suspend fun setAnimeCategories(
+        animeId: Long,
+        categoryIds: List<Long>,
+        isCurrent: () -> Boolean,
+    ) {
         handler.await(inTransaction = true) {
+            check(isCurrent()) { "Category assignment context expired" }
             anime_categoryQueries.deleteAnimeCategoryByAnimeId(animeId)
-            categoryIds.map { categoryId ->
+            categoryIds.forEach { categoryId ->
+                check(isCurrent()) { "Category assignment context expired" }
                 anime_categoryQueries.insert(animeId, categoryId)
             }
+            check(isCurrent()) { "Category assignment context expired" }
         }
     }
 
-    override suspend fun insertAnime(anime: Anime): Long? {
+    override suspend fun insertAnime(anime: Anime): Long? = insertAnime(anime) { true }
+
+    override suspend fun insertAnime(anime: Anime, isCurrent: () -> Boolean): Long? {
         return handler.awaitOneOrNullExecutable(inTransaction = true) {
+            check(isCurrent()) { "Season catalog context expired" }
             animeQueries.insert(
                 source = anime.source,
                 url = anime.url,
@@ -152,6 +178,7 @@ class AnimeRepositoryImpl(
                 seasonNumber = anime.seasonNumber,
                 seasonSourceOrder = anime.seasonSourceOrder,
             )
+            check(isCurrent()) { "Season catalog context expired" }
             animeQueries.getExistingId(anime.source, anime.url)
         }
     }
@@ -191,6 +218,15 @@ class AnimeRepositoryImpl(
             handler.await { animeQueries.removeParentIdByIds(animeIds) }
         } catch (e: Exception) {
             logcat(LogPriority.ERROR, e)
+        }
+    }
+
+    override suspend fun getManagedSeasonLocalIds(animeIds: List<Long>): Set<Long> {
+        if (animeIds.isEmpty()) return emptySet()
+        return handler.await {
+            animeIds.distinct().chunked(900).flatMapTo(mutableSetOf()) { ids ->
+                sync_seasonQueries.getManagedSeasonLocalIds(ids).executeAsList()
+            }
         }
     }
 

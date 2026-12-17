@@ -1,0 +1,79 @@
+import kotlin.Boolean;
+
+CREATE TABLE catalog_personal_state (
+    collection_id TEXT NOT NULL,
+    data_epoch TEXT NOT NULL,
+    source_id INTEGER NOT NULL,
+    edition_fingerprint TEXT NOT NULL,
+    item_fingerprint TEXT NOT NULL,
+    edition_url TEXT NOT NULL,
+    item_url TEXT NOT NULL,
+    item_name TEXT NOT NULL,
+    completed INTEGER AS Boolean NOT NULL,
+    bookmark INTEGER AS Boolean NOT NULL,
+    position INTEGER NOT NULL,
+    filler INTEGER AS Boolean NOT NULL,
+    history_at INTEGER,
+    history_duration INTEGER NOT NULL,
+    PRIMARY KEY (collection_id, data_epoch, source_id, edition_fingerprint, item_fingerprint),
+    CHECK ((collection_id = '' AND data_epoch = '') OR (collection_id != '' AND data_epoch != ''))
+);
+
+CREATE INDEX catalog_personal_locator ON catalog_personal_state(source_id, edition_url)
+WHERE collection_id = '' AND data_epoch = '';
+
+CREATE TRIGGER catalog_personal_history_clear AFTER INSERT ON legacy_history_clear
+BEGIN
+    UPDATE catalog_personal_state SET history_at = NULL, history_duration = 0
+    WHERE (new.source_id = 0 AND new.edition_hash = '' AND new.item_hash = '')
+    OR (source_id = new.source_id AND edition_fingerprint = new.edition_hash
+        AND (new.item_hash = '' OR item_fingerprint = new.item_hash));
+END;
+
+remember:
+INSERT INTO catalog_personal_state(
+    collection_id, data_epoch, source_id, edition_fingerprint, item_fingerprint,
+    edition_url, item_url, item_name,
+    completed, bookmark, position, filler, history_at, history_duration
+) VALUES (
+    :collectionId, :dataEpoch, :sourceId, :editionFingerprint, :itemFingerprint,
+    :editionUrl, :itemUrl, :itemName,
+    :completed, :bookmark, :position, :filler, :historyAt, :historyDuration
+)
+ON CONFLICT (collection_id, data_epoch, source_id, edition_fingerprint, item_fingerprint)
+DO UPDATE SET edition_url = excluded.edition_url, item_url = excluded.item_url, item_name = excluded.item_name,
+    completed = excluded.completed, bookmark = excluded.bookmark,
+    position = excluded.position, filler = excluded.filler,
+    history_at = excluded.history_at, history_duration = excluded.history_duration;
+
+get:
+SELECT * FROM catalog_personal_state
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch AND source_id = :sourceId
+AND edition_fingerprint = :editionFingerprint AND item_fingerprint = :itemFingerprint;
+
+forget:
+DELETE FROM catalog_personal_state
+WHERE collection_id = :collectionId AND data_epoch = :dataEpoch AND source_id = :sourceId
+AND edition_fingerprint = :editionFingerprint AND item_fingerprint = :itemFingerprint;
+
+clearHistory:
+UPDATE catalog_personal_state SET history_at = NULL, history_duration = 0
+WHERE (:sourceId IS NULL OR source_id = :sourceId)
+AND (:editionFingerprint IS NULL OR edition_fingerprint = :editionFingerprint)
+AND (:itemFingerprint IS NULL OR item_fingerprint = :itemFingerprint);
+
+ownersForItem:
+SELECT DISTINCT scope.collection_id, scope.data_epoch
+FROM sync_binding AS B
+JOIN sync_scope_key AS scope ON scope.id = B.scope_rowid
+WHERE (B.entity_kind = 'edition' AND B.local_id = :editionId)
+OR (B.entity_kind = 'item' AND B.local_id = :itemId);
+
+detachItems:
+UPDATE sync_binding SET local_id = NULL
+WHERE entity_kind = 'item' AND local_id IN :itemIds;
+
+forEdition:
+SELECT * FROM catalog_personal_state
+WHERE collection_id = '' AND data_epoch = '' AND source_id = :sourceId
+AND edition_fingerprint = :editionFingerprint;
