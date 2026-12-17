@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequest
 import androidx.work.WorkManager
+import eu.kanade.domain.sync.LibrarySyncPlatform
 import eu.kanade.tachiyomi.data.library.anime.AnimeLibraryUpdateJob
 import eu.kanade.tachiyomi.data.library.manga.MangaLibraryUpdateJob
 import eu.kanade.tachiyomi.network.CloudflareChallengeException
@@ -214,7 +215,8 @@ class LibraryUpdateRetryControllerTest {
         val controller: LibraryUpdateRetryController
 
         init {
-            every { context.getSharedPreferences("library_update_retries", Context.MODE_PRIVATE) } returns preferences
+            val storageName = LibrarySyncPlatform.privateStoreName("library_update_retries")
+            every { context.getSharedPreferences(storageName, Context.MODE_PRIVATE) } returns preferences
             every { preferences.getStringSet(any(), any()) } answers {
                 (values[firstArg()] ?: secondArg<Set<String>>()).toMutableSet()
             }

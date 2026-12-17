@@ -2,6 +2,7 @@ package eu.kanade.domain.track.store
 
 import android.content.Context
 import androidx.core.content.edit
+import eu.kanade.domain.sync.LibrarySyncPlatform
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import logcat.LogPriority
@@ -11,11 +12,18 @@ import java.util.Base64
 
 internal class DelayedTrackingStore(context: Context, private val stack: Stack) {
 
-    private val preferences = context.getSharedPreferences(stack.fileName, Context.MODE_PRIVATE)
+    private val preferences = context.getSharedPreferences(
+        LibrarySyncPlatform.privateStoreName(stack.fileName),
+        Context.MODE_PRIVATE,
+    )
 
     init {
         // Legacy IDs have no stack identity. Keep the original file intact for explicit recovery.
-        if (context.getSharedPreferences("tracking_queue", Context.MODE_PRIVATE).all.isNotEmpty()) {
+        if (context.getSharedPreferences(
+                LibrarySyncPlatform.privateStoreName("tracking_queue"),
+                Context.MODE_PRIVATE,
+            ).all.isNotEmpty()
+        ) {
             logcat(LogPriority.WARN) { "Legacy tracking_queue retained without replay: its stack is unknown" }
         }
     }

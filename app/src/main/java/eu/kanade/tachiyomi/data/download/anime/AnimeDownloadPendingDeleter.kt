@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.data.download.anime
 
 import android.content.Context
 import androidx.core.content.edit
+import eu.kanade.domain.sync.LibrarySyncPlatform
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -24,7 +25,7 @@ class AnimeDownloadPendingDeleter(
      * Preferences used to store the list of episodes to delete.
      */
     private val preferences = context.getSharedPreferences(
-        "episodes_to_delete",
+        LibrarySyncPlatform.privateStoreName("episodes_to_delete"),
         Context.MODE_PRIVATE,
     )
 

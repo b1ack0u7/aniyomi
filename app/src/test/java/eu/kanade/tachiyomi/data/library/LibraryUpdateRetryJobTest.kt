@@ -9,6 +9,7 @@ import androidx.work.OneTimeWorkRequest
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import eu.kanade.domain.sync.LibrarySyncPlatform
 import eu.kanade.tachiyomi.data.library.anime.AnimeLibraryUpdateJob
 import eu.kanade.tachiyomi.data.library.manga.MangaLibraryUpdateJob
 import io.kotest.matchers.shouldBe
@@ -160,7 +161,8 @@ class LibraryUpdateRetryJobTest {
         val worker: LibraryUpdateRetryJob
 
         init {
-            every { context.getSharedPreferences("library_update_retries", Context.MODE_PRIVATE) } returns preferences
+            val storageName = LibrarySyncPlatform.privateStoreName("library_update_retries")
+            every { context.getSharedPreferences(storageName, Context.MODE_PRIVATE) } returns preferences
             every { parameters.inputData } returns workDataOf(LibraryUpdateRetryJob.KEY_TYPE to type.name)
             every { preferences.getStringSet(any(), any()) } answers {
                 (values[firstArg()] ?: secondArg<Set<String>>()).toMutableSet()

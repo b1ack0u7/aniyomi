@@ -2,13 +2,19 @@ package eu.kanade.tachiyomi.data.library
 
 import android.content.Context
 import android.content.SharedPreferences
+import eu.kanade.domain.sync.LibrarySyncPlatform
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 class LibraryUpdateRetryStore(private val preferences: SharedPreferences) {
 
-    constructor(context: Context) : this(context.getSharedPreferences("library_update_retries", Context.MODE_PRIVATE))
+    constructor(context: Context) : this(
+        context.getSharedPreferences(
+            LibrarySyncPlatform.privateStoreName("library_update_retries"),
+            Context.MODE_PRIVATE,
+        ),
+    )
 
     fun entries(type: LibraryUpdateType): List<Entry> = synchronized(lock) {
         read(type).sortedWith(compareBy(Entry::dueAt, Entry::entryId))

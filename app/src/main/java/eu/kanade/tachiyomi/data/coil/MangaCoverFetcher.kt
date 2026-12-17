@@ -16,6 +16,7 @@ import eu.kanade.tachiyomi.data.cache.MangaCoverCache
 import eu.kanade.tachiyomi.data.coil.MangaCoverFetcher.Companion.USE_CUSTOM_COVER_KEY
 import eu.kanade.tachiyomi.network.await
 import eu.kanade.tachiyomi.source.online.HttpSource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import logcat.LogPriority
 import okhttp3.CacheControl
@@ -24,9 +25,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okio.FileSystem
 import okio.Path.Companion.toOkioPath
-import okio.Source
 import okio.buffer
-import okio.sink
 import okio.source
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.entries.manga.model.Manga
@@ -57,6 +56,8 @@ class MangaCoverFetcher(
     private val callFactoryLazy: Lazy<Call.Factory>,
     private val imageLoader: ImageLoader,
     private val awaitSource: suspend () -> Unit,
+    private val publicCoverEligible: suspend () -> Boolean = { false },
+    private val publicDiskWritesAllowed: () -> Boolean = { false },
 ) : Fetcher {
 
     private val diskCacheKey: String
@@ -105,12 +106,8 @@ class MangaCoverFetcher(
     }
 
     private suspend fun httpLoader(): FetchResult {
-        // Only cache separately if it's a library item
-        val libraryCoverCacheFile = if (isLibraryManga) {
-            coverFileLazy.value ?: error("No cover specified")
-        } else {
-            null
-        }
+        publicCoverEligible()
+        val libraryCoverCacheFile = coverFileLazy.value
         if (libraryCoverCacheFile?.exists() == true && options.diskCachePolicy.readEnabled) {
             return fileLoader(libraryCoverCacheFile)
         }
@@ -121,7 +118,7 @@ class MangaCoverFetcher(
             if (snapshot != null) {
                 val snapshotCoverCache = moveSnapshotToCoverCache(snapshot, libraryCoverCacheFile)
                 if (snapshotCoverCache != null) {
-                    // Read from cover cache after added to library
+                    snapshot.close()
                     return fileLoader(snapshotCoverCache)
                 }
 
@@ -140,12 +137,14 @@ class MangaCoverFetcher(
                 // Read from cover cache after library manga cover updated
                 val responseCoverCache = writeResponseToCoverCache(response, libraryCoverCacheFile)
                 if (responseCoverCache != null) {
+                    responseBody.close()
                     return fileLoader(responseCoverCache)
                 }
 
                 // Read from disk cache
                 snapshot = writeToDiskCache(response)
                 if (snapshot != null) {
+                    responseBody.close()
                     return SourceFetchResult(
                         source = snapshot.toImageSource(),
                         mimeType = "image/*",
@@ -204,45 +203,38 @@ class MangaCoverFetcher(
         return request.build()
     }
 
-    private fun moveSnapshotToCoverCache(snapshot: DiskCache.Snapshot, cacheFile: File?): File? {
-        if (cacheFile == null) return null
+    private suspend fun coverWritesAllowed(): Boolean = publicDiskWritesAllowed() &&
+        publicCoverEligible() &&
+        publicDiskWritesAllowed()
+
+    private suspend fun moveSnapshotToCoverCache(snapshot: DiskCache.Snapshot, cacheFile: File?): File? {
+        if (cacheFile == null || !options.diskCachePolicy.writeEnabled || !coverWritesAllowed()) return null
         return try {
             imageLoader.diskCache?.run {
                 fileSystem.source(snapshot.data).use { input ->
-                    writeSourceToCoverCache(input, cacheFile)
+                    if (!writePublicCover(input, cacheFile, ::coverWritesAllowed)) return null
                 }
-                remove(diskCacheKey)
+                if (coverWritesAllowed()) remove(diskCacheKey)
             }
             cacheFile.takeIf { it.exists() }
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             logcat(LogPriority.ERROR, e) { "Failed to write snapshot data to cover cache ${cacheFile.name}" }
             null
         }
     }
 
-    private fun writeResponseToCoverCache(response: Response, cacheFile: File?): File? {
-        if (cacheFile == null || !options.diskCachePolicy.writeEnabled) return null
+    private suspend fun writeResponseToCoverCache(response: Response, cacheFile: File?): File? {
+        if (cacheFile == null || !options.diskCachePolicy.writeEnabled || !coverWritesAllowed()) return null
         return try {
             response.peekBody(Long.MAX_VALUE).source().use { input ->
-                writeSourceToCoverCache(input, cacheFile)
+                if (!writePublicCover(input, cacheFile, ::coverWritesAllowed)) return null
             }
             cacheFile.takeIf { it.exists() }
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             logcat(LogPriority.ERROR, e) { "Failed to write response data to cover cache ${cacheFile.name}" }
             null
-        }
-    }
-
-    private fun writeSourceToCoverCache(input: Source, cacheFile: File) {
-        cacheFile.parentFile?.mkdirs()
-        cacheFile.delete()
-        try {
-            cacheFile.sink().buffer().use { output ->
-                output.writeAll(input)
-            }
-        } catch (e: Exception) {
-            cacheFile.delete()
-            throw e
         }
     }
 
@@ -257,11 +249,16 @@ class MangaCoverFetcher(
     private fun writeToDiskCache(
         response: Response,
     ): DiskCache.Snapshot? {
+        if (!options.diskCachePolicy.writeEnabled || !publicDiskWritesAllowed()) return null
         val diskCache = imageLoader.diskCache
+        val bytes = response.peekBody(Long.MAX_VALUE).use { it.bytes() }
+        if (!publicDiskWritesAllowed()) return null
         val editor = diskCache?.openEditor(diskCacheKey) ?: return null
         try {
-            diskCache.fileSystem.write(editor.data) {
-                response.body.source().readAll(this)
+            diskCache.fileSystem.write(editor.data) { write(bytes) }
+            if (!publicDiskWritesAllowed()) {
+                editor.abort()
+                return null
             }
             return editor.commitAndOpenSnapshot()
         } catch (e: Exception) {
@@ -306,6 +303,7 @@ class MangaCoverFetcher(
         private val sourceManager: MangaSourceManager by injectLazy()
 
         override fun create(data: Manga, options: Options, imageLoader: ImageLoader): Fetcher {
+            val publicAccess = PublicCoverAuthority.manga(data.id, data.source, data.thumbnailUrl, data.url)
             return MangaCoverFetcher(
                 url = data.thumbnailUrl,
                 isLibraryManga = data.favorite,
@@ -317,6 +315,8 @@ class MangaCoverFetcher(
                 callFactoryLazy = callFactoryLazy,
                 imageLoader = imageLoader,
                 awaitSource = { sourceManager.isInitialized.first { it } },
+                publicCoverEligible = publicAccess.eligible,
+                publicDiskWritesAllowed = publicAccess.diskWritesAllowed,
             )
         }
     }
@@ -329,6 +329,7 @@ class MangaCoverFetcher(
         private val sourceManager: MangaSourceManager by injectLazy()
 
         override fun create(data: MangaCover, options: Options, imageLoader: ImageLoader): Fetcher {
+            val publicAccess = PublicCoverAuthority.manga(data.mangaId, data.sourceId, data.url)
             return MangaCoverFetcher(
                 url = data.url,
                 isLibraryManga = data.isMangaFavorite,
@@ -340,6 +341,8 @@ class MangaCoverFetcher(
                 callFactoryLazy = callFactoryLazy,
                 imageLoader = imageLoader,
                 awaitSource = { sourceManager.isInitialized.first { it } },
+                publicCoverEligible = publicAccess.eligible,
+                publicDiskWritesAllowed = publicAccess.diskWritesAllowed,
             )
         }
     }

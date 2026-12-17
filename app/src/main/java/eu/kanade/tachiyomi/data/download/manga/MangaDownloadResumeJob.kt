@@ -9,6 +9,7 @@ import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
+import eu.kanade.domain.sync.LibrarySyncPlatform
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.map
@@ -19,7 +20,10 @@ import java.util.concurrent.TimeUnit
 
 class MangaDownloadResumeJob(context: Context, parameters: WorkerParameters) : CoroutineWorker(context, parameters) {
     override suspend fun doWork(): Result {
-        val store = applicationContext.getSharedPreferences("smart_manga_downloads", Context.MODE_PRIVATE)
+        val store = applicationContext.getSharedPreferences(
+            LibrarySyncPlatform.privateStoreName("smart_manga_downloads"),
+            Context.MODE_PRIVATE,
+        )
         if (store.getBoolean("resume", false)) {
             val manager = Injekt.get<MangaDownloadManager>()
             manager.awaitRestored()

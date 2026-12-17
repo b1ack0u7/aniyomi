@@ -17,6 +17,7 @@ import eu.kanade.tachiyomi.data.cache.AnimeBackgroundCache
 import eu.kanade.tachiyomi.data.cache.AnimeCoverCache
 import eu.kanade.tachiyomi.data.coil.AnimeImageFetcher.Companion.USE_CUSTOM_COVER_KEY
 import eu.kanade.tachiyomi.network.await
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import logcat.LogPriority
 import okhttp3.CacheControl
@@ -25,9 +26,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okio.FileSystem
 import okio.Path.Companion.toOkioPath
-import okio.Source
 import okio.buffer
-import okio.sink
 import okio.source
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.entries.anime.model.Anime
@@ -58,6 +57,8 @@ class AnimeImageFetcher(
     private val callFactoryLazy: Lazy<Call.Factory>,
     private val imageLoader: ImageLoader,
     private val awaitSource: suspend () -> Unit,
+    private val publicCoverEligible: suspend () -> Boolean = { false },
+    private val publicDiskWritesAllowed: () -> Boolean = { false },
 ) : Fetcher {
 
     private val diskCacheKey: String
@@ -106,12 +107,8 @@ class AnimeImageFetcher(
     }
 
     private suspend fun httpLoader(): FetchResult {
-        // Only cache separately if it's a library item
-        val libraryCoverCacheFile = if (isLibraryAnime) {
-            coverFileLazy.value ?: error("No cover specified")
-        } else {
-            null
-        }
+        publicCoverEligible()
+        val libraryCoverCacheFile = coverFileLazy.value
         if (libraryCoverCacheFile?.exists() == true && options.diskCachePolicy.readEnabled) {
             return fileLoader(libraryCoverCacheFile)
         }
@@ -122,7 +119,7 @@ class AnimeImageFetcher(
             if (snapshot != null) {
                 val snapshotCoverCache = moveSnapshotToCoverCache(snapshot, libraryCoverCacheFile)
                 if (snapshotCoverCache != null) {
-                    // Read from cover cache after added to library
+                    snapshot.close()
                     return fileLoader(snapshotCoverCache)
                 }
 
@@ -141,12 +138,14 @@ class AnimeImageFetcher(
                 // Read from cover cache after library manga cover updated
                 val responseCoverCache = writeResponseToCoverCache(response, libraryCoverCacheFile)
                 if (responseCoverCache != null) {
+                    responseBody.close()
                     return fileLoader(responseCoverCache)
                 }
 
                 // Read from disk cache
                 snapshot = writeToDiskCache(response)
                 if (snapshot != null) {
+                    responseBody.close()
                     return SourceFetchResult(
                         source = snapshot.toImageSource(),
                         mimeType = "image/*",
@@ -205,45 +204,38 @@ class AnimeImageFetcher(
         return request.build()
     }
 
-    private fun moveSnapshotToCoverCache(snapshot: DiskCache.Snapshot, cacheFile: File?): File? {
-        if (cacheFile == null) return null
+    private suspend fun coverWritesAllowed(): Boolean = publicDiskWritesAllowed() &&
+        publicCoverEligible() &&
+        publicDiskWritesAllowed()
+
+    private suspend fun moveSnapshotToCoverCache(snapshot: DiskCache.Snapshot, cacheFile: File?): File? {
+        if (cacheFile == null || !options.diskCachePolicy.writeEnabled || !coverWritesAllowed()) return null
         return try {
             imageLoader.diskCache?.run {
                 fileSystem.source(snapshot.data).use { input ->
-                    writeSourceToCoverCache(input, cacheFile)
+                    if (!writePublicCover(input, cacheFile, ::coverWritesAllowed)) return null
                 }
-                remove(diskCacheKey)
+                if (coverWritesAllowed()) remove(diskCacheKey)
             }
             cacheFile.takeIf { it.exists() }
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             logcat(LogPriority.ERROR, e) { "Failed to write snapshot data to cover cache ${cacheFile.name}" }
             null
         }
     }
 
-    private fun writeResponseToCoverCache(response: Response, cacheFile: File?): File? {
-        if (cacheFile == null || !options.diskCachePolicy.writeEnabled) return null
+    private suspend fun writeResponseToCoverCache(response: Response, cacheFile: File?): File? {
+        if (cacheFile == null || !options.diskCachePolicy.writeEnabled || !coverWritesAllowed()) return null
         return try {
             response.peekBody(Long.MAX_VALUE).source().use { input ->
-                writeSourceToCoverCache(input, cacheFile)
+                if (!writePublicCover(input, cacheFile, ::coverWritesAllowed)) return null
             }
             cacheFile.takeIf { it.exists() }
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             logcat(LogPriority.ERROR, e) { "Failed to write response data to cover cache ${cacheFile.name}" }
             null
-        }
-    }
-
-    private fun writeSourceToCoverCache(input: Source, cacheFile: File) {
-        cacheFile.parentFile?.mkdirs()
-        cacheFile.delete()
-        try {
-            cacheFile.sink().buffer().use { output ->
-                output.writeAll(input)
-            }
-        } catch (e: Exception) {
-            cacheFile.delete()
-            throw e
         }
     }
 
@@ -258,11 +250,16 @@ class AnimeImageFetcher(
     private fun writeToDiskCache(
         response: Response,
     ): DiskCache.Snapshot? {
+        if (!options.diskCachePolicy.writeEnabled || !publicDiskWritesAllowed()) return null
         val diskCache = imageLoader.diskCache
+        val bytes = response.peekBody(Long.MAX_VALUE).use { it.bytes() }
+        if (!publicDiskWritesAllowed()) return null
         val editor = diskCache?.openEditor(diskCacheKey) ?: return null
         try {
-            diskCache.fileSystem.write(editor.data) {
-                response.body.source().readAll(this)
+            diskCache.fileSystem.write(editor.data) { write(bytes) }
+            if (!publicDiskWritesAllowed()) {
+                editor.abort()
+                return null
             }
             return editor.commitAndOpenSnapshot()
         } catch (e: Exception) {
@@ -310,6 +307,7 @@ class AnimeImageFetcher(
         override fun create(data: Anime, options: Options, imageLoader: ImageLoader): Fetcher {
             val isBackground = options.useBackground
             val url = if (isBackground) data.backgroundUrl else data.thumbnailUrl
+            val publicAccess = PublicCoverAuthority.anime(data.id, data.source, url, data.url, isBackground)
 
             val coverCacheLazy = if (isBackground) {
                 lazy { backgroundCache.getBackgroundFile(url) }
@@ -334,6 +332,8 @@ class AnimeImageFetcher(
                 callFactoryLazy = callFactoryLazy,
                 imageLoader = imageLoader,
                 awaitSource = { sourceManager.isInitialized.first { it } },
+                publicCoverEligible = publicAccess.eligible,
+                publicDiskWritesAllowed = publicAccess.diskWritesAllowed,
             )
         }
     }
@@ -346,6 +346,7 @@ class AnimeImageFetcher(
         private val sourceManager: AnimeSourceManager by injectLazy()
 
         override fun create(data: AnimeCover, options: Options, imageLoader: ImageLoader): Fetcher {
+            val publicAccess = PublicCoverAuthority.anime(data.animeId, data.sourceId, data.url)
             return AnimeImageFetcher(
                 url = data.url,
                 isLibraryAnime = data.isAnimeFavorite,
@@ -357,6 +358,8 @@ class AnimeImageFetcher(
                 callFactoryLazy = callFactoryLazy,
                 imageLoader = imageLoader,
                 awaitSource = { sourceManager.isInitialized.first { it } },
+                publicCoverEligible = publicAccess.eligible,
+                publicDiskWritesAllowed = publicAccess.diskWritesAllowed,
             )
         }
     }

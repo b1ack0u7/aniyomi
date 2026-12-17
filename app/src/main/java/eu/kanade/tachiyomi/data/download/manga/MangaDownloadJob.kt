@@ -13,6 +13,7 @@ import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import eu.kanade.domain.sync.LibrarySyncPlatform
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.data.notification.Notifications
 import eu.kanade.tachiyomi.util.system.NetworkState
@@ -60,7 +61,10 @@ class MangaDownloadJob(context: Context, workerParams: WorkerParameters) : Corou
         downloadManager.awaitRestored()
         currentCoroutineContext().ensureActive()
         val automatic = inputData.getBoolean("automatic", false)
-        if (!applicationContext.getSharedPreferences("smart_manga_downloads", Context.MODE_PRIVATE)
+        if (!applicationContext.getSharedPreferences(
+                LibrarySyncPlatform.privateStoreName("smart_manga_downloads"),
+                Context.MODE_PRIVATE,
+            )
                 .getBoolean("resume", false)
         ) {
             return Result.success()
@@ -109,7 +113,10 @@ class MangaDownloadJob(context: Context, workerParams: WorkerParameters) : Corou
 
         fun start(context: Context, automatic: Boolean = false) {
             if (!automatic) {
-                context.getSharedPreferences("smart_manga_downloads", Context.MODE_PRIVATE)
+                context.getSharedPreferences(
+                    LibrarySyncPlatform.privateStoreName("smart_manga_downloads"),
+                    Context.MODE_PRIVATE,
+                )
                     .edit { putBoolean("resume", true) }
             }
             val request = OneTimeWorkRequestBuilder<MangaDownloadJob>()

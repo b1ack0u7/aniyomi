@@ -3,6 +3,7 @@ package eu.kanade.tachiyomi.data.cache
 import android.content.Context
 import android.text.format.Formatter
 import com.jakewharton.disklrucache.DiskLruCache
+import eu.kanade.domain.sync.LibrarySyncPlatform
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.util.storage.DiskUtil
 import eu.kanade.tachiyomi.util.storage.saveTo
@@ -16,6 +17,7 @@ import tachiyomi.core.common.util.system.logcat
 import tachiyomi.domain.items.chapter.model.Chapter
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 
 /**
  * Class used to create chapter cache
@@ -29,11 +31,11 @@ import java.io.IOException
 class ChapterCache(
     private val context: Context,
     private val json: Json,
-) {
+) : PageImageStore {
 
     /** Cache class used for cache management. */
     private val diskCache = DiskLruCache.open(
-        File(context.cacheDir, "chapter_disk_cache"),
+        File(context.cacheDir, LibrarySyncPlatform.privateStoreName("chapter_disk_cache")),
         PARAMETER_APP_VERSION,
         PARAMETER_VALUE_COUNT,
         PARAMETER_CACHE_SIZE,
@@ -113,7 +115,7 @@ class ChapterCache(
      * @param imageUrl url of image.
      * @return true if in cache otherwise false.
      */
-    fun isImageInCache(imageUrl: String): Boolean {
+    override fun isImageInCache(imageUrl: String): Boolean {
         return try {
             diskCache.get(DiskUtil.hashKeyForDisk(imageUrl)).use { it != null }
         } catch (e: IOException) {
@@ -133,6 +135,10 @@ class ChapterCache(
         return File(diskCache.directory, imageName)
     }
 
+    override fun openImageStream(imageUrl: String): InputStream {
+        return getImageFile(imageUrl).inputStream()
+    }
+
     /**
      * Add image to cache.
      *
@@ -141,7 +147,7 @@ class ChapterCache(
      * @throws IOException image error.
      */
     @Throws(IOException::class)
-    fun putImageToCache(imageUrl: String, response: Response) {
+    override fun putImageToCache(imageUrl: String, response: Response) {
         // Initialize editor (edits the values for an entry).
         var editor: DiskLruCache.Editor? = null
 
@@ -156,7 +162,7 @@ class ChapterCache(
             diskCache.flush()
             editor.commit()
         } finally {
-            response.body.close()
+            runCatching { response.body.close() }
             editor?.abortUnlessCommitted()
         }
     }

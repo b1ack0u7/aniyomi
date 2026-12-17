@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.data.download.manga
 
 import android.content.Context
 import androidx.core.content.edit
+import eu.kanade.domain.sync.LibrarySyncPlatform
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -24,7 +25,7 @@ class MangaDownloadPendingDeleter(
      * Preferences used to store the list of chapters to delete.
      */
     private val preferences = context.getSharedPreferences(
-        "chapters_to_delete",
+        LibrarySyncPlatform.privateStoreName("chapters_to_delete"),
         Context.MODE_PRIVATE,
     )
 

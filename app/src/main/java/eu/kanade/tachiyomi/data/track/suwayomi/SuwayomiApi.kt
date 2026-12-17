@@ -2,6 +2,7 @@ package eu.kanade.tachiyomi.data.track.suwayomi
 
 import android.app.Application
 import android.content.SharedPreferences
+import eu.kanade.domain.sync.LibrarySyncPlatform
 import eu.kanade.tachiyomi.data.database.models.manga.MangaTrack
 import eu.kanade.tachiyomi.data.track.model.MangaTrackSearch
 import eu.kanade.tachiyomi.network.GET
@@ -107,7 +108,7 @@ class SuwayomiApi(private val trackId: Long) {
     }
 
     private val preferences: SharedPreferences by lazy {
-        Injekt.get<Application>().getSharedPreferences("source_$sourceId", 0x0000)
+        Injekt.get<Application>().getSharedPreferences(LibrarySyncPlatform.privateStoreName("source_$sourceId"), 0x0000)
     }
 
     private fun getPrefBaseUrl(): String = preferences.getString(ADDRESS_TITLE, ADDRESS_DEFAULT)!!

@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import app.cash.sqldelight.db.QueryResult
 import app.cash.sqldelight.driver.jdbc.sqlite.JdbcSqliteDriver
 import data.History
+import eu.kanade.domain.sync.LibrarySyncPlatform
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.data.download.anime.AnimeDownloadStore
 import eu.kanade.tachiyomi.data.download.anime.model.AnimeDownload
@@ -292,7 +293,8 @@ class DownloadQueueMigrationTest {
         private val restoreQueue: suspend ((List<Restored>) -> Unit) -> List<Restored>
 
         init {
-            every { context.getSharedPreferences("active_downloads", Context.MODE_PRIVATE) } returns preferences
+            val storageName = LibrarySyncPlatform.privateStoreName("active_downloads")
+            every { context.getSharedPreferences(storageName, Context.MODE_PRIVATE) } returns preferences
             every { preferences.all } answers { values.toMap() }
             every { preferences.getString(any(), any()) } answers { values[firstArg()] ?: secondArg() }
             every { preferences.edit() } answers {

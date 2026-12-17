@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.data.cache
 
 import android.content.Context
+import eu.kanade.domain.sync.LibrarySyncPlatform
 import eu.kanade.tachiyomi.util.storage.DiskUtil
 import tachiyomi.domain.entries.anime.model.Anime
 import java.io.File
@@ -25,7 +26,7 @@ class AnimeCoverCache(private val context: Context) {
     /**
      * Cache directory used for cache management.
      */
-    private val cacheDir = getCacheDir(COVERS_DIR)
+    private val cacheDir = getCacheDir(LibrarySyncPlatform.privateStoreName(COVERS_DIR))
 
     private val customCoverCacheDir = getCacheDir(CUSTOM_COVERS_DIR)
 
