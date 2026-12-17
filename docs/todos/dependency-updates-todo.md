@@ -184,7 +184,7 @@ Combinación final, conservando Lifecycle 2.8.7 y Savedstate 1.2.1:
   cuatro ELF con alineación de 4 KB: `libffmpegkit.so`,
   `libffmpegkit_abidetect.so`, `libimagedecoder.so` y `libtorrserver.so`.
   Conscrypt 2.7.0 pasa tanto ELF como ZIP en ambas ABI. No se considera resuelta
-  la compatibilidad global de 16 KB; ver [el informe](../16kb-page-size.md).
+  la compatibilidad global de 16 KB; ver [el informe](../audits/16kb-page-size.md).
 
 R8 finalizó con avisos de metadatos Kotlin y clases opcionales Window/Sidecar;
 no se añadieron reglas para silenciarlos. La compatibilidad de la matriz
@@ -415,7 +415,7 @@ Google Maven; sus versiones y coordenadas permiten repetir la inspección.
 - [ ] Revisar NDK solo junto a los componentes que realmente se recompilan.
 
 **Subir el NDK de la app no realinea `.so` precompilados de dependencias.** Los
-bloqueos documentados en [16 KB page size](../16kb-page-size.md) requieren artefactos
+bloqueos documentados en [16 KB page size](../audits/16kb-page-size.md) requieren artefactos
 compatibles o reconstruir sus proyectos de origen. No marcar esa compatibilidad
 como resuelta por cambiar AGP, NDK o empaquetado sin revisar ELF y ZIP del APK real.
 El informe de 16 KB describe el decoder antiguo: si se migra al nuevo, comprobar

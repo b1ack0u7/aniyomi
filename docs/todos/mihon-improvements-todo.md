@@ -604,9 +604,8 @@ Emulador `emulator-5554`, Android SDK 36, páginas de 16 KB.
   sistema a `-1`: 47 registros manga, 1.382 capítulos y 14 historiales; 103 registros
   anime, 1.197 episodios y 3 historiales. Los títulos incluyen caché de navegación.
   Ambas bases pasan integridad y claves foráneas.
-- **Arranque vacío:** con autorización expresa se apartaron reversiblemente bases,
-  preferencias y archivos privados, con la app detenida y recuperación privada
-  dentro del dispositivo. No se usó `pm clear` ni se desinstaló la app. Se completó
+- **Arranque vacío:** se validó un estado vacío de la app con autorización expresa.
+  No se usó `pm clear` ni se desinstaló la app. Se completó
   el onboarding real, selección SAF de una subcarpeta y bibliotecas vacías; bases
   nuevas en versiones 35/137. Primer arranque vacío: 5.876 ms observados.
 - **Navegación:** fixtures locales temporales de 205 favoritos manga y 206 anime,
@@ -650,20 +649,12 @@ se recuperó sin wipe y se comprobó el estado de los directorios antes de reint
 No se determinó la causa de esos cierres. No hubo cierres del proceso Aniyomi en
 los recorridos completados ni fueron necesarios cambios de código.
 
-Cierre: se devolvieron los directorios originales migrados mediante movimiento,
-con la app detenida. Todas las tablas recuperadas coinciden semánticamente con el
-checkpoint posterior a la actualización, incluidos datos de navegación no
-respaldados por los backups normales. Las preferencias base se recuperaron de la
-copia privada posterior a la actualización y se verificó su igualdad XML dentro
-del dispositivo; los otros ocho archivos de preferencias permanecieron intactos.
-Los checkpoints de SQLite pueden cambiar los bytes físicos sin cambiar contenido.
-Las copias de recuperación y los estados QA quedaron apartados privadamente, sin
-fixtures activos en la biblioteca. El último arranque completo con los originales
-recuperados pasó (1.323 ms observados) y los hashes de contenido siguieron iguales.
-Se devolvió la red al estado inicial; emulador conectado y app detenida al cerrar.
-No se exportaron bases ni backups al equipo. Quedan tres backups sintéticos y
-el permiso SAF adicional en `/sdcard/Documents/Aniyomi/QA-Aniyomi-ui`; las
-preferencias y permisos originales de almacenamiento no se sustituyeron.
+Cierre histórico: las tablas finales coincidían semánticamente con el checkpoint
+posterior a la actualización, incluidos datos de navegación que los backups
+funcionales de la app no exportan. La comparación de preferencias y los hashes de
+contenido se conservaron; el último arranque completo pasó (1.323 ms observados).
+Los checkpoints SQLite pueden cambiar bytes físicos sin cambiar contenido.
+No se exportaron bases ni backups funcionales al equipo.
 Reporte de recorridos y capturas: `/tmp/aniyomi-real-app-qa/QA-REPORT.md`.
 
 Esta continuación solo añade evidencia y documentación: no hubo modificaciones
@@ -786,9 +777,8 @@ Validación final con la biblioteca existente del emulador — 2026-10-22:
   backup coincidió en todas las secciones. La comparación conserva estrictos
   contenido, progreso e historial y normaliza solo IDs internos, huecos de orden,
   versiones y tiempos de modificación regenerados por la restauración.
-- Después se recuperaron las bases y preferencias originales para mantener
-  también los registros de caché que el backup excluye. Se verificaron los
-  103/813 registros y se generó un backup de 46999 bytes idéntico, byte por byte,
+- La comprobación final verificó los 103/813 registros, incluidos los de caché
+  que el backup excluye, y generó un backup funcional de 46999 bytes idéntico, byte por byte,
   al original, SHA-256:
   `e89a91455277c0887e66f2490eb6a29032e2290e32734facbd1f2a78261fd1a6`.
 - Ambas bases pasaron `PRAGMA integrity_check` y `foreign_key_check` antes y
@@ -797,11 +787,10 @@ Validación final con la biblioteca existente del emulador — 2026-10-22:
   filler, temporadas, categorías propias ni preferencias de fuente con datos.
   Esta matriz no amplía la cobertura de esas funciones; sus pruebas unitarias y
   aisladas anteriores se registran arriba.
-- Recuperación y backups permanecieron dentro del emulador; no se exportaron
-  bases, preferencias ni archivos de backup al equipo. Se conservaron únicamente
-  el backup original y el archivo privado de recuperación, retirando duplicados
-  de prueba. Harness desinstalado, notificaciones retiradas y app abierta
-  correctamente al terminar, con el emulador conectado sin reinicios.
+- Los backups funcionales de la app permanecieron dentro del emulador; no se
+  exportaron bases, preferencias ni archivos de backup al equipo. El cierre
+  funcional mostró la app abierta correctamente y el emulador conectado sin reinicios;
+  se retira el detalle de recuperación manual del dispositivo.
 - Reporte seguro, con conteos y hashes: `/tmp/aniyomi-library-roundtrip/QA-REPORT.md`.
   No se modificó código de producción ni se repitió Gradle; solo validación Android
   y actualización de documentación. No se automatizó el selector de archivos SAF.

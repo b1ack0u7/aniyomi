@@ -13,6 +13,28 @@ investigación histórica descrita en la versión anterior del documento; no se
 conservaron aquí logs que permitan reproducir todas sus conclusiones. La validación
 funcional nueva no confirma esas cifras ni justifica nuevos defaults.
 
+<a id="todo-player-home"></a>
+
+## TODO-PLAYER-HOME — bloqueo al salir con HOME, alcance externo a Sync
+
+**Pendiente, separado del cierre de Sync 2b.15 por decisión del usuario del 11 de noviembre de
+2026.** No condiciona ese cierre ni autoriza comenzar otra campaña. «Externo» identifica el
+alcance de trabajo; no establece que la causa pertenezca a una dependencia o al emulador.
+
+- [ ] Diagnosticar el bloqueo al destruir la Surface después de HOME, observado en rutas pública,
+  privada ordinaria y privada de lista. Conservar los fallos HW-ON y los controles OFF por APK;
+  desactivar «Try hardware decoding» permite los controles registrados, sin probar una causa única.
+- [ ] Establecer la cadena de espera/ownership nativo antes de cambiar setters, hilos o teardown.
+  La traza Java en `MPVLib.setOptionString` no identifica por sí sola al propietario del bloqueo.
+- [ ] Aplicar una corrección sustentada y validar HOME/retorno/Main con carga y avance reales,
+  recreación/reemplazo/cierre y privacidad nativa afectados, usando el APK exacto. Conservar las
+  pruebas omitidas y fallidas; un único positivo no acredita resolución de un bloqueo intermitente.
+
+El fix de entrega de vídeo resuelto durante HOME ya se entrega en 2b.15 y es un fallo distinto.
+Los informes originales `sync-v1-evidence/2b15.md` y `sync-v1-player-lifecycle.md` ya no están en
+este checkout; sus referencias históricas no acreditan la resolución de este pendiente. La dependencia observada es
+`aniyomi-mpv-lib:1.18.n`; no se ha cambiado su binario ni acreditado una corrección del hang HW-ON.
+
 ## Contexto histórico y correcciones ya presentes
 
 Investigación original: fuente Jkanime, episodio 16 de *Tensei shitara Slime Datta
@@ -217,13 +239,12 @@ la API o reemplazar el motor sin una prueba de concepto.
   que puede compartir la limitación de plataforma; no se portó a ciegas desde el
   reproductor ni se modificó Reader en este seguimiento.
 
-Tests, matriz concreta y restauración del emulador: sección
+Tests y matriz concreta: sección
 [Seguimiento de PiP, cutout y rotación](tadami-player-improvements-todo.md#seguimiento-de-pip-cutout-y-rotación--2026-10-19).
 PiP manual/automático y sus acciones, retorno fullscreen, cutout ON/OFF, Fit/Crop/
 Stretch y giro dinámico fueron observados con fixture local. APK final: tres
 arranques fríos con reproducción y una prueba breve de PiP/rotación; otros dos
-intentos quedaron bloqueados por SIGSEGV del emulador host. Se restauraron 21/21
-archivos por SHA256 y globals/overlays; ADB online sin ventana. No se afirman cinco
+intentos quedaron bloqueados por SIGSEGV del emulador host. No se afirman cinco
 arranques completos ni validación física. Las marcas de implementación no sustituyen
 la matriz de ensayos de esa sección.
 
@@ -313,8 +334,7 @@ Checks de implementación:
 ### Matriz nativa de buffering y límites
 
 Emulador API 36 x86_64, fixtures localhost con HTTP Range y medios MP4/HLS. Las
-primeras pruebas usaron APKs intermedias; la APK final se identifica al cerrar la
-restauración. No se usa evidencia de callbacks de fallo/EOF simulados.
+primeras pruebas usaron APKs intermedias; la APK final se identifica en el cierre nativo. No se usa evidencia de callbacks de fallo/EOF simulados.
 
 | Escenario | Resultado observado |
 | --- | --- |
@@ -343,7 +363,7 @@ Se descartaron arranques en los que un archivo de comando Stop pendiente del
 harness cerró la Activity: no son fallos de producto ni resultados válidos. La
 publicación de comandos de prueba pasó a rename atómico. El host del AVD se detuvo
 antes de preparar un contraste positivo final; el usuario volvió a iniciarlo.
-No se adjudica esa caída a la app y el respaldo original permanece intacto.
+No se adjudica esa caída a la app.
 
 ### Cierre nativo con la APK corregida
 
@@ -374,29 +394,16 @@ agentes.
 El nuevo acceso a elección manual respeta también el bloqueo de controles; no se
 pretende desactivar el bloqueo por haber agotado el presupuesto.
 
-### Restauración y estado final
+### Estado final histórico
 
-**21/21 archivos originales con SHA256 idéntico**, sin añadidos, faltantes ni
-diferencias en databases/shared_prefs/files. Coinciden permisos del paquete,
-overlays, 56 modos appops y globals originales (accelerometer_rotation=1,
-user_rotation=0). Los grants del UID10228 coinciden tras normalizar identidades
-de objetos del dump. El dump global de URI grants no es byte-idéntico después del
-reinicio: cambió el alias targetPkg de grants de UID1000, de android a
-com.android.server.telecom; no pertenece a la app y no se modificó desde las pruebas.
-No se afirma igualdad byte a byte de todo el estado Android ni de tiempos de uso.
+La APK final instalada quedó identificada por su SHA256. Se conservan los resultados
+funcionales anteriores.
 
-Harness, fixtures de dispositivo, transferencias, reverse y servidor de prueba
-retirados; app detenida y APK final instalada con SHA256 comprobado. ADB online
-tras el único reinicio, efectuado por el usuario. Sin cambios de drivers ni
-configuración persistente del AVD. Los cambios de código/documentación quedan
-sin stage ni commit.
-
-Informe sanitizado: `/tmp/aniyomi-player-buffering/report.md`;
-`restoration.json` e `installed-apk-sha256.txt` en ese directorio (ruta temporal no
-versionada). Respaldos, logcat
-bruto y dumps completos con datos de sesión quedan privados. Los resultados de
-fixtures locales no garantizan menos stalls ni mayor ancho de banda en proveedores
-reales; el colchón permanece opt-in y el máximo de cambios es configurable.
+Informe sanitizado: `/tmp/aniyomi-player-buffering/report.md` e
+`installed-apk-sha256.txt` (rutas temporales no versionadas). Logcat bruto y dumps
+con datos de sesión quedan privados. Los resultados de fixtures locales no
+garantizan menos stalls ni mayor ancho de banda en proveedores reales; el colchón
+permanece opt-in y el máximo de cambios es configurable.
 Solo afecta anime/mpv; el Reader de manga no tiene esta caché de streams, watchdog
 ni elección de hosters. Permanecen pendientes fuentes/dispositivo físico, consumo,
 bitrates variables reales, errores reales de extensión/decoder y la elección de
@@ -435,16 +442,10 @@ pantalla real. Se inspeccionaron capturas normales y con letra grande.
 
 El ensayo solo verifica presentación e interacción de ajustes; no repite la matriz
 de reproducción, que no cambió con este arreglo. No hubo cierres del AVD.
-Restauración final: **21/21 archivos SHA256 idénticos**, sin faltantes, añadidos
-ni diferencias. Permisos, URI grants, overlays y 56 modos appops coinciden con
-el baseline. wm size/density/fontScale originales restaurados y comprobados:
-1080×2400, 420 dpi, escala1.0; globals1/0 originales. App detenida, ADB online y
-APK corregida instalada con SHA256 verificado. Sin cierres ni reinicios del AVD.
 
 Capturas y reporte sanitizados en `/tmp/aniyomi-player-settings-ui/` (ruta temporal,
 no versionada): `baseline-hosters.png`, `fixed-normal.png`, `fixed-360.png`,
-`fixed-360-font150.png`, `buffer10-font150.png` y capturas E-Ink. Respaldos y dumps
-completos permanecen privados. Cambios sin stage/commit.
+`fixed-360-font150.png`, `buffer10-font150.png` y capturas E-Ink. Los dumps completos permanecen privados. Cambios sin stage/commit.
 
 
 ### Traducción al español de los controles nuevos

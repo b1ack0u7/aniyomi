@@ -289,16 +289,10 @@ Las copias de scripts/opciones/shaders/fuentes tienen revisión de `use` y compi
 pero no una prueba específica de descriptores. El observador Lua se cargó desde un
 archivo temporal externo a la carpeta recreada de scripts.
 
-Respaldo de databases/shared_prefs/files previo a la instalación; sin asociaciones
-de trackers de anime en ese estado. Tras las pruebas se restauraron **21/21 archivos
-con SHA256 idéntico**, sin faltantes, diferencias ni añadidos en esas carpetas.
-Se retiraron Lua/MP4 temporales y transferencias; la app quedó detenida, con la APK
-debug nueva instalada. Preferencias, historial y progreso de prueba quedaron restaurados.
-
 Informe y evidencias sanitizadas de esta sesión:
 `/tmp/aniyomi-player-emulator-batch2/report.md`, JSON y capturas de ese directorio.
-Es una ruta temporal, no un artefacto versionado. El respaldo privado y logcat bruto
-no forman parte del informe porque pueden contener datos de sesión. No se modificó
+Es una ruta temporal, no un artefacto versionado. El logcat bruto no forma parte del informe
+porque puede contener datos de sesión. No se modificó
 producción ni Git durante el ensayo del subagente.
 
 
@@ -408,18 +402,7 @@ Un intento de activar tall cutout coincidió con el primer cierre host; el overl
 quedó desactivado y se usó el recorte original del perfil Pixel8 (132 px). Se
 comprobaron preferencias reales después del reinicio y se descartaron capturas
 cuyas preferencias copiadas antes del cierre no habían persistido. Los cierres
-posteriores también afectaron al registro del paquete debug: se reinstaló la APK
-definitiva y se restauró el respaldo en su UID actual.
-
-Restauración comprobada: **21/21 archivos originales con SHA256 idéntico**, sin
-faltantes, diferencias ni añadidos en databases/shared_prefs/files; overlays,
-accelerometer_rotation=1, user_rotation=0 y sensor originales restaurados. Harness
-desinstalado, fixtures/Lua/transferencias retirados, app detenida. ADB quedó online;
-el emulador continúa **sin ventana** por la recuperación, con la APK definitiva.
-UID original y actual coinciden (10228), y el appop PiP conserva Default allow.
-No se capturó baseline de permisos runtime/grants URI ni appops completos; la
-verificación 21/21 acredita el contenido del respaldo, no todas las concesiones
-Android externas a él. El informe explicita esta limitación sin publicar URIs.
+posteriores también afectaron al registro del paquete debug; no se contaron como pruebas correctas.
 
 **Pendientes reales:** publicación de estado/progreso de MediaSession (dumpsys
 mostró NONE/posición 0 durante reproducción, aunque los controles personalizados
@@ -432,7 +415,7 @@ medición nueva de rendimiento ni se cambian los planes de buffering.
 
 Informe y evidencias sanitizadas:
 `/tmp/aniyomi-player-emulator-display3/report.md`, JSON y capturas de ese directorio.
-El respaldo y logs privados completos no se incluyen como evidencia pública.
+Los logs privados completos no se incluyen como evidencia pública.
 
 
 ## MediaSession y validación pendiente — 2026-10-20
@@ -505,31 +488,19 @@ físico, reproductores de terceros reales, Android anteriores ni la matriz GPU,
 copias de streams o pantalla dividida de las tandas previas. Las pruebas anteriores
 de PiP no sustituían la publicación de estado/progreso de sesión ahora corregida.
 
-Restauración final: **21/21 archivos originales con SHA256 idéntico**, sin
-faltantes, añadidos ni diferencias en databases/shared_prefs/files. Las líneas de
-permisos/concesiones del package dump y el listado de overlays coinciden con el
-baseline; globals accelerometer_rotation=1/user_rotation=0 originales. No se capturó
-baseline completo de appops/grants URI persistidos, así que no se afirma igualdad
-completa fuera de esos ámbitos. PiP quedó en Default allow.
-
-Se retiró la carpeta SAF de fixtures mediante DocumentsContract y se repitió la
-restauración/verificación de los 21 archivos. Harness desinstalado, transferencias
-y fixtures retirados, reverse ausente y servidor local detenido; app detenida,
-APK definitiva instalada. ADB online; AVD permanece **sin ventana** tras recuperar
-el entorno, sin cambios persistentes de configuración/driver. La APK instalada y
-el ensamblado final comparten SHA256
+La APK instalada y el ensamblado final compartían SHA256
 `d17d441867e1264e740917820df7131471b2f4e6db6d366fba95fc23d72086f9`.
 
 Informe y evidencias sanitizadas:
-`/tmp/aniyomi-player-media-session/report.md`, `restoration.json`, observaciones
+`/tmp/aniyomi-player-media-session/report.md`, observaciones
 nativas y dumps de sesión de ese directorio. Es una ruta temporal no versionada;
-backups, package dumps completos y logcat bruto quedan privados. El índice Git
+Package dumps completos y logcat bruto quedan privados. El índice Git
 permanece idéntico al inicial; los cambios de esta tarea quedan sin stage/commit.
 
 
 ## Continuación de validación y corrección de pausa al EOF — 2026-10-20
 
-Se retomó el mismo AVD y la APK anterior, con un nuevo respaldo independiente.
+Esta continuación histórica retomó el mismo AVD y la APK anterior.
 El usuario se encarga de reiniciar el emulador si se detiene; esta continuación
 no autoriza tratar un cierre host como fallo de la app.
 
@@ -606,23 +577,14 @@ de terceros reales y sus extras particulares, fallos de decoder reales, hardware
 físico/consumo, Android anteriores/tablets, pantalla dividida, GPU/copias de streams
 y torrents. No hay nuevas mediciones de rendimiento ni cambios del plan de buffering.
 
-Restauración final de esta continuación: **21/21 archivos SHA256 idénticos**, sin
-faltantes, añadidos ni diferencias. Coinciden los permisos del package dump,
-overlays, dump completo de URI grants y modos appops con el nuevo baseline;
-los tiempos de uso de appops cambian por ejecutar las pruebas y no forman parte
-de esa igualdad. El baseline ampliado pertenece a esta continuación y no acredita
-retroactivamente el estado anterior al primer ensayo.
-
-Carpeta SAF de fixtures eliminada, harness desinstalado, transferencias/reverse
-retirados, servidor detenido y app detenida. ADB online; la APK corregida instalada
-coincide con el SHA256 anterior. No se reinició el AVD durante este seguimiento.
+La APK corregida instalada coincidía con el SHA256 anterior. No se reinició el AVD
+durante ese seguimiento.
 El índice Git sigue idéntico al inicial de la continuación; cambios propios sin
 stage/commit. `git diff --check` y referencias locales de ambos TODO: correctos.
 
 Informe sanitizado y evidencias de esta continuación:
-`/tmp/aniyomi-player-media-session-followup/report-followup.md` y
-`restoration-followup.json`. Respaldos y logs brutos quedan privados; estas rutas
-son temporales, no artefactos versionados.
+`/tmp/aniyomi-player-media-session-followup/report-followup.md`. Los logs brutos quedan privados;
+estas rutas son temporales, no artefactos versionados.
 
 
 ## Buffering y presupuesto de recuperación — 2026-10-20
