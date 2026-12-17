@@ -11,6 +11,8 @@ import androidx.compose.foundation.gestures.DraggableAnchors
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.anchoredDraggable
 import androidx.compose.foundation.gestures.animateTo
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -26,8 +28,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -43,13 +47,52 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.yield
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private val sheetAnimationSpec = tween<Float>(durationMillis = 350)
+
+enum class AdaptiveSheetDismissAction {
+    NONE,
+    ANIMATE_CLOSE,
+    DISMISS_IMMEDIATELY,
+}
+
+fun resolveAdaptiveSheetDismissAction(
+    openAttemptStarted: Boolean,
+    settledValue: Int,
+    targetValue: Int,
+    isAnimationRunning: Boolean,
+): AdaptiveSheetDismissAction {
+    return when {
+        targetValue == 1 && isAnimationRunning -> AdaptiveSheetDismissAction.NONE
+        settledValue == 0 || targetValue == 0 -> AdaptiveSheetDismissAction.ANIMATE_CLOSE
+        openAttemptStarted && settledValue == 1 -> AdaptiveSheetDismissAction.DISMISS_IMMEDIATELY
+        else -> AdaptiveSheetDismissAction.NONE
+    }
+}
+
+fun shouldDismissAdaptiveSheet(
+    openAttemptFinished: Boolean,
+    settledValue: Int,
+    currentValue: Int,
+    targetValue: Int,
+    isAnimationRunning: Boolean,
+    isDragged: Boolean,
+    atDismissAnchor: Boolean = true,
+): Boolean {
+    if (!openAttemptFinished || isAnimationRunning || isDragged || !atDismissAnchor) {
+        return false
+    }
+    return settledValue == 1 && currentValue == 1 && targetValue == 1
+}
 
 @Composable
 fun AdaptiveSheet(
@@ -117,6 +160,9 @@ fun AdaptiveSheet(
         }
     } else {
         val decayAnimationSpec = rememberSplineBasedDecay<Float>()
+        val interactionSource = remember { MutableInteractionSource() }
+        val isDragged by interactionSource.collectIsDraggedAsState()
+        val currentOnDismissRequest by rememberUpdatedState(onDismissRequest)
         val anchoredDraggableState = remember {
             AnchoredDraggableState(
                 initialValue = 1,
@@ -126,9 +172,23 @@ fun AdaptiveSheet(
                 decayAnimationSpec = decayAnimationSpec,
             )
         }
-        val internalOnDismissRequest = {
-            if (anchoredDraggableState.settledValue == 0) {
-                scope.launch { anchoredDraggableState.animateTo(1) }
+        var openAttemptStarted by remember(anchoredDraggableState) { mutableStateOf(false) }
+        val internalOnDismissRequest: () -> Unit = {
+            when (
+                resolveAdaptiveSheetDismissAction(
+                    openAttemptStarted = openAttemptStarted,
+                    settledValue = anchoredDraggableState.settledValue,
+                    targetValue = anchoredDraggableState.targetValue,
+                    isAnimationRunning = anchoredDraggableState.isAnimationRunning,
+                )
+            ) {
+                AdaptiveSheetDismissAction.ANIMATE_CLOSE -> {
+                    scope.launch { anchoredDraggableState.animateTo(1) }
+                }
+                AdaptiveSheetDismissAction.DISMISS_IMMEDIATELY -> {
+                    currentOnDismissRequest()
+                }
+                AdaptiveSheetDismissAction.NONE -> Unit
             }
         }
         Box(
@@ -183,6 +243,7 @@ fun AdaptiveSheet(
                         state = anchoredDraggableState,
                         orientation = Orientation.Vertical,
                         enabled = enableSwipeDismiss,
+                        interactionSource = interactionSource,
                     )
                     .windowInsetsPadding(windowInsets),
                 shape = MaterialTheme.shapes.extraLarge,
@@ -197,12 +258,34 @@ fun AdaptiveSheet(
             )
 
             LaunchedEffect(anchoredDraggableState) {
-                scope.launch { anchoredDraggableState.animateTo(0) }
-                snapshotFlow { anchoredDraggableState.settledValue }
-                    .drop(1)
-                    .filter { it == 1 }
+                openAttemptStarted = true
+                try {
+                    anchoredDraggableState.animateTo(0)
+                } catch (e: CancellationException) {
+                    if (!isActive) throw e
+                    // Let interactionSource collectors observe an interrupting drag before checking settled state.
+                    yield()
+                }
+                snapshotFlow {
+                    val dismissOffset = anchoredDraggableState.anchors.positionOf(1)
+                    val offset = anchoredDraggableState.offset
+                    val atDismissAnchor = dismissOffset.isNaN() ||
+                        offset.isNaN() ||
+                        abs(offset - dismissOffset) < 1f
+                    shouldDismissAdaptiveSheet(
+                        openAttemptFinished = true,
+                        settledValue = anchoredDraggableState.settledValue,
+                        currentValue = anchoredDraggableState.currentValue,
+                        targetValue = anchoredDraggableState.targetValue,
+                        isAnimationRunning = anchoredDraggableState.isAnimationRunning,
+                        isDragged = isDragged,
+                        atDismissAnchor = atDismissAnchor,
+                    )
+                }
+                    .distinctUntilChanged()
+                    .filter { it }
                     .collectLatest {
-                        onDismissRequest()
+                        currentOnDismissRequest()
                     }
             }
         }
