@@ -9,9 +9,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.PrimaryScrollableTabRow
 import androidx.compose.material3.PrimaryTabRow
-import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Tab
@@ -139,13 +140,20 @@ private fun FlexibleTabRow(
     selectedTabIndex: Int,
     block: @Composable () -> Unit,
 ) {
-    return if (scrollable) {
-        ScrollableTabRow(
-            selectedTabIndex = selectedTabIndex,
-            edgePadding = 13.dp,
+    if (scrollable) {
+        Column(
             modifier = Modifier.zIndex(1f),
         ) {
-            block()
+            PrimaryScrollableTabRow(
+                selectedTabIndex = selectedTabIndex,
+                edgePadding = 13.dp,
+                // Work around upstream scrollable tab row divider stopping at total tab width (b/242879624).
+                divider = {},
+            ) {
+                block()
+            }
+
+            HorizontalDivider()
         }
     } else {
         PrimaryTabRow(
