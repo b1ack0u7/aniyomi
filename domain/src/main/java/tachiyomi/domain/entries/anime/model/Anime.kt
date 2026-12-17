@@ -172,7 +172,7 @@ data class Anime(
         }
 
     val seasonSorting: Long
-        get() = seasonFlags and SEASON_SORT_MASK
+        get() = seasonSortMode(seasonFlags)
 
     fun seasonSortDescending(): Boolean {
         return seasonFlags and SEASON_SORT_DIR_MASK == SEASON_SORT_DESC
@@ -287,6 +287,11 @@ data class Anime(
         const val SEASON_SORT_LAST_SEEN = 0x0000A000L
         const val SEASON_SORT_FETCHED = 0x0000C000L
         const val SEASON_SORT_MASK = 0x0000E000L
+
+        internal fun seasonSortMode(flags: Long): Long {
+            val mode = flags and SEASON_SORT_MASK
+            return if (mode == SEASON_SORT_MASK) SEASON_SORT_SOURCE else mode
+        }
 
         const val SEASON_GRID_DISPLAY_MODE_BIT_OFFSET = 16
         const val SEASON_GRID_DISPLAY_MODE_MASK = 0x00030000L

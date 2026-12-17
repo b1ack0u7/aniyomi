@@ -8,6 +8,7 @@ import tachiyomi.core.common.preference.getAndSet
 import tachiyomi.core.common.preference.getEnum
 import tachiyomi.domain.entries.anime.model.Anime
 import tachiyomi.domain.entries.manga.model.Manga
+import tachiyomi.domain.items.season.interactor.SeasonPresentation
 import tachiyomi.domain.library.anime.model.AnimeLibrarySort
 import tachiyomi.domain.library.manga.model.MangaLibrarySort
 import tachiyomi.domain.library.model.LibraryDisplayMode
@@ -356,26 +357,62 @@ class LibraryPreferences(
         Anime.SEASON_DISPLAY_MODE_SOURCE,
     )
 
-    fun setSeasonSettingsDefault(anime: Anime) {
-        filterSeasonByDownload().set(anime.seasonUnseenFilterRaw)
-        filterSeasonByUnseen().set(anime.seasonUnseenFilterRaw)
-        filterSeasonByStarted().set(anime.seasonStartedFilterRaw)
-        filterSeasonByCompleted().set(anime.seasonCompletedFilterRaw)
-        filterSeasonByBookmarked().set(anime.seasonBookmarkedFilterRaw)
-        filterSeasonByFillermarked().set(anime.seasonFillermarkedFilterRaw)
-        sortSeasonBySourceOrNumber().set(anime.seasonSorting)
-        sortSeasonByAscendingOrDescending().set(
-            if (anime.seasonSortDescending()) Anime.SEASON_SORT_DESC else Anime.SEASON_SORT_ASC,
-        )
-        seasonDisplayGridMode().set(SeasonDisplayMode.toLong(anime.seasonDisplayGridMode))
-        seasonDisplayGridSize().set(anime.seasonDisplayGridSize)
-        seasonDownloadOverlay().set(anime.seasonDownloadedOverlay)
-        seasonUnseenOverlay().set(anime.seasonUnseenOverlay)
-        seasonLocalOverlay().set(anime.seasonLocalOverlay)
-        seasonLangOverlay().set(anime.seasonLangOverlay)
-        seasonContinueOverlay().set(anime.seasonContinueOverlay)
-        seasonDisplayMode().set(anime.seasonDisplayMode)
+    fun seasonDefaultValues(flags: Long, includeDownloadFilter: Boolean): Map<String, Any> {
+        val anime = Anime.create().copy(seasonFlags = flags)
+        return buildMap {
+            if (includeDownloadFilter) put(filterSeasonByDownload().key(), anime.seasonDownloadedFilterRaw)
+            put(filterSeasonByUnseen().key(), anime.seasonUnseenFilterRaw)
+            put(filterSeasonByStarted().key(), anime.seasonStartedFilterRaw)
+            put(filterSeasonByCompleted().key(), anime.seasonCompletedFilterRaw)
+            put(filterSeasonByBookmarked().key(), anime.seasonBookmarkedFilterRaw)
+            put(filterSeasonByFillermarked().key(), anime.seasonFillermarkedFilterRaw)
+            put(sortSeasonBySourceOrNumber().key(), anime.seasonSorting)
+            put(sortSeasonByAscendingOrDescending().key(), flags and Anime.SEASON_SORT_DIR_MASK)
+            put(seasonDisplayGridMode().key(), SeasonDisplayMode.toLong(anime.seasonDisplayGridMode))
+            put(seasonDisplayGridSize().key(), anime.seasonDisplayGridSize)
+            put(seasonDownloadOverlay().key(), anime.seasonDownloadedOverlay)
+            put(seasonUnseenOverlay().key(), anime.seasonUnseenOverlay)
+            put(seasonLocalOverlay().key(), anime.seasonLocalOverlay)
+            put(seasonLangOverlay().key(), anime.seasonLangOverlay)
+            put(seasonContinueOverlay().key(), anime.seasonContinueOverlay)
+            put(seasonDisplayMode().key(), anime.seasonDisplayMode)
+        }
     }
+
+    fun seasonDefaultPresentation(preferences: Map<String, *> = preferenceStore.getAll()): SeasonPresentation {
+        val flags =
+            (filterSeasonByDownload().fromSnapshot(preferences) and Anime.SEASON_DOWNLOADED_MASK) or
+                (filterSeasonByUnseen().fromSnapshot(preferences) and Anime.SEASON_UNSEEN_MASK) or
+                (filterSeasonByStarted().fromSnapshot(preferences) and Anime.SEASON_STARTED_MASK) or
+                (filterSeasonByCompleted().fromSnapshot(preferences) and Anime.SEASON_COMPLETED_MASK) or
+                (filterSeasonByBookmarked().fromSnapshot(preferences) and Anime.SEASON_BOOKMARKED_MASK) or
+                (filterSeasonByFillermarked().fromSnapshot(preferences) and Anime.SEASON_FILLERMARKED_MASK) or
+                (sortSeasonBySourceOrNumber().fromSnapshot(preferences) and Anime.SEASON_SORT_MASK) or
+                (sortSeasonByAscendingOrDescending().fromSnapshot(preferences) and Anime.SEASON_SORT_DIR_MASK) or
+                (
+                    (seasonDisplayGridMode().fromSnapshot(preferences) shl Anime.SEASON_GRID_DISPLAY_MODE_BIT_OFFSET)
+                        and Anime.SEASON_GRID_DISPLAY_MODE_MASK
+                    ) or
+                (
+                    (
+                        seasonDisplayGridSize().fromSnapshot(preferences).toLong() shl
+                            Anime.SEASON_GRID_DISPLAY_SIZE_BIT_OFFSET
+                        )
+                        and Anime.SEASON_GRID_DISPLAY_SIZE_MASK
+                    ) or
+                seasonDownloadOverlay().fromSnapshot(preferences).seasonBit(Anime.SEASON_OVERLAY_DOWNLOADED_MASK) or
+                seasonUnseenOverlay().fromSnapshot(preferences).seasonBit(Anime.SEASON_OVERLAY_UNSEEN_MASK) or
+                seasonLocalOverlay().fromSnapshot(preferences).seasonBit(Anime.SEASON_OVERLAY_LOCAL_MASK) or
+                seasonLangOverlay().fromSnapshot(preferences).seasonBit(Anime.SEASON_OVERLAY_LANG_MASK) or
+                seasonContinueOverlay().fromSnapshot(preferences).seasonBit(Anime.SEASON_OVERLAY_CONT_MASK) or
+                (seasonDisplayMode().fromSnapshot(preferences) and Anime.SEASON_DISPLAY_MODE_MASK)
+        return SeasonPresentation.fromDisplayed(flags, downloadedOnly = false)
+    }
+
+    private inline fun <reified T> Preference<T>.fromSnapshot(values: Map<String, *>): T =
+        values[key()] as? T ?: defaultValue()
+
+    private fun Boolean.seasonBit(mask: Long): Long = if (this) mask else 0L
 
     // Season behavior
 
