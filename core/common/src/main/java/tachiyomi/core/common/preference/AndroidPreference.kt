@@ -2,7 +2,6 @@ package tachiyomi.core.common.preference
 
 import android.content.SharedPreferences
 import android.content.SharedPreferences.Editor
-import androidx.core.content.edit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
@@ -19,7 +18,11 @@ sealed class AndroidPreference<T>(
     private val keyFlow: Flow<String?>,
     private val key: String,
     private val defaultValue: T,
+    private val protectCategoryReferences: Boolean = true,
 ) : Preference<T> {
+
+    private val categoryWitness = if (protectCategoryReferences) CategoryPreferenceWitness.capture(key) else null
+    private val categoryContext = if (categoryWitness == null) null else CategoryPreferenceWitness.captureContext(key)
 
     abstract fun read(preferences: SharedPreferences, key: String, defaultValue: T): T
 
@@ -33,23 +36,78 @@ sealed class AndroidPreference<T>(
         return try {
             read(preferences, key, defaultValue)
         } catch (e: ClassCastException) {
-            logcat { "Invalid value for $key; deleting" }
-            delete()
+            logcat { "Invalid value for $key" }
+            if (protectCategoryReferences && CategoryPreferenceWitness.capture(key) != null) {
+                CategoryPreferenceWitness.onWrite?.invoke(key)
+            } else {
+                delete()
+            }
             defaultValue
         }
     }
 
-    override fun set(value: T) {
-        preferences.edit(action = write(key, value))
+    override fun set(value: T) = synchronized(CategoryPreferenceWitness.lock) {
+        val proof = if (protectCategoryReferences) {
+            CategoryPreferenceWitness.encode(key, value, categoryWitness, categoryContext)
+        } else {
+            null
+        }
+        PreferenceComparison.writing(preferences, key)
+        if (proof == null) {
+            val editor = preferences.edit()
+            write(key, value).invoke(editor)
+            if (PreferenceRestoreProtection.writing(preferences, key, editor)) {
+                check(editor.commit()) { "Settings changed during restoration could not be saved" }
+            } else {
+                editor.apply()
+            }
+        } else {
+            val editor = preferences.edit()
+            write(key, value).invoke(editor)
+            editor.putString(CategoryPreferenceWitness.PREFIX + key, proof)
+            PreferenceRestoreProtection.writing(preferences, key, editor)
+            CategoryPreferenceWitness.commitResult(key, false)
+            val committed = try {
+                editor.commit()
+            } catch (error: Exception) {
+                CategoryPreferenceWitness.commitResult(key, false)
+                throw error
+            }
+            CategoryPreferenceWitness.commitResult(key, committed)
+            check(committed) { "Category settings could not be saved" }
+        }
     }
 
     override fun isSet(): Boolean {
         return preferences.contains(key)
     }
 
-    override fun delete() {
-        preferences.edit {
-            remove(key)
+    override fun delete() = synchronized(CategoryPreferenceWitness.lock) {
+        val proof = if (protectCategoryReferences) {
+            CategoryPreferenceWitness.encode(key, defaultValue, categoryWitness, categoryContext)
+        } else {
+            null
+        }
+        PreferenceComparison.writing(preferences, key)
+        if (proof == null) {
+            val editor = preferences.edit().remove(key)
+            if (PreferenceRestoreProtection.writing(preferences, key, editor)) {
+                check(editor.commit()) { "Settings changed during restoration could not be saved" }
+            } else {
+                editor.apply()
+            }
+        } else {
+            CategoryPreferenceWitness.commitResult(key, false)
+            val committed = try {
+                val editor = preferences.edit().remove(key).putString(CategoryPreferenceWitness.PREFIX + key, proof)
+                PreferenceRestoreProtection.writing(preferences, key, editor)
+                editor.commit()
+            } catch (error: Exception) {
+                CategoryPreferenceWitness.commitResult(key, false)
+                throw error
+            }
+            CategoryPreferenceWitness.commitResult(key, committed)
+            check(committed) { "Category settings could not be saved" }
         }
     }
 
@@ -74,7 +132,8 @@ sealed class AndroidPreference<T>(
         keyFlow: Flow<String?>,
         key: String,
         defaultValue: String,
-    ) : AndroidPreference<String>(preferences, keyFlow, key, defaultValue) {
+        protectCategoryReferences: Boolean = true,
+    ) : AndroidPreference<String>(preferences, keyFlow, key, defaultValue, protectCategoryReferences) {
         override fun read(
             preferences: SharedPreferences,
             key: String,
@@ -93,7 +152,8 @@ sealed class AndroidPreference<T>(
         keyFlow: Flow<String?>,
         key: String,
         defaultValue: Long,
-    ) : AndroidPreference<Long>(preferences, keyFlow, key, defaultValue) {
+        protectCategoryReferences: Boolean = true,
+    ) : AndroidPreference<Long>(preferences, keyFlow, key, defaultValue, protectCategoryReferences) {
         override fun read(preferences: SharedPreferences, key: String, defaultValue: Long): Long {
             return preferences.getLong(key, defaultValue)
         }
@@ -108,7 +168,8 @@ sealed class AndroidPreference<T>(
         keyFlow: Flow<String?>,
         key: String,
         defaultValue: Int,
-    ) : AndroidPreference<Int>(preferences, keyFlow, key, defaultValue) {
+        protectCategoryReferences: Boolean = true,
+    ) : AndroidPreference<Int>(preferences, keyFlow, key, defaultValue, protectCategoryReferences) {
         override fun read(preferences: SharedPreferences, key: String, defaultValue: Int): Int {
             return preferences.getInt(key, defaultValue)
         }
@@ -123,7 +184,8 @@ sealed class AndroidPreference<T>(
         keyFlow: Flow<String?>,
         key: String,
         defaultValue: Float,
-    ) : AndroidPreference<Float>(preferences, keyFlow, key, defaultValue) {
+        protectCategoryReferences: Boolean = true,
+    ) : AndroidPreference<Float>(preferences, keyFlow, key, defaultValue, protectCategoryReferences) {
         override fun read(preferences: SharedPreferences, key: String, defaultValue: Float): Float {
             return preferences.getFloat(key, defaultValue)
         }
@@ -138,7 +200,8 @@ sealed class AndroidPreference<T>(
         keyFlow: Flow<String?>,
         key: String,
         defaultValue: Boolean,
-    ) : AndroidPreference<Boolean>(preferences, keyFlow, key, defaultValue) {
+        protectCategoryReferences: Boolean = true,
+    ) : AndroidPreference<Boolean>(preferences, keyFlow, key, defaultValue, protectCategoryReferences) {
         override fun read(
             preferences: SharedPreferences,
             key: String,
@@ -157,7 +220,8 @@ sealed class AndroidPreference<T>(
         keyFlow: Flow<String?>,
         key: String,
         defaultValue: Set<String>,
-    ) : AndroidPreference<Set<String>>(preferences, keyFlow, key, defaultValue) {
+        protectCategoryReferences: Boolean = true,
+    ) : AndroidPreference<Set<String>>(preferences, keyFlow, key, defaultValue, protectCategoryReferences) {
         override fun read(
             preferences: SharedPreferences,
             key: String,
@@ -178,7 +242,8 @@ sealed class AndroidPreference<T>(
         defaultValue: T,
         val serializer: (T) -> String,
         val deserializer: (String) -> T,
-    ) : AndroidPreference<T>(preferences, keyFlow, key, defaultValue) {
+        protectCategoryReferences: Boolean = true,
+    ) : AndroidPreference<T>(preferences, keyFlow, key, defaultValue, protectCategoryReferences) {
         override fun read(preferences: SharedPreferences, key: String, defaultValue: T): T {
             return try {
                 preferences.getString(key, null)?.let(deserializer) ?: defaultValue

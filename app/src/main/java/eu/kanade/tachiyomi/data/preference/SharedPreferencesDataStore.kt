@@ -3,6 +3,7 @@ package eu.kanade.tachiyomi.data.preference
 import android.content.SharedPreferences
 import androidx.core.content.edit
 import androidx.preference.PreferenceDataStore
+import tachiyomi.core.common.preference.CategoryPreferenceWitness
 
 class SharedPreferencesDataStore(private val prefs: SharedPreferences) : PreferenceDataStore() {
 
@@ -11,7 +12,7 @@ class SharedPreferencesDataStore(private val prefs: SharedPreferences) : Prefere
     }
 
     override fun putBoolean(key: String?, value: Boolean) {
-        prefs.edit {
+        edit {
             putBoolean(key, value)
         }
     }
@@ -21,7 +22,7 @@ class SharedPreferencesDataStore(private val prefs: SharedPreferences) : Prefere
     }
 
     override fun putInt(key: String?, value: Int) {
-        prefs.edit {
+        edit {
             putInt(key, value)
         }
     }
@@ -31,7 +32,7 @@ class SharedPreferencesDataStore(private val prefs: SharedPreferences) : Prefere
     }
 
     override fun putLong(key: String?, value: Long) {
-        prefs.edit {
+        edit {
             putLong(key, value)
         }
     }
@@ -41,7 +42,7 @@ class SharedPreferencesDataStore(private val prefs: SharedPreferences) : Prefere
     }
 
     override fun putFloat(key: String?, value: Float) {
-        prefs.edit {
+        edit {
             putFloat(key, value)
         }
     }
@@ -51,7 +52,7 @@ class SharedPreferencesDataStore(private val prefs: SharedPreferences) : Prefere
     }
 
     override fun putString(key: String?, value: String?) {
-        prefs.edit {
+        edit {
             putString(key, value)
         }
     }
@@ -61,8 +62,13 @@ class SharedPreferencesDataStore(private val prefs: SharedPreferences) : Prefere
     }
 
     override fun putStringSet(key: String?, values: MutableSet<String>?) {
-        prefs.edit {
+        edit {
             putStringSet(key, values)
+        }
+    }
+    private inline fun edit(write: SharedPreferences.Editor.() -> Unit) {
+        synchronized(CategoryPreferenceWitness.lock) {
+            prefs.edit(action = write)
         }
     }
 }
