@@ -17,6 +17,7 @@ import eu.kanade.tachiyomi.ui.browse.manga.source.browse.BrowseMangaSourceScreen
 import eu.kanade.tachiyomi.ui.entries.manga.MangaScreen
 import eu.kanade.tachiyomi.ui.webview.WebViewScreen
 import tachiyomi.presentation.core.screens.LoadingScreen
+import java.util.concurrent.atomic.AtomicBoolean
 
 class GlobalMangaSearchScreen(
     val searchQuery: String = "",
@@ -31,6 +32,19 @@ class GlobalMangaSearchScreen(
         }
 
         val navigator = LocalNavigator.currentOrThrow
+        val navigating = remember { AtomicBoolean(false) }
+        fun pushGuarded(destination: Screen) {
+            val host = navigator.lastItem
+            if (host == this@GlobalMangaSearchScreen && navigating.compareAndSet(false, true)) {
+                try {
+                    if (navigator.lastItem == host) {
+                        navigator.push(destination)
+                    }
+                } finally {
+                    navigating.set(false)
+                }
+            }
+        }
 
         val screenModel = rememberScreenModel {
             GlobalMangaSearchScreenModel(
@@ -81,20 +95,29 @@ class GlobalMangaSearchScreen(
                 onChangeSearchFilter = screenModel::setSourceFilter,
                 onToggleResults = screenModel::toggleFilterResults,
                 onClickSource = {
-                    navigator.push(BrowseMangaSourceScreen(it.id, screenModel.getSourceQuery(it)))
+                    pushGuarded(BrowseMangaSourceScreen(it.id, screenModel.getSourceQuery(it)))
                 },
-                onClickItem = { navigator.push(MangaScreen(it.id, true)) },
-                onLongClickItem = { navigator.push(MangaScreen(it.id, true)) },
+                onClickItem = { pushGuarded(MangaScreen(it.id, true)) },
+                onLongClickItem = { pushGuarded(MangaScreen(it.id, true)) },
                 onRetryClick = screenModel::retrySource,
                 onClickWebView = { source ->
-                    screenModel.scheduleWebViewRetry(source.id)
-                    navigator.push(
-                        WebViewScreen(
-                            url = source.getHomeUrl(),
-                            initialTitle = source.name,
-                            sourceId = source.id,
-                        ),
-                    )
+                    val host = navigator.lastItem
+                    if (host == this@GlobalMangaSearchScreen && navigating.compareAndSet(false, true)) {
+                        try {
+                            if (navigator.lastItem == host) {
+                                screenModel.scheduleWebViewRetry(source.id)
+                                navigator.push(
+                                    WebViewScreen(
+                                        url = source.getHomeUrl(),
+                                        initialTitle = source.name,
+                                        sourceId = source.id,
+                                    ),
+                                )
+                            }
+                        } finally {
+                            navigating.set(false)
+                        }
+                    }
                 },
             )
         }

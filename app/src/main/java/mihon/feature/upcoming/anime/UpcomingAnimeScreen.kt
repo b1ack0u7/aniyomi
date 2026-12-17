@@ -3,17 +3,20 @@ package mihon.feature.upcoming.anime
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import cafe.adriel.voyager.core.model.rememberScreenModel
 import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.currentOrThrow
 import eu.kanade.presentation.util.Screen
 import eu.kanade.tachiyomi.ui.entries.anime.AnimeScreen
+import java.util.concurrent.atomic.AtomicBoolean
 
 class UpcomingAnimeScreen : Screen() {
 
     @Composable
     override fun Content() {
         val navigator = LocalNavigator.currentOrThrow
+        val navigating = remember { AtomicBoolean(false) }
 
         val screenModel = rememberScreenModel { UpcomingAnimeScreenModel() }
         val state by screenModel.state.collectAsState()
@@ -21,7 +24,18 @@ class UpcomingAnimeScreen : Screen() {
         UpcomingAnimeScreenContent(
             state = state,
             setSelectedYearMonth = screenModel::setSelectedYearMonth,
-            onClickUpcoming = { navigator.push(AnimeScreen(it.id)) },
+            onClickUpcoming = {
+                val host = navigator.lastItem
+                if (host == this@UpcomingAnimeScreen && navigating.compareAndSet(false, true)) {
+                    try {
+                        if (navigator.lastItem == host) {
+                            navigator.push(AnimeScreen(it.id))
+                        }
+                    } finally {
+                        navigating.set(false)
+                    }
+                }
+            },
         )
     }
 }

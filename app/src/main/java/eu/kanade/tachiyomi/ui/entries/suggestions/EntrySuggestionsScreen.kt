@@ -69,6 +69,7 @@ import tachiyomi.presentation.core.screens.EmptyScreen
 import tachiyomi.presentation.core.screens.LoadingScreen
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
+import java.util.concurrent.atomic.AtomicBoolean
 
 // Takes the entry id rather than a pre-built result list so the screen survives process death
 // and can re-run the pipeline on its own.
@@ -81,6 +82,7 @@ class EntrySuggestionsScreen(
     override fun Content() {
         val navigator = LocalNavigator.currentOrThrow
         val scope = rememberCoroutineScope()
+        val navigatingSuggestion = remember { AtomicBoolean(false) }
         val screenModel = rememberScreenModel { EntrySuggestionsScreenModel(entryId, mediaType) }
         val state by screenModel.state.collectAsStateWithLifecycle()
 
@@ -100,8 +102,20 @@ class EntrySuggestionsScreen(
                     contentPadding = contentPadding,
                     onLoadMore = screenModel::loadMore,
                     onItemClick = { item ->
-                        scope.launch {
-                            navigator.push(item.toDirectEntryScreenOrNull() ?: item.toGlobalSearchScreen())
+                        if (
+                            navigator.lastItem == this@EntrySuggestionsScreen &&
+                            navigatingSuggestion.compareAndSet(false, true)
+                        ) {
+                            scope.launch {
+                                try {
+                                    val destination = item.toDirectEntryScreenOrNull() ?: item.toGlobalSearchScreen()
+                                    if (navigator.lastItem == this@EntrySuggestionsScreen) {
+                                        navigator.push(destination)
+                                    }
+                                } finally {
+                                    navigatingSuggestion.set(false)
+                                }
+                            }
                         }
                     },
                 )
