@@ -29,6 +29,15 @@ class WebtoonConfig(
     var imageCropBorders = false
         private set
 
+    private var cropBordersOverride: Boolean? = null
+
+    fun setCropBorders(enabled: Boolean) {
+        cropBordersOverride = enabled
+        if (imageCropBorders == enabled) return
+        imageCropBorders = enabled
+        imagePropertyChangedListener?.invoke()
+    }
+
     var zoomOutDisabled = false
         private set
 
@@ -46,7 +55,7 @@ class WebtoonConfig(
 
     init {
         readerPreferences.cropBordersWebtoon()
-            .register({ imageCropBorders = it }, { imagePropertyChangedListener?.invoke() })
+            .register({ imageCropBorders = cropBordersOverride ?: it }, { imagePropertyChangedListener?.invoke() })
 
         readerPreferences.webtoonSidePadding()
             .register({ sidePadding = it }, { imagePropertyChangedListener?.invoke() })

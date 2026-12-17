@@ -2,8 +2,12 @@ package eu.kanade.tachiyomi.ui.deeplink.anime
 
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import cafe.adriel.voyager.core.model.rememberScreenModel
@@ -32,6 +36,38 @@ class DeepLinkAnimeScreen(
             DeepLinkAnimeScreenModel(query = query)
         }
         val state by screenModel.state.collectAsState()
+        var handled by remember { mutableStateOf(false) }
+
+        LaunchedEffect(state) {
+            if (handled || navigator.lastItem != this@DeepLinkAnimeScreen) return@LaunchedEffect
+            when (val currentState = state) {
+                is DeepLinkAnimeScreenModel.State.Loading -> Unit
+                is DeepLinkAnimeScreenModel.State.NoResults -> {
+                    handled = true
+                    navigator.replace(GlobalAnimeSearchScreen(query))
+                }
+                is DeepLinkAnimeScreenModel.State.Result -> {
+                    handled = true
+                    if (currentState.episodeId == null) {
+                        navigator.replace(
+                            AnimeScreen(
+                                currentState.anime.id,
+                                true,
+                            ),
+                        )
+                    } else {
+                        navigator.pop()
+                        PlayerActivity.newIntent(
+                            context,
+                            currentState.anime.id,
+                            currentState.episodeId,
+                            sourceId = currentState.anime.source,
+                        ).also(context::startActivity)
+                    }
+                }
+            }
+        }
+
         Scaffold(
             topBar = { scrollBehavior ->
                 AppBar(
@@ -41,31 +77,8 @@ class DeepLinkAnimeScreen(
                 )
             },
         ) { contentPadding ->
-            when (state) {
-                is DeepLinkAnimeScreenModel.State.Loading -> {
-                    LoadingScreen(Modifier.padding(contentPadding))
-                }
-                is DeepLinkAnimeScreenModel.State.NoResults -> {
-                    navigator.replace(GlobalAnimeSearchScreen(query))
-                }
-                is DeepLinkAnimeScreenModel.State.Result -> {
-                    val resultState = state as DeepLinkAnimeScreenModel.State.Result
-                    if (resultState.episodeId == null) {
-                        navigator.replace(
-                            AnimeScreen(
-                                resultState.anime.id,
-                                true,
-                            ),
-                        )
-                    } else {
-                        navigator.pop()
-                        PlayerActivity.newIntent(
-                            context,
-                            resultState.anime.id,
-                            resultState.episodeId,
-                        ).also(context::startActivity)
-                    }
-                }
+            if (state is DeepLinkAnimeScreenModel.State.Loading) {
+                LoadingScreen(Modifier.padding(contentPadding))
             }
         }
     }

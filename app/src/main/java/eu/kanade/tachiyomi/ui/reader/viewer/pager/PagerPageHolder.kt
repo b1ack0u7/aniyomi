@@ -175,7 +175,7 @@ class PagerPageHolder(
                 removeErrorLayout()
             }
         } catch (e: Throwable) {
-            logcat(LogPriority.ERROR, e)
+            if (!viewer.activity.viewModel.incognitoMode) logcat(LogPriority.ERROR, e)
             withUIContext {
                 setError()
             }
@@ -283,7 +283,11 @@ class PagerPageHolder(
             if (imageUrl.startsWith("http", true)) {
                 errorLayout?.actionOpenInWebView?.viewer = viewer
                 errorLayout?.actionOpenInWebView?.setOnClickListener {
-                    val intent = WebViewActivity.newIntent(context, imageUrl)
+                    val intent = WebViewActivity.newIntent(
+                        context = context,
+                        url = imageUrl,
+                        sourceId = viewer.activity.viewModel.manga?.source,
+                    )
                     context.startActivity(intent)
                 }
             }

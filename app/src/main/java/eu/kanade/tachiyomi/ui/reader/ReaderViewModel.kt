@@ -7,12 +7,26 @@ import androidx.compose.runtime.Immutable
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import aniyomi.domain.sync.causal.ContentConflictException
+import aniyomi.domain.sync.causal.ContentPrivacyBoundary
+import aniyomi.domain.sync.causal.ContentSession
+import aniyomi.domain.sync.causal.ContentSessions
+import aniyomi.domain.sync.causal.Field
+import aniyomi.domain.sync.causal.Position
+import aniyomi.domain.sync.causal.Stack
 import eu.kanade.domain.base.BasePreferences
 import eu.kanade.domain.entries.manga.interactor.SetMangaViewerFlags
 import eu.kanade.domain.entries.manga.model.readerOrientation
 import eu.kanade.domain.entries.manga.model.readingMode
+import eu.kanade.domain.entries.manga.model.toSManga
 import eu.kanade.domain.items.chapter.model.toDbChapter
+import eu.kanade.domain.items.currentCompletedChapter
 import eu.kanade.domain.source.manga.interactor.GetMangaIncognitoState
+import eu.kanade.domain.sync.ContentContinuation
+import eu.kanade.domain.sync.LocalContentWriteQueue
+import eu.kanade.domain.sync.PrivateProgressLaunches
+import eu.kanade.domain.sync.PrivateProgressSession
+import eu.kanade.domain.sync.projectChapter
 import eu.kanade.domain.track.manga.interactor.TrackChapter
 import eu.kanade.domain.track.service.TrackPreferences
 import eu.kanade.tachiyomi.data.database.models.manga.isRecognizedNumber
@@ -29,9 +43,11 @@ import eu.kanade.tachiyomi.network.SourceRequestCoordinator
 import eu.kanade.tachiyomi.network.SourceRequestPausedException
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.online.HttpSource
+import eu.kanade.tachiyomi.ui.base.delegate.SessionOverlayPreferenceStore
 import eu.kanade.tachiyomi.ui.reader.loader.ChapterLoader
 import eu.kanade.tachiyomi.ui.reader.loader.DownloadPageLoader
 import eu.kanade.tachiyomi.ui.reader.loader.HttpPageLoader
+import eu.kanade.tachiyomi.ui.reader.loader.SourcePageLoadCoordinator
 import eu.kanade.tachiyomi.ui.reader.model.InsertPage
 import eu.kanade.tachiyomi.ui.reader.model.ReaderChapter
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
@@ -49,6 +65,8 @@ import eu.kanade.tachiyomi.util.storage.DiskUtil
 import eu.kanade.tachiyomi.util.storage.cacheImageDir
 import eu.kanade.tachiyomi.util.system.activeNetworkState
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -65,6 +83,8 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import logcat.LogPriority
 import tachiyomi.core.common.preference.toggle
 import tachiyomi.core.common.util.lang.launchIO
@@ -81,6 +101,7 @@ import tachiyomi.domain.history.manga.model.MangaHistoryUpdate
 import tachiyomi.domain.items.chapter.interactor.GetChaptersByMangaId
 import tachiyomi.domain.items.chapter.interactor.UpdateChapter
 import tachiyomi.domain.items.chapter.model.ChapterUpdate
+import tachiyomi.domain.items.chapter.repository.ChapterRepository
 import tachiyomi.domain.items.chapter.service.getChapterSort
 import tachiyomi.domain.library.service.LibraryPreferences
 import tachiyomi.domain.source.manga.service.MangaSourceManager
@@ -89,6 +110,7 @@ import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 import java.time.Instant
 import java.util.Date
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Presenter used by the activity to perform background operations.
@@ -135,9 +157,115 @@ class ReaderViewModel @JvmOverloads constructor(
     /**
      * The chapter id of the currently loaded chapter. Used to restore from process kill.
      */
+    private val sessionState = ReaderSessionState(savedState)
+    private var privateSessionOrigin: Boolean? = sessionState.privateOrigin
+    private val contentWrites = LocalContentWriteQueue()
+    private val contentSessionStore = ReaderContentSessionStore(
+        writes = contentWrites,
+        openSession = { id, resumeToken ->
+            ContentSessions.open(
+                Stack.MANGA,
+                manga!!.id,
+                id,
+                incognitoMode,
+                resumeToken = resumeToken,
+            )
+        },
+        readResumeToken = sessionState::resumeToken,
+        writeResumeToken = sessionState::saveResumeToken,
+        clearResumeToken = sessionState::clearResumeToken,
+    )
+
+    private data class ProgressWriteKey(val chapterId: Long)
+
+    private fun launchContentWrite(
+        chapterId: Long? = null,
+        coalesceKey: Any? = null,
+        block: suspend CoroutineScope.() -> Unit,
+    ): Job = if (chapterId != null) {
+        contentSessionStore.launchWrite(chapterId = chapterId, coalesceKey = coalesceKey, block = block)
+    } else {
+        contentWrites.launch(coalesceKey = coalesceKey, block = block)
+    }
+
+    private val progressMutex = Mutex()
+
+    @Volatile
+    private var privateProgressRequest: PrivateProgressLaunches.Request? = null
+    private data class PrivateCheckpointCapture(
+        val request: PrivateProgressLaunches.Request,
+        val checkpoint: PrivateProgressSession.Checkpoint?,
+        val duplicates: Map<Long, PrivateProgressSession.Checkpoint>,
+    ) {
+        val session: PrivateProgressSession get() = request.session
+    }
+
+    private val privateCycles = ConcurrentHashMap<Long, PrivateProgressSession.Cycle>()
+    private val privateProgressExpiredState = MutableStateFlow(false)
+    val privateProgressExpired = privateProgressExpiredState.asStateFlow()
+
+    fun attachPrivateProgress(request: PrivateProgressLaunches.Request) {
+        check(privateProgressRequest == null && needsInit())
+        check(request.session.stack == Stack.MANGA && request.isCurrent)
+        privateProgressRequest = request
+        privateSessionOrigin = true
+        sessionState.privateLaunch()
+        viewModelScope.launchIO {
+            kotlinx.coroutines.flow.merge(
+                request.session.updates,
+                ContentSessions.providerChanges,
+                getIncognitoState.subscribe(request.session.sourceId),
+            ).collect {
+                if (!ContentPrivacyBoundary.isChanging && !privateProgressIsCurrent()) {
+                    privateProgressExpiredState.value = true
+                }
+            }
+        }
+    }
+
+    fun privateProgressIsCurrent(): Boolean {
+        val request = privateProgressRequest ?: return true
+        if (request.isExpired) return false
+        if (!request.session.isCurrent) return false
+        val active = state.value.viewerChapters?.currChapter?.chapter?.id ?: request.itemId
+        val cycle = privateCycles[active] ?: return request.isCurrent
+        return request.session.isCurrent(cycle)
+    }
+
+    private suspend fun validatePrivateChapter(
+        chapter: eu.kanade.tachiyomi.data.database.models.manga.Chapter,
+    ): Boolean {
+        val request = privateProgressRequest ?: return true
+        val row = chapter.toDomainChapter()
+        val valid = row != null &&
+            request.validateSelected(
+                PrivateProgressSession.Item(row.id, row.mangaId, row.url),
+            )
+        if (!valid) privateProgressExpiredState.value = true
+        return valid
+    }
+
+    private fun projectPrivateChapter(chapter: tachiyomi.domain.items.chapter.model.Chapter):
+        tachiyomi.domain.items.chapter.model.Chapter {
+        val request = privateProgressRequest ?: return chapter
+        check(request.session.isCurrent) { "Private progress context expired" }
+        val projected = request.session.projectChapter(chapter)
+        privateCycles.getOrPut(chapter.id) {
+            request.session.cycle(PrivateProgressSession.Item(chapter.id, chapter.mangaId, chapter.url))
+        }
+        return projected
+    }
+
+    private val progressIntent = ReaderProgressIntent(
+        savedState.get<Long>("chapter_id")?.let { chapter ->
+            savedState.get<Int>("page_index")?.let { chapter to it }
+        },
+    )
+    private val progressCheckpointer = ReaderProgressCheckpointer()
+
     private var chapterId = savedState.get<Long>("chapter_id") ?: -1L
         set(value) {
-            savedState["chapter_id"] = value
+            sessionState.saveChapter(value)
             field = value
         }
 
@@ -146,7 +274,7 @@ class ReaderViewModel @JvmOverloads constructor(
      */
     private var chapterPageIndex = savedState.get<Int>("page_index") ?: -1
         set(value) {
-            savedState["page_index"] = value
+            sessionState.savePage(value)
             field = value
         }
 
@@ -169,6 +297,7 @@ class ReaderViewModel @JvmOverloads constructor(
     private val chapterList by lazy {
         val manga = manga!!
         val chapters = runBlocking { getChaptersByMangaId.await(manga.id, applyScanlatorFilter = true) }
+            .map(::projectPrivateChapter)
 
         val selectedChapter = chapters.find { it.id == chapterId }
             ?: error("Requested chapter of id $chapterId not found in chapter list")
@@ -237,7 +366,33 @@ class ReaderViewModel @JvmOverloads constructor(
             .map(::ReaderChapter)
     }
 
-    private val incognitoMode: Boolean by lazy { getIncognitoState.await(manga?.source) }
+    val incognitoMode: Boolean
+        get() = privateSessionOrigin ?: getIncognitoState.await(manga?.source)
+
+    @Volatile
+    private var incognitoReaderPreferences: ReaderPreferences? = null
+
+    fun activeReaderPreferences(forceIncognito: Boolean = false): ReaderPreferences {
+        if (!forceIncognito && !incognitoMode) return readerPreferences
+        return incognitoReaderPreferences ?: synchronized(this) {
+            incognitoReaderPreferences ?: ReaderPreferences(
+                SessionOverlayPreferenceStore(Injekt.get()),
+            ).also { incognitoReaderPreferences = it }
+        }
+    }
+
+    private suspend fun contentSession(chapterId: Long): ContentSession = contentSessionStore.getOrOpen(chapterId)
+
+    private suspend fun openContentSession(chapterId: Long): ContentSession =
+        contentSessionStore.openSerialized(chapterId)
+
+    private fun saveContentSession(chapterId: Long, session: ContentSession) {
+        contentSessionStore.save(chapterId, session)
+    }
+
+    fun onPageSeek(index: Int) {
+        getCurrentChapter()?.chapter?.id?.let { progressIntent.seek(it, index) }
+    }
     private val downloadAheadAmount = downloadPreferences.autoDownloadWhileReading().get()
 
     init {
@@ -249,6 +404,7 @@ class ReaderViewModel @JvmOverloads constructor(
                 if (chapterPageIndex >= 0) {
                     // Restore from SavedState
                     currentChapter.requestedPage = chapterPageIndex
+                    currentChapter.chapter.last_page_read = chapterPageIndex
                 } else if (!currentChapter.chapter.read) {
                     currentChapter.requestedPage = currentChapter.chapter.last_page_read
                 }
@@ -275,20 +431,28 @@ class ReaderViewModel @JvmOverloads constructor(
                     sourceRestriction,
                     state.map { it.dialog == null }.distinctUntilChanged(),
                 ) {
-                    showSourcePausedDialog(page, onlyWhenNoDialog = true)
+                    showSourcePausedDialog(SourcePauseTarget.Page(page), onlyWhenNoDialog = true)
                 }
             }
         }
     }
 
     override fun onCleared() {
+        flushPendingProgress(close = true)
+        if (incognitoMode) contentSessionStore.closePrivateImmediately()
+        contentWrites.close {
+            contentSessionStore.closeAll()
+        }
+        privateProgressRequest = null
+        privateCycles.clear()
         val currentChapters = state.value.viewerChapters
         if (currentChapters != null) {
             currentChapters.unref()
-            chapterToDownload?.let {
+            chapterToDownload?.takeUnless { incognitoMode }?.let {
                 downloadManager.addDownloadsToStartOfQueue(listOf(it))
             }
         }
+        loader?.clearPrivateCache()
     }
 
     /**
@@ -296,7 +460,8 @@ class ReaderViewModel @JvmOverloads constructor(
      * trigger deletion of the downloaded chapters.
      */
     fun onActivityFinish() {
-        deletePendingChapters()
+        flushPendingProgress()
+        if (!incognitoMode) deletePendingChapters()
     }
 
     /**
@@ -310,19 +475,70 @@ class ReaderViewModel @JvmOverloads constructor(
      * Initializes this presenter with the given [mangaId] and [initialChapterId]. This method will
      * fetch the manga from the database and initialize the initial chapter.
      */
-    suspend fun init(mangaId: Long, initialChapterId: Long): Result<Boolean> {
+    suspend fun init(
+        mangaId: Long,
+        initialChapterId: Long,
+        continuation: String? = null,
+    ): Result<Boolean> {
         if (!needsInit()) return Result.success(true)
         return withIOContext {
             try {
                 val manga = getManga.await(mangaId)
                 if (manga != null) {
                     sourceManager.isInitialized.first { it }
+                    privateProgressRequest?.let { request ->
+                        check(
+                            request.isCurrent &&
+                                request.titleId == mangaId &&
+                                request.session.observeTitle(manga.id, manga.source, manga.url),
+                        )
+                        check(getIncognitoState.await(manga.source))
+                    }
+                    privateSessionOrigin = sessionState.rememberOrigin(getIncognitoState.await(manga.source))
+                    if (incognitoMode) {
+                        chapterPageIndex = -1
+                        progressIntent.discardRestoredPage()
+                    }
                     mutableState.update { it.copy(manga = manga) }
                     if (chapterId == -1L) chapterId = initialChapterId
+                    if (continuation != null) {
+                        check(!incognitoMode)
+                        val continuationSession = openContentSession(chapterId)
+                        val position = if (savedState.get<String>(ContentContinuation.READER_APPLIED) == continuation) {
+                            ContentContinuation.restore(
+                                continuation,
+                                Stack.MANGA,
+                                mangaId,
+                                chapterId,
+                                continuationSession,
+                            ) { !incognitoMode }
+                        } else {
+                            ContentContinuation.validate(
+                                continuation,
+                                Stack.MANGA,
+                                mangaId,
+                                chapterId,
+                                false,
+                                continuationSession,
+                            ) { !incognitoMode }
+                        } as Position.Pages
+                        chapterPageIndex = position.pageIndex.toInt()
+                        sessionState.savePage(chapterPageIndex)
+                        savedState[ContentContinuation.READER_APPLIED] = continuation
+                    }
 
                     val context = Injekt.get<Application>()
                     val source = sourceManager.getOrStub(manga.source)
-                    loader = ChapterLoader(context, downloadManager, downloadProvider, manga, source, ::canLoadAhead)
+                    loader = ChapterLoader(
+                        context,
+                        downloadManager,
+                        downloadProvider,
+                        manga,
+                        source,
+                        ::canLoadAhead,
+                        privateSession = incognitoMode,
+                        onSourceRecovered = ::onSourceRecovered,
+                    )
 
                     loadChapter(loader!!, chapterList.first { chapterId == it.chapter.id })
                     Result.success(true)
@@ -350,7 +566,20 @@ class ReaderViewModel @JvmOverloads constructor(
         getCurrentChapter()?.takeIf { it !== chapter }?.let {
             (it.pageLoader as? HttpPageLoader)?.stopPreloading()
         }
+        check(validatePrivateChapter(chapter.chapter)) { "Private chapter identity changed" }
+        val session = openContentSession(chapter.chapter.id!!)
+        saveContentSession(chapter.chapter.id!!, session)
+        privateProgressRequest?.let { request ->
+            check(
+                request.session.isCurrent &&
+                    privateCycles[chapter.chapter.id!!]?.let(request.session::isCurrent) == true,
+            )
+            val projected = projectPrivateChapter(requireNotNull(chapter.chapter.toDomainChapter()))
+            chapter.chapter.last_page_read = projected.lastPageRead.toInt()
+            chapter.chapter.read = projected.read
+        }
         loader.loadChapter(chapter)
+        check(validatePrivateChapter(chapter.chapter)) { "Private chapter identity changed" }
 
         val chapterPos = chapterList.indexOf(chapter)
         val newChapters = ViewerChapters(
@@ -373,6 +602,13 @@ class ReaderViewModel @JvmOverloads constructor(
             }
         }
         preloadNextChapterAfter(newChapters)
+        contentSessionStore.evictOutside(
+            setOfNotNull(
+                newChapters.currChapter.chapter.id,
+                newChapters.prevChapter?.chapter?.id,
+                newChapters.nextChapter?.chapter?.id,
+            ),
+        )
         return newChapters
     }
 
@@ -380,14 +616,14 @@ class ReaderViewModel @JvmOverloads constructor(
      * Called when the user changed to the given [chapter] when changing pages from the viewer.
      * It's used only to set this chapter as active.
      */
-    private fun loadNewChapter(chapter: ReaderChapter) {
+    private fun loadNewChapter(chapter: ReaderChapter, flushTimer: Boolean = true) {
         val loader = loader ?: return
 
+        if (flushTimer) {
+            flushReadTimer(restart = true)
+        }
         viewModelScope.launchIO {
-            logcat { "Loading ${chapter.chapter.url}" }
-
-            flushReadTimer()
-            restartReadTimer()
+            if (!incognitoMode) logcat { "Loading ${chapter.chapter.url}" }
 
             try {
                 loadChapter(loader, chapter)
@@ -395,7 +631,14 @@ class ReaderViewModel @JvmOverloads constructor(
                 if (e is CancellationException) {
                     throw e
                 }
-                logcat(LogPriority.ERROR, e)
+                if (e is ContentConflictException) {
+                    eventChannel.send(Event.InitialChapterError(e))
+                } else if (!e.isSourceAccessError() ||
+                    !showSourcePausedDialog(SourcePauseTarget.AdjacentChapter(chapter, activate = true))
+                ) {
+                    eventChannel.send(Event.PageError(e))
+                }
+                if (!incognitoMode) logcat(LogPriority.ERROR, e)
             }
         }
     }
@@ -406,8 +649,9 @@ class ReaderViewModel @JvmOverloads constructor(
     private suspend fun loadAdjacent(chapter: ReaderChapter) {
         val loader = loader ?: return
 
-        logcat { "Loading adjacent ${chapter.chapter.url}" }
+        if (!incognitoMode) logcat { "Loading adjacent ${chapter.chapter.url}" }
 
+        flushReadTimer(restart = true)
         mutableState.update { it.copy(isLoadingAdjacentChapter = true) }
         try {
             withIOContext {
@@ -417,9 +661,24 @@ class ReaderViewModel @JvmOverloads constructor(
             if (e is CancellationException) {
                 throw e
             }
-            logcat(LogPriority.ERROR, e)
+            if (e is ContentConflictException) {
+                eventChannel.send(Event.InitialChapterError(e))
+            } else if (!e.isSourceAccessError() ||
+                !showSourcePausedDialog(SourcePauseTarget.AdjacentChapter(chapter, activate = true))
+            ) {
+                eventChannel.send(Event.PageError(e))
+            }
+            if (!incognitoMode) logcat(LogPriority.ERROR, e)
         } finally {
             mutableState.update { it.copy(isLoadingAdjacentChapter = false) }
+        }
+    }
+
+    private fun onSourceRecovered() {
+        val chapters = state.value.viewerChapters ?: return
+        val nextError = (chapters.nextChapter?.state as? ReaderChapter.State.Error)?.error
+        if (nextError.isSourceAccessError()) {
+            preloadNextChapterAfter(chapters)
         }
     }
 
@@ -473,7 +732,7 @@ class ReaderViewModel @JvmOverloads constructor(
 
         val loader = loader ?: return
         try {
-            logcat { "Preloading ${chapter.chapter.url}" }
+            if (!incognitoMode) logcat { "Preloading ${chapter.chapter.url}" }
             loader.loadChapter(chapter, preload = true)
         } catch (e: Throwable) {
             if (e is CancellationException) {
@@ -505,19 +764,44 @@ class ReaderViewModel @JvmOverloads constructor(
 
         val selectedChapter = page.chapter
         val pages = selectedChapter.pages ?: return
-        getCurrentChapter()?.takeIf { it !== selectedChapter }?.let {
+        val progress = ReaderPageProgress.capture(page, pages.lastIndex)
+        val previousChapter = getCurrentChapter()
+        val chapterChanged = selectedChapter != previousChapter
+        previousChapter?.takeIf { it !== selectedChapter }?.let {
             (it.pageLoader as? HttpPageLoader)?.stopPreloading()
         }
         (selectedChapter.pageLoader as? HttpPageLoader)?.preloadPages(pages, page.index)
 
-        // Save last page read and mark as read if needed
-        viewModelScope.launchNonCancellable {
-            updateChapterProgress(selectedChapter, page)
+        // Flush outgoing chapter progress and timer before enqueueing the new chapter's progress write.
+        if (chapterChanged) {
+            flushReadTimer(restart = true)
         }
 
-        if (selectedChapter != getCurrentChapter()) {
-            logcat { "Setting ${selectedChapter.chapter.url} as active" }
-            loadNewChapter(selectedChapter)
+        // Save last page read and mark as read if needed
+        val chapterId = selectedChapter.chapter.id!!
+        val selection = progressIntent.select(chapterId, progress.index)
+        mutableState.update { it.copy(currentPage = progress.index + 1) }
+        selectedChapter.requestedPage = progress.index
+        chapterPageIndex = progress.index
+        if (!progress.failed && !selection.restored) {
+            selectedChapter.chapter.last_page_read = progress.index
+            val historyObservation = contentSessionStore.cached(chapterId)?.historyObservation() ?: -1
+            progressCheckpointer.onProgress(
+                readerChapter = selectedChapter,
+                chapterId = chapterId,
+                pageIndex = progress.index,
+                completed = progress.completed,
+                deliberate = selection.deliberate,
+                historyActivity = selection.historyActivity,
+                historyObservation = historyObservation,
+            ).forEach { checkpoint ->
+                saveChapterProgress(checkpoint)
+            }
+        }
+
+        if (chapterChanged) {
+            if (!incognitoMode) logcat { "Setting ${selectedChapter.chapter.url} as active" }
+            loadNewChapter(selectedChapter, flushTimer = false)
         }
 
         val inDownloadRange = page.number.toDouble() / pages.size > 0.25
@@ -529,7 +813,7 @@ class ReaderViewModel @JvmOverloads constructor(
     }
 
     private fun downloadNextChapters() {
-        if (downloadAheadAmount == 0) return
+        if (incognitoMode || downloadAheadAmount == 0) return
         val manga = manga ?: return
 
         // Only download ahead if current + next chapter is already downloaded too to avoid jank
@@ -564,6 +848,7 @@ class ReaderViewModel @JvmOverloads constructor(
      * if setting is enabled and [currentChapter] is queued for download
      */
     private fun cancelQueuedDownloads(currentChapter: ReaderChapter): MangaDownload? {
+        if (incognitoMode) return null
         return downloadManager.getQueuedDownloadOrNull(currentChapter.chapter.id!!.toLong())?.also {
             downloadManager.cancelQueuedDownloads(listOf(it))
         }
@@ -574,7 +859,8 @@ class ReaderViewModel @JvmOverloads constructor(
      * If both conditions are satisfied enqueues chapter for delete
      * @param currentChapter current chapter, which is going to be marked as read.
      */
-    private fun deleteChapterIfNeeded(currentChapter: ReaderChapter) {
+    private suspend fun deleteChapterIfNeeded(currentChapter: ReaderChapter, permitsEffects: () -> Boolean) {
+        if (!permitsEffects()) return
         val removeAfterReadSlots = downloadPreferences.removeAfterReadSlots().get()
         if (removeAfterReadSlots == -1) return
 
@@ -586,7 +872,43 @@ class ReaderViewModel @JvmOverloads constructor(
         chapterToDownload = null
 
         if (chapterToDelete != null) {
-            enqueueDeleteReadChapters(chapterToDelete)
+            enqueueDeleteReadChapters(chapterToDelete, permitsEffects)
+        }
+    }
+
+    private fun flushPendingProgress(close: Boolean = false) {
+        progressCheckpointer.flush()?.let { checkpoint ->
+            saveChapterProgress(checkpoint, close = close)
+        }
+    }
+
+    private fun saveChapterProgress(
+        checkpoint: ReaderProgressCheckpointer.Checkpoint,
+        close: Boolean = false,
+    ) {
+        val chapterId = checkpoint.chapterId
+        val privateCheckpoint = privateProgressRequest?.let { request ->
+            val cycle = privateCycles[chapterId]
+            val duplicates = if (checkpoint.completed) {
+                privateCycles.mapNotNull { (id, value) ->
+                    request.session.checkpointToken(value)?.let { id to it }
+                }.toMap()
+            } else {
+                emptyMap()
+            }
+            PrivateCheckpointCapture(request, cycle?.let(request.session::checkpointToken), duplicates)
+        }
+        val coalesceKey = if (!checkpoint.deliberate && !checkpoint.completed && checkpoint.historyActivity) {
+            ProgressWriteKey(chapterId)
+        } else {
+            null
+        }
+        launchContentWrite(chapterId = chapterId, coalesceKey = coalesceKey) {
+            updateChapterProgress(
+                checkpoint = checkpoint,
+                privateCheckpoint = privateCheckpoint,
+                close = close,
+            )
         }
     }
 
@@ -594,37 +916,110 @@ class ReaderViewModel @JvmOverloads constructor(
      * Saves the chapter progress (last read page and whether it's read)
      * if incognito mode isn't on.
      */
-    private suspend fun updateChapterProgress(readerChapter: ReaderChapter, page: Page) {
-        val pageIndex = page.index
+    private suspend fun updateChapterProgress(
+        checkpoint: ReaderProgressCheckpointer.Checkpoint,
+        privateCheckpoint: PrivateCheckpointCapture?,
+        close: Boolean = false,
+    ) = progressMutex.withLock {
+        val readerChapter = checkpoint.readerChapter
+        val pageIndex = checkpoint.pageIndex
+        val chapter = readerChapter.chapter
 
-        mutableState.update {
-            it.copy(currentPage = pageIndex + 1)
-        }
-        readerChapter.requestedPage = pageIndex
-        chapterPageIndex = pageIndex
-
-        if (!incognitoMode && page.status != Page.State.ERROR) {
-            readerChapter.chapter.last_page_read = pageIndex
-
-            if (readerChapter.pages?.lastIndex == pageIndex) {
-                updateChapterProgressOnComplete(readerChapter)
+        if (privateCheckpoint != null) {
+            val token = privateCheckpoint.checkpoint
+            if (token == null || !privateCheckpoint.request.validateSelected(token.cycle.item)) {
+                if (!close && privateProgressRequest?.session === privateCheckpoint.session) {
+                    privateProgressExpiredState.value = true
+                }
+                return@withLock
             }
+        }
 
-            updateChapter.await(
-                ChapterUpdate(
-                    id = readerChapter.chapter.id!!,
-                    read = readerChapter.chapter.read,
-                    lastPageRead = readerChapter.chapter.last_page_read.toLong(),
-                ),
-            )
+        val session = try {
+            contentSession(chapter.id!!)
+        } catch (e: ContentConflictException) {
+            eventChannel.trySend(Event.InitialChapterError(e))
+            return@withLock
+        }
+        val complete = checkpoint.completed
+        val occurredAtUtcMs = checkpoint.occurredAtUtcMs
+        val elapsed = chapterReadStartTime?.let { (occurredAtUtcMs - it).coerceAtLeast(0) } ?: 0
+        val handled = session.checkpoint(
+            position = Position.Pages(pageIndex.toLong()),
+            completed = true.takeIf { complete },
+            occurredAtUtcMs = occurredAtUtcMs,
+            elapsedMs = elapsed,
+            deliberate = checkpoint.deliberate,
+            editionName = manga!!.title,
+            itemName = chapter.name,
+            historyActivity = checkpoint.historyActivity,
+            historyObservation = checkpoint.historyObservation,
+        )
+        if (handled) contentSessionStore.propagateContinuationBasis(session)
+        saveContentSession(chapter.id!!, session)
+        privateCheckpoint?.let { captured ->
+            val token = requireNotNull(captured.checkpoint)
+            if (!captured.request.validateSelected(token.cycle.item)) {
+                if (!close && privateProgressRequest?.session === captured.session) {
+                    privateProgressExpiredState.value = true
+                }
+                return@withLock
+            }
+            if (!captured.session.checkpoint(
+                    token,
+                    pageIndex.toLong(),
+                    true.takeIf { complete },
+                    deliberate = checkpoint.deliberate,
+                )
+            ) {
+                if (
+                    !close &&
+                    privateProgressRequest?.session === captured.session &&
+                    !captured.session.isCurrent(token.cycle)
+                ) {
+                    privateProgressExpiredState.value = true
+                }
+                return@withLock
+            }
+        }
+        if (handled) chapterReadStartTime = occurredAtUtcMs
+        if (!handled) {
+            try {
+                Injekt.get<ChapterRepository>().updateChapter(
+                    ChapterUpdate(
+                        id = chapter.id!!,
+                        read = true.takeIf { complete || chapter.read },
+                        lastPageRead = pageIndex.toLong(),
+                    ),
+                )
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                logcat(LogPriority.ERROR, e)
+                return@withLock
+            }
+        }
+        if (complete) {
+            chapter.read = true
+            updateChapterProgressOnComplete(readerChapter, privateCheckpoint) {
+                session.permitsEffects(Field.COMPLETION, true)
+            }
         }
     }
 
-    private suspend fun updateChapterProgressOnComplete(readerChapter: ReaderChapter) {
+    private suspend fun updateChapterProgressOnComplete(
+        readerChapter: ReaderChapter,
+        privateCheckpoint: PrivateCheckpointCapture?,
+        permitsEffects: () -> Boolean,
+    ) {
         readerChapter.chapter.read = true
-        updateTrackChapterRead(readerChapter)
-        deleteChapterIfNeeded(readerChapter)
+        if (!incognitoMode && !permitsEffects()) return
+        if (!incognitoMode) {
+            updateTrackChapterRead(readerChapter, permitsEffects)
+            if (!permitsEffects()) return
+            deleteChapterIfNeeded(readerChapter, permitsEffects)
+        }
 
+        if (!incognitoMode && !permitsEffects()) return
         val markDuplicateAsRead = libraryPreferences.markDuplicateReadChapterAsRead().get()
             .contains(LibraryPreferences.MARK_DUPLICATE_CHAPTER_READ_EXISTING)
         if (!markDuplicateAsRead) return
@@ -642,33 +1037,78 @@ class ReaderViewModel @JvmOverloads constructor(
                     null
                 }
             }
-        updateChapter.awaitAll(duplicateUnreadChapters)
+        duplicateUnreadChapters.forEach { update ->
+            val session = contentSession(update.id)
+            if (!incognitoMode && !permitsEffects()) return
+            privateCheckpoint?.let { captured ->
+                val token = captured.duplicates[update.id] ?: return
+                if (!captured.request.validateSelected(token.cycle.item)) {
+                    privateProgressExpiredState.value = true
+                    return
+                }
+                if (!captured.session.completion(token, true)) {
+                    if (privateProgressRequest?.session === captured.session &&
+                        !captured.session.isCurrent(token.cycle)
+                    ) {
+                        privateProgressExpiredState.value = true
+                    }
+                    return
+                }
+            }
+            if (!session.completion(true, manual = false)) updateChapter.await(update)
+            saveContentSession(update.id, session)
+            chapterList.firstOrNull { it.chapter.id == update.id }?.chapter?.read = true
+        }
     }
 
     fun restartReadTimer() {
         chapterReadStartTime = Instant.now().toEpochMilli()
     }
 
-    fun flushReadTimer() {
-        getCurrentChapter()?.let {
-            viewModelScope.launchNonCancellable {
-                updateHistory(it)
+    fun flushReadTimer(restart: Boolean = false) {
+        flushPendingProgress()
+        val occurredAtUtcMs = System.currentTimeMillis()
+        val current = getCurrentChapter()
+        if (current != null) {
+            launchContentWrite(chapterId = current.chapter.id) {
+                updateHistory(current, occurredAtUtcMs, restart)
             }
+        } else if (restart) {
+            restartReadTimer()
         }
     }
 
     /**
      * Saves the chapter last read history if incognito mode isn't on.
      */
-    private suspend fun updateHistory(readerChapter: ReaderChapter) {
-        if (incognitoMode) return
-
-        val chapterId = readerChapter.chapter.id!!
-        val readAt = Date()
-        val sessionReadDuration = chapterReadStartTime?.let { readAt.time - it } ?: 0
-
-        upsertHistory.await(MangaHistoryUpdate(chapterId, readAt, sessionReadDuration))
-        chapterReadStartTime = null
+    private suspend fun updateHistory(
+        readerChapter: ReaderChapter,
+        occurredAtUtcMs: Long,
+        restartTimer: Boolean = false,
+    ) = progressMutex.withLock {
+        val chapter = readerChapter.chapter
+        val session = try {
+            contentSession(chapter.id!!)
+        } catch (e: ContentConflictException) {
+            eventChannel.trySend(Event.InitialChapterError(e))
+            return@withLock
+        }
+        val readAt = Date(occurredAtUtcMs)
+        val sessionReadDuration = chapterReadStartTime?.let { (occurredAtUtcMs - it).coerceAtLeast(0) } ?: 0
+        if (!session.checkpoint(
+                position = Position.Pages(chapter.last_page_read.toLong()),
+                occurredAtUtcMs = occurredAtUtcMs,
+                elapsedMs = sessionReadDuration,
+                editionName = manga!!.title,
+                itemName = chapter.name,
+                historyActivity = false,
+                updatePosition = false,
+            )
+        ) {
+            upsertHistory.await(MangaHistoryUpdate(chapter.id!!, readAt, sessionReadDuration))
+        }
+        saveContentSession(chapter.id!!, session)
+        chapterReadStartTime = if (restartTimer) occurredAtUtcMs else null
     }
 
     /**
@@ -703,7 +1143,7 @@ class ReaderViewModel @JvmOverloads constructor(
         return try {
             source.getChapterUrl(sChapter)
         } catch (e: Exception) {
-            logcat(LogPriority.ERROR, e)
+            if (!incognitoMode) logcat(LogPriority.ERROR, e)
             null
         }
     }
@@ -712,17 +1152,34 @@ class ReaderViewModel @JvmOverloads constructor(
      * Bookmarks the currently active chapter.
      */
     fun toggleChapterBookmark() {
+        if (privateProgressRequest != null && !privateProgressIsCurrent()) return
         val chapter = getCurrentChapter()?.chapter ?: return
+        val request = privateProgressRequest
+        val token = request?.let { privateCycles[chapter.id]?.let(it.session::checkpointToken) }
+        if (request != null && token == null) return
         val bookmarked = !chapter.bookmark
         chapter.bookmark = bookmarked
 
-        viewModelScope.launchNonCancellable {
-            updateChapter.await(
-                ChapterUpdate(
-                    id = chapter.id!!.toLong(),
-                    bookmark = bookmarked,
-                ),
-            )
+        launchContentWrite(chapterId = chapter.id) {
+            if (request != null) {
+                val captured = requireNotNull(token)
+                if (!request.validateSelected(captured.cycle.item)) {
+                    if (privateProgressRequest === request) privateProgressExpiredState.value = true
+                } else if (!request.session.mark(captured, bookmark = bookmarked)) {
+                    request.session.marks(requireNotNull(chapter.id))?.bookmark?.let { current ->
+                        chapter.bookmark = current
+                        if (privateProgressRequest === request && getCurrentChapter()?.chapter?.id == chapter.id) {
+                            mutableState.update { it.copy(bookmarked = current) }
+                        }
+                    }
+                }
+                return@launchContentWrite
+            }
+            val session = contentSession(chapter.id!!)
+            if (!session.bookmark(bookmarked)) {
+                updateChapter.await(ChapterUpdate(id = chapter.id!!, bookmark = bookmarked))
+            }
+            saveContentSession(chapter.id!!, session)
         }
 
         mutableState.update {
@@ -749,6 +1206,32 @@ class ReaderViewModel @JvmOverloads constructor(
      */
     fun setMangaReadingMode(readingMode: ReadingMode) {
         val manga = manga ?: return
+        if (incognitoMode) {
+            val updatedManga = manga.copy(
+                viewerFlags = updateViewerFlag(
+                    manga.viewerFlags,
+                    readingMode.flagValue.toLong(),
+                    ReadingMode.MASK.toLong(),
+                ),
+            )
+            val currChapters = state.value.viewerChapters
+            if (currChapters != null) {
+                val currChapter = currChapters.currChapter
+                currChapter.requestedPage = currChapter.chapter.last_page_read
+                mutableState.update {
+                    it.copy(
+                        manga = updatedManga,
+                        viewerChapters = currChapters,
+                    )
+                }
+                viewModelScope.launchIO {
+                    eventChannel.send(Event.ReloadViewerChapters)
+                }
+            } else {
+                mutableState.update { it.copy(manga = updatedManga) }
+            }
+            return
+        }
         runBlocking(Dispatchers.IO) {
             setMangaViewerFlags.awaitSetReadingMode(
                 manga.id,
@@ -788,6 +1271,36 @@ class ReaderViewModel @JvmOverloads constructor(
      */
     fun setMangaOrientationType(orientation: ReaderOrientation) {
         val manga = manga ?: return
+        if (incognitoMode) {
+            val updatedManga = manga.copy(
+                viewerFlags = updateViewerFlag(
+                    manga.viewerFlags,
+                    orientation.flagValue.toLong(),
+                    ReaderOrientation.MASK.toLong(),
+                ),
+            )
+            val currChapters = state.value.viewerChapters
+            if (currChapters != null) {
+                val currChapter = currChapters.currChapter
+                currChapter.requestedPage = currChapter.chapter.last_page_read
+                mutableState.update {
+                    it.copy(
+                        manga = updatedManga,
+                        viewerChapters = currChapters,
+                    )
+                }
+                viewModelScope.launchIO {
+                    eventChannel.send(Event.SetOrientation(getMangaOrientation()))
+                    eventChannel.send(Event.ReloadViewerChapters)
+                }
+            } else {
+                mutableState.update { it.copy(manga = updatedManga) }
+                viewModelScope.launchIO {
+                    eventChannel.send(Event.SetOrientation(getMangaOrientation()))
+                }
+            }
+            return
+        }
         viewModelScope.launchIO {
             setMangaViewerFlags.awaitSetOrientation(manga.id, orientation.flagValue.toLong())
             val currChapters = state.value.viewerChapters
@@ -810,11 +1323,42 @@ class ReaderViewModel @JvmOverloads constructor(
 
     fun toggleCropBorders(): Boolean {
         val isPagerType = ReadingMode.isPagerType(getMangaReadingMode())
+        if (incognitoMode) {
+            val overlay = incognitoReaderPreferences
+            var enabled = false
+            mutableState.update { current ->
+                if (isPagerType) {
+                    val previous = overlay?.cropBorders()?.get()
+                        ?: current.cropBordersPaged
+                        ?: readerPreferences.cropBorders().get()
+                    enabled = !previous
+                    overlay?.cropBorders()?.set(enabled)
+                    current.copy(cropBordersPaged = enabled)
+                } else {
+                    val previous = overlay?.cropBordersWebtoon()?.get()
+                        ?: current.cropBordersWebtoon
+                        ?: readerPreferences.cropBordersWebtoon().get()
+                    enabled = !previous
+                    overlay?.cropBordersWebtoon()?.set(enabled)
+                    current.copy(cropBordersWebtoon = enabled)
+                }
+            }
+            return enabled
+        }
         return if (isPagerType) {
             readerPreferences.cropBorders().toggle()
         } else {
             readerPreferences.cropBordersWebtoon().toggle()
         }
+    }
+
+    private fun updateViewerFlag(current: Long, flag: Long, mask: Long): Long {
+        return current and mask.inv() or (flag and mask)
+    }
+
+    internal fun seedSessionForTest(manga: Manga, incognito: Boolean) {
+        privateSessionOrigin = incognito
+        mutableState.update { it.copy(manga = manga) }
     }
 
     /**
@@ -841,71 +1385,153 @@ class ReaderViewModel @JvmOverloads constructor(
         mutableState.update { it.copy(dialog = Dialog.Loading) }
     }
 
-    fun showSourcePausedDialog(page: ReaderPage? = null, onlyWhenNoDialog: Boolean = false): Boolean {
-        if (page != null && !page.errorFlow.value.isSourceAccessError()) return false
+    fun showSourcePausedDialog(
+        target: SourcePauseTarget = SourcePauseTarget.InitialChapter,
+        onlyWhenNoDialog: Boolean = false,
+    ): Boolean {
+        if (target is SourcePauseTarget.Page && !target.page.errorFlow.value.isSourceAccessError()) return false
         val source = manga?.source ?: return false
         val restriction = sourceRequests.mangaRestriction(source) ?: return false
         val updated = mutableState.updateAndGet {
-            if (onlyWhenNoDialog && (it.dialog != null || it.selectedPage !== page)) {
+            if (onlyWhenNoDialog &&
+                (it.dialog != null || (target is SourcePauseTarget.Page && it.selectedPage !== target.page))
+            ) {
                 it
             } else {
-                it.copy(dialog = Dialog.SourcePaused(restriction, page))
+                it.copy(dialog = Dialog.SourcePaused(restriction, target))
             }
         }
-        return updated.dialog == Dialog.SourcePaused(restriction, page)
+        return updated.dialog == Dialog.SourcePaused(restriction, target)
     }
 
     fun retryPage(page: ReaderPage) {
-        if (!showSourcePausedDialog(page)) page.chapter.pageLoader?.retryPage(page)
+        if (!showSourcePausedDialog(SourcePauseTarget.Page(page))) page.chapter.pageLoader?.retryPage(page)
+    }
+
+    fun retryChapterPreload(chapter: ReaderChapter) {
+        val error = (chapter.state as? ReaderChapter.State.Error)?.error
+        val target = SourcePauseTarget.AdjacentChapter(chapter, activate = false)
+        if (error.isSourceAccessError() && showSourcePausedDialog(target)) return
+        viewModelScope.launchIO {
+            preload(chapter)
+            val newError = (chapter.state as? ReaderChapter.State.Error)?.error
+            if (newError != null && newError.isSourceAccessError()) {
+                showSourcePausedDialog(target)
+            }
+        }
+    }
+
+    fun getSourcePauseUrl(target: SourcePauseTarget, fallbackUrl: String?): String? {
+        val source = getSource() ?: return fallbackUrl
+        return when (target) {
+            is SourcePauseTarget.Page -> {
+                target.page.imageUrl?.takeIf { it.startsWith("http", true) }
+                    ?: target.page.url.takeIf { it.startsWith("http", true) }
+                    ?: fallbackUrl
+                    ?: source.baseUrl
+            }
+            is SourcePauseTarget.AdjacentChapter -> {
+                runCatching { source.getChapterUrl(target.chapter.chapter) }.getOrNull()
+                    ?.takeIf { it.startsWith("http", true) }
+                    ?: fallbackUrl
+                    ?: source.baseUrl
+            }
+            SourcePauseTarget.InitialChapter -> {
+                fallbackUrl
+                    ?: manga?.let { runCatching { source.getMangaUrl(it.toSManga()) }.getOrNull() }
+                    ?: source.baseUrl
+            }
+        }
+    }
+
+    fun onResumeFromWebView() {
+        val source = manga?.source ?: return
+        val dialog = state.value.dialog as? Dialog.SourcePaused
+        if (dialog != null && dialog.restriction.challenge && sourceRequests.mangaRestriction(source) == null) {
+            retrySourceFromReader()
+            return
+        }
+        if (SourcePageLoadCoordinator.instance.isInRecoveryProbe(source) &&
+            sourceRequests.mangaRestriction(source) == null
+        ) {
+            val selectedPage = state.value.selectedPage
+            if (selectedPage != null &&
+                selectedPage.status == Page.State.ERROR &&
+                selectedPage.errorFlow.value.isSourceAccessError()
+            ) {
+                selectedPage.chapter.pageLoader?.retryPage(selectedPage)
+            }
+        }
     }
 
     fun retrySourceFromReader() {
         val dialog = state.value.dialog as? Dialog.SourcePaused ?: return
         val manga = manga ?: return
         val loader = loader ?: return
-        val page = dialog.page
-        if (page != null && page.chapter.pageLoader?.isRecycled != false) {
+        val target = dialog.target
+        if (target is SourcePauseTarget.Page && target.page.chapter.pageLoader?.isRecycled != false) {
             closeDialog()
             return
         }
         val restriction = sourceRequests.mangaRestriction(manga.source) ?: dialog.restriction
         if (!restriction.canRetry(System.currentTimeMillis())) {
-            showSourcePausedDialog(page)
+            showSourcePausedDialog(target)
             return
         }
         mutableState.update { it.copy(dialog = Dialog.Loading) }
         viewModelScope.launchIO {
             try {
-                if (!sourceRequests.resumeForbidden(LibraryUpdateType.MANGA, manga.source)) {
-                    if (!showSourcePausedDialog(page)) {
+                if (restriction.forbidden &&
+                    !sourceRequests.resumeForbidden(LibraryUpdateType.MANGA, manga.source)
+                ) {
+                    if (!showSourcePausedDialog(target)) {
                         reportSourceRetryError(
                             SourceRequestPausedException(
                                 sourceRequests.deadline(LibraryUpdateType.MANGA, manga.source),
                             ),
-                            page,
+                            target,
                         )
                     }
                     return@launchIO
                 }
-                if (page == null) {
-                    loadChapter(loader, chapterList.first { chapterId == it.chapter.id })
-                } else {
-                    page.chapter.pageLoader?.retryPage(page)
+                if (restriction.challenge) {
+                    sourceRequests.resumeChallenge(LibraryUpdateType.MANGA, manga.source)
+                }
+                SourcePageLoadCoordinator.instance.enterRecoveryProbe(manga.source)
+                when (target) {
+                    SourcePauseTarget.InitialChapter -> {
+                        loadChapter(loader, chapterList.first { chapterId == it.chapter.id })
+                    }
+                    is SourcePauseTarget.AdjacentChapter -> {
+                        if (target.activate) {
+                            loadChapter(loader, target.chapter)
+                        } else {
+                            preload(target.chapter)
+                            val preloadError = (target.chapter.state as? ReaderChapter.State.Error)?.error
+                            if (preloadError != null) throw preloadError
+                        }
+                    }
+                    is SourcePauseTarget.Page -> {
+                        target.page.chapter.pageLoader?.retryPage(target.page)
+                    }
                 }
                 closeDialog()
             } catch (error: Throwable) {
                 if (error is CancellationException) throw error
-                reportSourceRetryError(error, page)
+                reportSourceRetryError(error, target)
             }
         }
     }
 
-    private suspend fun reportSourceRetryError(error: Throwable, page: ReaderPage?) {
-        if (page == null) {
-            eventChannel.send(Event.InitialChapterError(error))
-        } else if (!showSourcePausedDialog(page)) {
-            closeDialog()
-            eventChannel.send(Event.PageError(error))
+    private suspend fun reportSourceRetryError(error: Throwable, target: SourcePauseTarget) {
+        when (target) {
+            SourcePauseTarget.InitialChapter -> eventChannel.send(Event.InitialChapterError(error))
+            is SourcePauseTarget.AdjacentChapter, is SourcePauseTarget.Page -> {
+                if (!showSourcePausedDialog(target)) {
+                    closeDialog()
+                    eventChannel.send(Event.PageError(error))
+                }
+            }
         }
     }
 
@@ -1008,7 +1634,7 @@ class ReaderViewModel @JvmOverloads constructor(
                 eventChannel.send(if (copyToClipboard) Event.CopyImage(uri) else Event.ShareImage(uri, page))
             }
         } catch (e: Throwable) {
-            logcat(LogPriority.ERROR, e)
+            if (!incognitoMode) logcat(LogPriority.ERROR, e)
         }
     }
 
@@ -1051,15 +1677,17 @@ class ReaderViewModel @JvmOverloads constructor(
      * Starts the service that updates the last chapter read in sync services. This operation
      * will run in a background thread and errors are ignored.
      */
-    private fun updateTrackChapterRead(readerChapter: ReaderChapter) {
-        if (incognitoMode) return
+    private fun updateTrackChapterRead(readerChapter: ReaderChapter, permitsEffects: () -> Boolean) {
+        if (incognitoMode || !permitsEffects()) return
         if (!trackPreferences.autoUpdateTrack().get()) return
 
         val manga = manga ?: return
         val context = Injekt.get<Application>()
 
+        val chapterNumber = readerChapter.chapter.chapter_number.toDouble()
+        if (!permitsEffects()) return
         viewModelScope.launchNonCancellable {
-            trackChapter.await(context, manga.id, readerChapter.chapter.chapter_number.toDouble())
+            trackChapter.await(context, manga.id, chapterNumber)
         }
     }
 
@@ -1067,15 +1695,16 @@ class ReaderViewModel @JvmOverloads constructor(
      * Enqueues this [chapter] to be deleted when [deletePendingChapters] is called. The download
      * manager handles persisting it across process deaths.
      */
-    private fun enqueueDeleteReadChapters(chapter: ReaderChapter) {
+    private suspend fun enqueueDeleteReadChapters(chapter: ReaderChapter, permitsEffects: () -> Boolean) {
         if (!chapter.chapter.read) return
         val manga = manga ?: return
 
+        val completedChapter = chapter.chapter.toDomainChapter() ?: return
+        val current = currentCompletedChapter(completedChapter, permitsEffects) {
+            Injekt.get<ChapterRepository>().getChapterById(it)
+        } ?: return
         viewModelScope.launchNonCancellable {
-            downloadManager.enqueueChaptersToDelete(
-                listOf(chapter.chapter.toDomainChapter()!!),
-                manga,
-            )
+            downloadManager.enqueueChaptersToDelete(listOf(current), manga)
         }
     }
 
@@ -1105,6 +1734,8 @@ class ReaderViewModel @JvmOverloads constructor(
         val dialog: Dialog? = null,
         val menuVisible: Boolean = false,
         @IntRange(from = -100, to = 100) val brightnessOverlayValue: Int = 0,
+        val cropBordersPaged: Boolean? = null,
+        val cropBordersWebtoon: Boolean? = null,
     ) {
         val currentChapter: ReaderChapter?
             get() = viewerChapters?.currChapter
@@ -1113,9 +1744,20 @@ class ReaderViewModel @JvmOverloads constructor(
             get() = currentChapter?.pages?.size ?: -1
     }
 
+    sealed interface SourcePauseTarget {
+        data object InitialChapter : SourcePauseTarget
+        data class AdjacentChapter(val chapter: ReaderChapter, val activate: Boolean = false) : SourcePauseTarget
+        data class Page(val page: ReaderPage) : SourcePauseTarget
+
+        fun shouldFinishOnDismiss(): Boolean = this is InitialChapter
+    }
+
     sealed interface Dialog {
         data object Loading : Dialog
-        data class SourcePaused(val restriction: SourceAccessRestriction, val page: ReaderPage? = null) : Dialog
+        data class SourcePaused(
+            val restriction: SourceAccessRestriction,
+            val target: SourcePauseTarget = SourcePauseTarget.InitialChapter,
+        ) : Dialog
         data object Settings : Dialog
         data object ReadingModeSelect : Dialog
         data object OrientationModeSelect : Dialog
@@ -1133,5 +1775,149 @@ class ReaderViewModel @JvmOverloads constructor(
         data class SavedImage(val result: SaveImageResult) : Event
         data class ShareImage(val uri: Uri, val page: ReaderPage) : Event
         data class CopyImage(val uri: Uri) : Event
+    }
+}
+
+internal class ReaderContentSessionStore(
+    private val writes: LocalContentWriteQueue,
+    private val openSession: suspend (chapterId: Long, resumeToken: String?) -> ContentSession,
+    private val readResumeToken: (Long) -> String?,
+    private val writeResumeToken: (Long, String?) -> Unit,
+    private val clearResumeToken: (Long) -> Unit = { writeResumeToken(it, null) },
+) {
+    private val sessions = ConcurrentHashMap<Long, ContentSession>()
+    private val inFlightWrites = ConcurrentHashMap<Long, Int>()
+    private val mutex = Mutex()
+    private var latestContinuationBasis: Set<String>? = null
+
+    @Volatile
+    private var protectedChapterIds: Set<Long>? = null
+
+    fun cached(chapterId: Long): ContentSession? = sessions[chapterId]
+
+    fun launchWrite(
+        chapterId: Long,
+        coalesceKey: Any? = null,
+        block: suspend CoroutineScope.() -> Unit,
+    ): Job {
+        markWriteStarted(chapterId)
+        var registered = false
+        return try {
+            val job = writes.launch(coalesceKey = coalesceKey, block = block)
+            job.invokeOnCompletion { markWriteFinished(chapterId) }
+            registered = true
+            job
+        } finally {
+            if (!registered) markWriteFinished(chapterId)
+        }
+    }
+
+    fun evictOutside(keepIds: Set<Long>): Job {
+        val protected = keepIds.toSet()
+        protectedChapterIds = protected
+        return writes.launch {
+            evictIdleLocked(protected)
+        }
+    }
+
+    private fun markWriteStarted(chapterId: Long) {
+        inFlightWrites.merge(chapterId, 1, Int::plus)
+    }
+
+    private fun markWriteFinished(chapterId: Long) {
+        val remaining = inFlightWrites.compute(chapterId) { _, count ->
+            val next = (count ?: 0) - 1
+            if (next > 0) next else null
+        }
+        if (remaining == null) {
+            val keepIds = protectedChapterIds
+            if (keepIds != null && chapterId !in keepIds && sessions.containsKey(chapterId)) {
+                evictOutside(keepIds)
+            }
+        }
+    }
+
+    private fun hasInFlightWrite(chapterId: Long): Boolean = (inFlightWrites[chapterId] ?: 0) > 0
+
+    private suspend fun evictIdleLocked(fallbackKeepIds: Set<Long>) = mutex.withLock {
+        val keepIds = protectedChapterIds ?: fallbackKeepIds
+        for ((id, session) in sessions.entries.toList()) {
+            if (id in keepIds || session.isPrivate || hasInFlightWrite(id)) continue
+            if (sessions.remove(id, session)) {
+                session.close()
+                clearResumeToken(id)
+            }
+        }
+    }
+
+    suspend fun getOrOpen(chapterId: Long): ContentSession = mutex.withLock {
+        val existing = sessions[chapterId]
+        if (existing != null) {
+            latestContinuationBasis?.let(existing::adoptContinuationBasis)
+            return@withLock existing
+        }
+        val resumeToken = readResumeToken(chapterId)
+        openSession(chapterId, resumeToken).also { session ->
+            if (resumeToken != null) {
+                latestContinuationBasis?.let(session::adoptContinuationBasis)
+            } else if (latestContinuationBasis == null) {
+                session.currentContinuationBasis().takeIf { it.isNotEmpty() }?.let {
+                    latestContinuationBasis = it
+                }
+            }
+            save(chapterId, session)
+            sessions[chapterId] = session
+        }
+    }
+
+    suspend fun openSerialized(chapterId: Long): ContentSession {
+        val result = CompletableDeferred<ContentSession>()
+        val job = launchWrite(chapterId) {
+            try {
+                result.complete(getOrOpen(chapterId))
+            } catch (e: Throwable) {
+                result.completeExceptionally(e)
+                if (e is CancellationException) throw e
+            }
+        }
+        job.invokeOnCompletion { cause ->
+            if (!result.isCompleted) {
+                result.completeExceptionally(cause ?: CancellationException("Content write queue closed"))
+            }
+        }
+        return result.await()
+    }
+
+    suspend fun propagateContinuationBasis(source: ContentSession) {
+        val latest = source.currentContinuationBasis()
+        if (latest.isEmpty()) return
+        mutex.withLock {
+            latestContinuationBasis = latest
+            sessions.forEach { (id, sibling) ->
+                if (sibling !== source) {
+                    sibling.adoptContinuationBasis(latest)
+                    save(id, sibling)
+                }
+            }
+        }
+    }
+
+    fun save(chapterId: Long, session: ContentSession) {
+        if (!session.isPrivate) {
+            writeResumeToken(chapterId, session.resumeToken())
+        }
+    }
+
+    fun closePrivateImmediately() {
+        sessions.values.forEach { it.close() }
+    }
+
+    suspend fun closeAll() {
+        mutex.withLock {
+            protectedChapterIds = null
+            sessions.values.forEach { it.close() }
+            sessions.clear()
+            latestContinuationBasis = null
+        }
     }
 }

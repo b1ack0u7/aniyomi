@@ -39,12 +39,18 @@ import androidx.core.transition.doOnEnd
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
+import aniyomi.domain.sync.causal.ContentConflictException
+import aniyomi.domain.sync.causal.Stack
 import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
 import com.google.android.material.transition.platform.MaterialContainerTransform
 import com.hippo.unifile.UniFile
 import dev.chrisbanes.insetter.applyInsetter
 import eu.kanade.core.util.ifMangaSourcesLoaded
 import eu.kanade.domain.base.BasePreferences
+import eu.kanade.domain.source.manga.interactor.GetMangaIncognitoState
+import eu.kanade.domain.source.service.SourcePreferences
+import eu.kanade.domain.sync.ContentContinuation
+import eu.kanade.domain.sync.PrivateProgressLaunches
 import eu.kanade.presentation.components.SourceAccessWarningDialog
 import eu.kanade.presentation.reader.DisplayRefreshHost
 import eu.kanade.presentation.reader.OrientationSelectDialog
@@ -64,6 +70,7 @@ import eu.kanade.tachiyomi.data.notification.Notifications
 import eu.kanade.tachiyomi.databinding.ReaderActivityBinding
 import eu.kanade.tachiyomi.source.online.HttpSource
 import eu.kanade.tachiyomi.ui.base.activity.BaseActivity
+import eu.kanade.tachiyomi.ui.base.delegate.scopedSecureIncognitoFlow
 import eu.kanade.tachiyomi.ui.main.MainActivity
 import eu.kanade.tachiyomi.ui.reader.ReaderViewModel.SetAsCoverResult.AddToLibraryFirst
 import eu.kanade.tachiyomi.ui.reader.ReaderViewModel.SetAsCoverResult.Error
@@ -76,6 +83,8 @@ import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.ui.reader.setting.ReaderSettingsScreenModel
 import eu.kanade.tachiyomi.ui.reader.setting.ReadingMode
 import eu.kanade.tachiyomi.ui.reader.viewer.ReaderProgressIndicator
+import eu.kanade.tachiyomi.ui.reader.viewer.pager.PagerViewer
+import eu.kanade.tachiyomi.ui.reader.viewer.webtoon.WebtoonViewer
 import eu.kanade.tachiyomi.ui.webview.WebViewActivity
 import eu.kanade.tachiyomi.util.system.hasDisplayCutout
 import eu.kanade.tachiyomi.util.system.isNightMode
@@ -83,9 +92,11 @@ import eu.kanade.tachiyomi.util.system.openInBrowser
 import eu.kanade.tachiyomi.util.system.toShareIntent
 import eu.kanade.tachiyomi.util.system.toast
 import eu.kanade.tachiyomi.util.view.setComposeContent
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.launchIn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
@@ -99,6 +110,7 @@ import tachiyomi.core.common.util.lang.launchNonCancellable
 import tachiyomi.core.common.util.lang.withUIContext
 import tachiyomi.core.common.util.system.logcat
 import tachiyomi.i18n.MR
+import tachiyomi.i18n.aniyomi.AYMR
 import tachiyomi.presentation.core.util.collectAsState
 import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
@@ -107,10 +119,18 @@ import java.io.ByteArrayOutputStream
 class ReaderActivity : BaseActivity() {
 
     companion object {
-        fun newIntent(context: Context, mangaId: Long?, chapterId: Long?): Intent {
+        const val EXTRA_SOURCE_ID = "source_id"
+
+        fun newIntent(
+            context: Context,
+            mangaId: Long?,
+            chapterId: Long?,
+            sourceId: Long? = null,
+        ): Intent {
             return Intent(context, ReaderActivity::class.java).apply {
                 putExtra("manga", mangaId)
                 putExtra("chapter", chapterId)
+                sourceId?.let { putExtra(EXTRA_SOURCE_ID, it) }
                 addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
             }
         }
@@ -118,11 +138,43 @@ class ReaderActivity : BaseActivity() {
 
     private val readerPreferences = Injekt.get<ReaderPreferences>()
     private val preferences = Injekt.get<BasePreferences>()
+    private val sourcePreferences = Injekt.get<SourcePreferences>()
+    private val getIncognitoState = Injekt.get<GetMangaIncognitoState>()
+    private val secureSourceId = MutableStateFlow<Long?>(null)
+    private val activeReaderPreferencesFlow = MutableStateFlow(readerPreferences)
+
+    internal fun activeReaderPreferences(): ReaderPreferences = activeReaderPreferencesFlow.value
+
+    private fun intentSourceId(): Long? = intent
+        .takeIf { it.hasExtra(EXTRA_SOURCE_ID) }
+        ?.getLongExtra(EXTRA_SOURCE_ID, -1L)
+        ?.takeIf { it >= 0L }
 
     lateinit var binding: ReaderActivityBinding
 
     val viewModel by viewModels<ReaderViewModel>()
     private var assistUrl: String? = null
+    private var replacingProgressSession = false
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.action == PrivateProgressLaunches.ACTION ||
+            this.intent.action == PrivateProgressLaunches.ACTION ||
+            intent.hasExtra(ContentContinuation.EXTRA) ||
+            this.intent.hasExtra(ContentContinuation.EXTRA)
+        ) {
+            setIntent(intent)
+            replacingProgressSession = true
+            viewModel.onActivityFinish()
+            viewModelStore.clear()
+            recreate()
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (replacingProgressSession || intent.action == PrivateProgressLaunches.ACTION) outState.clear()
+    }
 
     private val hasCutout by lazy { hasDisplayCutout() }
 
@@ -146,7 +198,17 @@ class ReaderActivity : BaseActivity() {
      * Called when the activity is created. Initializes the presenter and configuration.
      */
     override fun onCreate(savedInstanceState: Bundle?) {
-        registerSecureActivity(this)
+        secureSourceId.value = intentSourceId()
+        registerSecureActivity(
+            activity = this,
+            incognitoFlow = scopedSecureIncognitoFlow(
+                sourceIdFlow = secureSourceId,
+                subscribeIncognito = getIncognitoState::subscribe,
+                basePreferences = preferences,
+                incognitoExtensionsFlow = sourcePreferences.incognitoMangaExtensions().changes(),
+                alwaysIncognitoWhenUnresolved = intent.action == PrivateProgressLaunches.ACTION,
+            ),
+        )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             overrideActivityTransition(
                 Activity.OVERRIDE_TRANSITION_OPEN,
@@ -170,9 +232,24 @@ class ReaderActivity : BaseActivity() {
         binding = ReaderActivityBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
-        if (viewModel.needsInit()) {
-            val manga = intent.extras?.getLong("manga", -1) ?: -1L
-            val chapter = intent.extras?.getLong("chapter", -1) ?: -1L
+        val wasInitialized = !viewModel.needsInit()
+        var privateRequestSourceId: Long? = null
+        if (!wasInitialized) {
+            val privateRequest = if (intent.action == PrivateProgressLaunches.ACTION) {
+                PrivateProgressLaunches.consume(Stack.MANGA) ?: run {
+                    finish()
+                    return
+                }
+            } else {
+                null
+            }
+            privateRequest?.let {
+                privateRequestSourceId = it.session.sourceId
+                secureSourceId.value = it.session.sourceId
+                viewModel.attachPrivateProgress(it)
+            }
+            val manga = privateRequest?.titleId ?: intent.extras?.getLong("manga", -1) ?: -1L
+            val chapter = privateRequest?.itemId ?: intent.extras?.getLong("chapter", -1) ?: -1L
             if (manga == -1L || chapter == -1L) {
                 finish()
                 return
@@ -185,7 +262,7 @@ class ReaderActivity : BaseActivity() {
             )
 
             lifecycleScope.launchNonCancellable {
-                val initResult = viewModel.init(manga, chapter)
+                val initResult = viewModel.init(manga, chapter, intent.getStringExtra(ContentContinuation.EXTRA))
                 if (!initResult.getOrDefault(false)) {
                     val exception = initResult.exceptionOrNull() ?: IllegalStateException(
                         "Unknown err",
@@ -197,14 +274,59 @@ class ReaderActivity : BaseActivity() {
             }
         }
 
+        val initialOrigin = if (wasInitialized) {
+            viewModel.incognitoMode
+        } else {
+            (intentSourceId() ?: privateRequestSourceId)?.let(getIncognitoState::await)
+        }
+        if (initialOrigin == true) {
+            activeReaderPreferencesFlow.value = viewModel.activeReaderPreferences(forceIncognito = true)
+        }
+
         config = ReaderConfig()
         initializeMenu()
+        viewModel.privateProgressExpired.onEach { if (it) finish() }.launchIn(lifecycleScope)
 
-        // Finish when incognito mode is disabled
-        preferences.incognitoMode().changes()
-            .drop(1)
-            .onEach { if (!it) finish() }
+        viewModel.state
+            .map { it.manga?.source }
+            .filterNotNull()
+            .distinctUntilChanged()
+            .onEach { secureSourceId.value = it }
             .launchIn(lifecycleScope)
+
+        viewModel.state
+            .map { it.cropBordersPaged }
+            .distinctUntilChanged()
+            .filterNotNull()
+            .onEach { (viewModel.state.value.viewer as? PagerViewer)?.config?.setCropBorders(it) }
+            .launchIn(lifecycleScope)
+
+        viewModel.state
+            .map { it.cropBordersWebtoon }
+            .distinctUntilChanged()
+            .filterNotNull()
+            .onEach { (viewModel.state.value.viewer as? WebtoonViewer)?.config?.setCropBorders(it) }
+            .launchIn(lifecycleScope)
+
+        // Finish only when the effective incognito state for this source transitions (false <-> true)
+        lifecycleScope.launch {
+            val immediateSourceId = viewModel.state.value.manga?.source
+                ?: intentSourceId()
+                ?: privateRequestSourceId
+            val (sourceId, initialIncognito) = if (immediateSourceId != null && initialOrigin != null) {
+                immediateSourceId to initialOrigin
+            } else {
+                val resolvedSourceId = viewModel.state.map { it.manga?.source }.filterNotNull().first()
+                resolvedSourceId to viewModel.incognitoMode
+            }
+            getIncognitoState.subscribe(sourceId)
+                .distinctUntilChanged()
+                .collect { currentIncognito ->
+                    if (currentIncognito != initialIncognito) {
+                        finish()
+                    }
+                }
+        }
 
         viewModel.state
             .map { it.isLoadingAdjacentChapter }
@@ -216,7 +338,10 @@ class ReaderActivity : BaseActivity() {
             .map { it.manga }
             .distinctUntilChanged()
             .filterNotNull()
-            .onEach { updateViewer() }
+            .onEach {
+                activeReaderPreferencesFlow.value = viewModel.activeReaderPreferences()
+                updateViewer()
+            }
             .launchIn(lifecycleScope)
 
         viewModel.state
@@ -230,7 +355,13 @@ class ReaderActivity : BaseActivity() {
             .onEach { event ->
                 when (event) {
                     is ReaderViewModel.Event.InitialChapterError -> setInitialChapterError(event.error)
-                    is ReaderViewModel.Event.PageError -> toast(event.error.formattedMessage)
+                    is ReaderViewModel.Event.PageError -> toast(
+                        if (event.error is ContentConflictException) {
+                            stringResource(AYMR.strings.content_session_conflict_requires_resolution)
+                        } else {
+                            event.error.formattedMessage
+                        },
+                    )
                     ReaderViewModel.Event.ReloadViewerChapters -> {
                         viewModel.state.value.viewerChapters?.let(::setChapters)
                     }
@@ -280,6 +411,7 @@ class ReaderActivity : BaseActivity() {
     override fun onResume() {
         super.onResume()
         viewModel.restartReadTimer()
+        viewModel.onResumeFromWebView()
         setMenuVisibility(viewModel.state.value.menuVisible)
     }
 
@@ -352,7 +484,8 @@ class ReaderActivity : BaseActivity() {
     private fun initializeMenu() {
         binding.pageNumber.setComposeContent {
             val state by viewModel.state.collectAsState()
-            val showPageNumber by viewModel.readerPreferences.showPageNumber().collectAsState()
+            val activePrefs by activeReaderPreferencesFlow.collectAsState()
+            val showPageNumber by activePrefs.showPageNumber().collectAsState()
 
             if (!state.menuVisible && showPageNumber) {
                 PageIndicatorText(
@@ -365,12 +498,14 @@ class ReaderActivity : BaseActivity() {
 
         binding.dialogRoot.setComposeContent {
             val state by viewModel.state.collectAsState()
-            val settingsScreenModel = remember {
+            val activePrefs by activeReaderPreferencesFlow.collectAsState()
+            val settingsScreenModel = remember(activePrefs) {
                 ReaderSettingsScreenModel(
                     readerState = viewModel.state,
                     hasDisplayCutout = hasCutout,
                     onChangeReadingMode = viewModel::setMangaReadingMode,
                     onChangeOrientation = viewModel::setMangaOrientationType,
+                    preferences = activePrefs,
                 )
             }
 
@@ -379,19 +514,23 @@ class ReaderActivity : BaseActivity() {
             }
 
             val isHttpSource = viewModel.getSource() is HttpSource
-            val flashOnPageChange by readerPreferences.flashOnPageChange().collectAsState()
+            val flashOnPageChange by activePrefs.flashOnPageChange().collectAsState()
 
-            val colorOverlayEnabled by readerPreferences.colorFilter().collectAsState()
-            val colorOverlay by readerPreferences.colorFilterValue().collectAsState()
-            val colorOverlayMode by readerPreferences.colorFilterMode().collectAsState()
+            val colorOverlayEnabled by activePrefs.colorFilter().collectAsState()
+            val colorOverlay by activePrefs.colorFilterValue().collectAsState()
+            val colorOverlayMode by activePrefs.colorFilterMode().collectAsState()
             val colorOverlayBlendMode = remember(colorOverlayMode) {
                 ReaderPreferences.ColorFilterMode.getOrNull(colorOverlayMode)?.second
             }
 
-            val cropBorderPaged by readerPreferences.cropBorders().collectAsState()
-            val cropBorderWebtoon by readerPreferences.cropBordersWebtoon().collectAsState()
+            val cropBorderPaged by activePrefs.cropBorders().collectAsState()
+            val cropBorderWebtoon by activePrefs.cropBordersWebtoon().collectAsState()
             val isPagerType = ReadingMode.isPagerType(viewModel.getMangaReadingMode())
-            val cropEnabled = if (isPagerType) cropBorderPaged else cropBorderWebtoon
+            val cropEnabled = if (isPagerType) {
+                state.cropBordersPaged ?: cropBorderPaged
+            } else {
+                state.cropBordersWebtoon ?: cropBorderWebtoon
+            }
 
             ReaderContentOverlay(
                 brightness = state.brightnessOverlayValue,
@@ -422,6 +561,7 @@ class ReaderActivity : BaseActivity() {
                 totalPages = state.totalPages,
                 onPageIndexChange = {
                     isScrollingThroughPages = true
+                    viewModel.onPageSeek(it)
                     moveToPageIndex(it)
                 },
 
@@ -451,14 +591,15 @@ class ReaderActivity : BaseActivity() {
             val onDismissRequest = viewModel::closeDialog
             when (state.dialog) {
                 is ReaderViewModel.Dialog.SourcePaused -> {
+                    val dialog = state.dialog as ReaderViewModel.Dialog.SourcePaused
                     SourceAccessWarningDialog(
                         sourceName = viewModel.sourceName,
-                        restriction = (state.dialog as ReaderViewModel.Dialog.SourcePaused).restriction,
+                        restriction = dialog.restriction,
                         onRetry = viewModel::retrySourceFromReader,
                         onDismiss = {
-                            val dialog = state.dialog as ReaderViewModel.Dialog.SourcePaused
-                            if (dialog.page == null) finish() else viewModel.closeDialog()
+                            if (dialog.target.shouldFinishOnDismiss()) finish() else viewModel.closeDialog()
                         },
+                        onOpenInWebView = { openSourceInWebView(dialog.target) }.takeIf { isHttpSource },
                     )
                 }
                 is ReaderViewModel.Dialog.Loading -> {
@@ -482,6 +623,7 @@ class ReaderActivity : BaseActivity() {
                         onShowMenus = { setMenuVisibility(true) },
                         onHideMenus = { setMenuVisibility(false) },
                         screenModel = settingsScreenModel,
+                        isIncognito = viewModel.incognitoMode,
                     )
                 }
                 is ReaderViewModel.Dialog.ReadingModeSelect -> {
@@ -490,7 +632,7 @@ class ReaderActivity : BaseActivity() {
                         screenModel = settingsScreenModel,
                         onChange = { stringRes ->
                             menuToggleToast?.cancel()
-                            if (!readerPreferences.showReadingMode().get()) {
+                            if (!activePrefs.showReadingMode().get()) {
                                 menuToggleToast = toast(stringRes)
                             }
                         },
@@ -530,7 +672,7 @@ class ReaderActivity : BaseActivity() {
         if (visible) {
             windowInsetsController.show(WindowInsetsCompat.Type.systemBars())
         } else {
-            if (readerPreferences.fullscreen().get()) {
+            if (activeReaderPreferences().fullscreen().get()) {
                 windowInsetsController.hide(WindowInsetsCompat.Type.systemBars())
                 windowInsetsController.systemBarsBehavior =
                     WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -560,10 +702,14 @@ class ReaderActivity : BaseActivity() {
             binding.viewerContainer.removeAllViews()
         }
         viewModel.onViewerLoaded(newViewer)
-        updateViewerInset(readerPreferences.fullscreen().get())
+        when (newViewer) {
+            is PagerViewer -> viewModel.state.value.cropBordersPaged?.let(newViewer.config::setCropBorders)
+            is WebtoonViewer -> viewModel.state.value.cropBordersWebtoon?.let(newViewer.config::setCropBorders)
+        }
+        updateViewerInset(activeReaderPreferences().fullscreen().get())
         binding.viewerContainer.addView(newViewer.getView())
 
-        if (readerPreferences.showReadingMode().get()) {
+        if (activeReaderPreferences().showReadingMode().get()) {
             showReadingModeToast(viewModel.getMangaReadingMode())
         }
 
@@ -592,6 +738,14 @@ class ReaderActivity : BaseActivity() {
             val intent = WebViewActivity.newIntent(this@ReaderActivity, it, source.id, manga.title)
             startActivity(intent)
         }
+    }
+
+    private fun openSourceInWebView(target: ReaderViewModel.SourcePauseTarget) {
+        val manga = viewModel.manga ?: return
+        val source = viewModel.getSource() ?: return
+        val url = viewModel.getSourcePauseUrl(target, assistUrl) ?: return
+        val intent = WebViewActivity.newIntent(this@ReaderActivity, url, source.id, manga.title)
+        startActivity(intent)
     }
 
     private fun openChapterInBrowser() {
@@ -639,6 +793,13 @@ class ReaderActivity : BaseActivity() {
      */
     private fun setInitialChapterError(error: Throwable) {
         logcat(LogPriority.ERROR, error)
+        if (error is ContentConflictException) {
+            if (!isFinishing) {
+                finish()
+                toast(AYMR.strings.content_session_conflict_requires_resolution)
+            }
+            return
+        }
         if (error.isSourceAccessError() && viewModel.showSourcePausedDialog()) {
             loadingIndicator?.hide()
             return
@@ -722,6 +883,10 @@ class ReaderActivity : BaseActivity() {
      */
     fun requestPreloadChapter(chapter: ReaderChapter) {
         lifecycleScope.launchIO { viewModel.preload(chapter) }
+    }
+
+    fun retryPreloadChapter(chapter: ReaderChapter) {
+        viewModel.retryChapterPreload(chapter)
     }
 
     /**
@@ -858,7 +1023,8 @@ class ReaderActivity : BaseActivity() {
          * Initializes the reader subscriptions.
          */
         init {
-            readerPreferences.readerTheme().changes()
+            activeReaderPreferencesFlow
+                .flatMapLatest { it.readerTheme().changes() }
                 .onEach { theme ->
                     binding.readerContainer.setBackgroundColor(
                         when (theme) {
@@ -875,23 +1041,33 @@ class ReaderActivity : BaseActivity() {
                 .onEach { setDisplayProfile(it) }
                 .launchIn(lifecycleScope)
 
-            readerPreferences.cutoutShort().changes()
+            activeReaderPreferencesFlow
+                .flatMapLatest { it.cutoutShort().changes() }
                 .onEach(::setCutoutShort)
                 .launchIn(lifecycleScope)
 
-            readerPreferences.keepScreenOn().changes()
+            activeReaderPreferencesFlow
+                .flatMapLatest { it.keepScreenOn().changes() }
                 .onEach(::setKeepScreenOn)
                 .launchIn(lifecycleScope)
 
-            readerPreferences.customBrightness().changes()
+            activeReaderPreferencesFlow
+                .flatMapLatest { it.customBrightness().changes() }
                 .onEach(::setCustomBrightness)
                 .launchIn(lifecycleScope)
 
-            merge(readerPreferences.grayscale().changes(), readerPreferences.invertedColors().changes())
-                .onEach { setLayerPaint(readerPreferences.grayscale().get(), readerPreferences.invertedColors().get()) }
+            activeReaderPreferencesFlow
+                .flatMapLatest { prefs ->
+                    merge(prefs.grayscale().changes(), prefs.invertedColors().changes())
+                }
+                .onEach {
+                    val prefs = activeReaderPreferences()
+                    setLayerPaint(prefs.grayscale().get(), prefs.invertedColors().get())
+                }
                 .launchIn(lifecycleScope)
 
-            readerPreferences.fullscreen().changes()
+            activeReaderPreferencesFlow
+                .flatMapLatest { it.fullscreen().changes() }
                 .onEach(::updateViewerInset)
                 .launchIn(lifecycleScope)
         }
@@ -954,7 +1130,8 @@ class ReaderActivity : BaseActivity() {
          */
         private fun setCustomBrightness(enabled: Boolean) {
             if (enabled) {
-                readerPreferences.customBrightnessValue().changes()
+                activeReaderPreferencesFlow
+                    .flatMapLatest { it.customBrightnessValue().changes() }
                     .sample(100)
                     .onEach(::setCustomBrightnessValue)
                     .launchIn(lifecycleScope)

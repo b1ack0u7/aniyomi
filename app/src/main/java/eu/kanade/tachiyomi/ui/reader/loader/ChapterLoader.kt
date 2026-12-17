@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.ui.reader.loader
 
 import android.content.Context
+import eu.kanade.tachiyomi.data.cache.InMemoryPageImageStore
 import eu.kanade.tachiyomi.data.download.manga.MangaDownloadManager
 import eu.kanade.tachiyomi.data.download.manga.MangaDownloadProvider
 import eu.kanade.tachiyomi.source.MangaSource
@@ -29,9 +30,16 @@ class ChapterLoader(
     private val manga: Manga,
     private val source: MangaSource,
     private val canLoadAhead: () -> Boolean = { false },
+    private val privateSession: Boolean = false,
+    private val onSourceRecovered: (() -> Unit)? = null,
 ) {
 
     private val readerPreferences: ReaderPreferences by injectLazy()
+    private val privateImageStore = if (privateSession) InMemoryPageImageStore() else null
+
+    fun clearPrivateCache() {
+        privateImageStore?.evictAll()
+    }
 
     /**
      * Assigns the chapter's page loader and loads the its pages. Returns immediately if the chapter
@@ -44,7 +52,7 @@ class ChapterLoader(
 
         chapter.state = ReaderChapter.State.Loading
         withIOContext {
-            logcat { "Loading pages for ${chapter.chapter.name}" }
+            if (!privateSession) logcat { "Loading pages for ${chapter.chapter.name}" }
             try {
                 val loader = getPageLoader(chapter)
                 chapter.pageLoader = loader
@@ -104,7 +112,14 @@ class ChapterLoader(
                     is Format.Epub -> EpubPageLoader(format.file.epubReader(context))
                 }
             }
-            source is HttpSource -> HttpPageLoader(chapter, source, canLoadAhead = canLoadAhead)
+            source is HttpSource -> HttpPageLoader(
+                chapter = chapter,
+                source = source,
+                canLoadAhead = canLoadAhead,
+                onSourceRecovered = onSourceRecovered,
+                privateSession = privateSession,
+                imageStore = privateImageStore,
+            )
             source is StubMangaSource -> error(
                 context.stringResource(MR.strings.source_not_installed, source.toString()),
             )

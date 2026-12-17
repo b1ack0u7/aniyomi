@@ -4,7 +4,6 @@ import eu.kanade.domain.items.chapter.model.toDbChapter
 import eu.kanade.tachiyomi.data.database.models.manga.Chapter
 import eu.kanade.tachiyomi.ui.reader.loader.PageLoader
 import kotlinx.coroutines.flow.MutableStateFlow
-import tachiyomi.core.common.util.system.logcat
 
 data class ReaderChapter(val chapter: Chapter) {
 
@@ -33,9 +32,6 @@ data class ReaderChapter(val chapter: Chapter) {
     fun unref() {
         references--
         if (references == 0) {
-            if (pageLoader != null) {
-                logcat { "Recycling chapter ${chapter.name}" }
-            }
             pageLoader?.recycle()
             pageLoader = null
             state = State.Wait

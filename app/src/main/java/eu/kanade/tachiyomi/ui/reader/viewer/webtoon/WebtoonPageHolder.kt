@@ -205,7 +205,7 @@ class WebtoonPageHolder(
                 removeErrorLayout()
             }
         } catch (e: Throwable) {
-            logcat(LogPriority.ERROR, e)
+            if (!viewer.activity.viewModel.incognitoMode) logcat(LogPriority.ERROR, e)
             withUIContext {
                 setError()
             }
@@ -290,7 +290,11 @@ class WebtoonPageHolder(
         if (imageUrl != null) {
             if (imageUrl.startsWith("http", true)) {
                 errorLayout?.actionOpenInWebView?.setOnClickListener {
-                    val intent = WebViewActivity.newIntent(context, imageUrl)
+                    val intent = WebViewActivity.newIntent(
+                        context = context,
+                        url = imageUrl,
+                        sourceId = viewer.activity.viewModel.manga?.source,
+                    )
                     context.startActivity(intent)
                 }
             }

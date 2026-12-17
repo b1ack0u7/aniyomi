@@ -11,9 +11,12 @@ import androidx.core.net.toUri
 import eu.kanade.presentation.webview.WebViewScreenContent
 import eu.kanade.tachiyomi.R
 import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
+import eu.kanade.tachiyomi.data.library.LibraryUpdateType
 import eu.kanade.tachiyomi.network.NetworkHelper
+import eu.kanade.tachiyomi.network.SourceRequestCoordinator
 import eu.kanade.tachiyomi.source.online.HttpSource
 import eu.kanade.tachiyomi.ui.base.activity.BaseActivity
+import eu.kanade.tachiyomi.ui.reader.loader.SourcePageLoadCoordinator
 import eu.kanade.tachiyomi.util.system.WebViewUtil
 import eu.kanade.tachiyomi.util.system.openInBrowser
 import eu.kanade.tachiyomi.util.system.toShareIntent
@@ -34,8 +37,12 @@ class WebViewActivity : BaseActivity() {
     private val sourceManager: MangaSourceManager by injectLazy()
     private val animeSourceManager: AnimeSourceManager by injectLazy()
     private val network: NetworkHelper by injectLazy()
+    private val sourceRequests: SourceRequestCoordinator by injectLazy()
 
     private var assistUrl: String? = null
+    private var sourceId: Long? = null
+    private var isAnime: Boolean = false
+    private var challengeResumed: Boolean = false
 
     init {
         registerSecureActivity(this)
@@ -62,8 +69,10 @@ class WebViewActivity : BaseActivity() {
 
         val url = intent.extras?.getString(URL_KEY) ?: return
         assistUrl = url
-        val sourceId = intent.extras?.getLong(SOURCE_KEY)
+        val sourceId = extractSourceId(intent)
         val isAnime = intent.getBooleanExtra(ANIME_KEY, false)
+        this.sourceId = sourceId
+        this.isAnime = isAnime
         var headers = emptyMap<String, String>()
         var headersHost: String? = null
         try {
@@ -103,6 +112,7 @@ class WebViewActivity : BaseActivity() {
     }
 
     override fun finish() {
+        resumeSourceChallenge()
         super.finish()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             overrideActivityTransition(
@@ -113,6 +123,23 @@ class WebViewActivity : BaseActivity() {
         } else {
             @Suppress("DEPRECATION")
             overridePendingTransition(R.anim.shared_axis_x_pop_enter, R.anim.shared_axis_x_pop_exit)
+        }
+    }
+
+    override fun onDestroy() {
+        if (isFinishing) {
+            resumeSourceChallenge()
+        }
+        super.onDestroy()
+    }
+
+    private fun resumeSourceChallenge() {
+        if (challengeResumed) return
+        challengeResumed = true
+        val id = sourceId ?: return
+        val type = if (isAnime) LibraryUpdateType.ANIME else LibraryUpdateType.MANGA
+        if (sourceRequests.resumeChallenge(type, id) && !isAnime) {
+            SourcePageLoadCoordinator.instance.enterRecoveryProbe(id)
         }
     }
 
@@ -139,6 +166,9 @@ class WebViewActivity : BaseActivity() {
         private const val TITLE_KEY = "title_key"
         private const val ANIME_KEY = "anime_key"
 
+        internal fun extractSourceId(intent: Intent): Long? =
+            if (intent.hasExtra(SOURCE_KEY)) intent.getLongExtra(SOURCE_KEY, -1L).takeIf { it != -1L } else null
+
         fun newIntent(
             context: Context,
             url: String,
@@ -149,7 +179,9 @@ class WebViewActivity : BaseActivity() {
             return Intent(context, WebViewActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
                 putExtra(URL_KEY, url)
-                putExtra(SOURCE_KEY, sourceId)
+                if (sourceId != null) {
+                    putExtra(SOURCE_KEY, sourceId)
+                }
                 putExtra(TITLE_KEY, title)
                 putExtra(ANIME_KEY, isAnime)
             }

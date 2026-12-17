@@ -15,14 +15,14 @@ import tachiyomi.core.common.util.lang.causeChain
 
 internal fun Throwable?.isSourceAccessError(): Boolean {
     val causes = this?.causeChain() ?: return false
-    return causes.none { it is CloudflareChallengeException } &&
-        causes.any {
-            when (it) {
-                is SourceRequestPausedException -> it.forbidden || it.rateLimited
-                is HttpException -> it.code in setOf(403, 429)
-                else -> false
-            }
+    return causes.any {
+        when (it) {
+            is CloudflareChallengeException -> true
+            is SourceRequestPausedException -> it.forbidden || it.rateLimited || it.challenge || it.temporaryCooldown
+            is HttpException -> it.code in setOf(403, 429)
+            else -> false
         }
+    }
 }
 
 internal suspend fun ReaderPage.collectSourceAccessWarnings(

@@ -42,6 +42,15 @@ class PagerConfig(
     var imageCropBorders = false
         private set
 
+    private var cropBordersOverride: Boolean? = null
+
+    fun setCropBorders(enabled: Boolean) {
+        cropBordersOverride = enabled
+        if (imageCropBorders == enabled) return
+        imageCropBorders = enabled
+        imagePropertyChangedListener?.invoke()
+    }
+
     var navigateToPan = false
         private set
 
@@ -65,7 +74,7 @@ class PagerConfig(
             .register({ zoomTypeFromPreference(it) }, { imagePropertyChangedListener?.invoke() })
 
         readerPreferences.cropBorders()
-            .register({ imageCropBorders = it }, { imagePropertyChangedListener?.invoke() })
+            .register({ imageCropBorders = cropBordersOverride ?: it }, { imagePropertyChangedListener?.invoke() })
 
         readerPreferences.navigateToPan()
             .register({ navigateToPan = it })

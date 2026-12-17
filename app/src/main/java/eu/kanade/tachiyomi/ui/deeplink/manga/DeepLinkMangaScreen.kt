@@ -2,8 +2,12 @@ package eu.kanade.tachiyomi.ui.deeplink.manga
 
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import cafe.adriel.voyager.core.model.rememberScreenModel
@@ -32,6 +36,38 @@ class DeepLinkMangaScreen(
             DeepLinkMangaScreenModel(query = query)
         }
         val state by screenModel.state.collectAsState()
+        var handled by remember { mutableStateOf(false) }
+
+        LaunchedEffect(state) {
+            if (handled || navigator.lastItem != this@DeepLinkMangaScreen) return@LaunchedEffect
+            when (val currentState = state) {
+                is DeepLinkMangaScreenModel.State.Loading -> Unit
+                is DeepLinkMangaScreenModel.State.NoResults -> {
+                    handled = true
+                    navigator.replace(GlobalMangaSearchScreen(query))
+                }
+                is DeepLinkMangaScreenModel.State.Result -> {
+                    handled = true
+                    if (currentState.chapterId == null) {
+                        navigator.replace(
+                            MangaScreen(
+                                currentState.manga.id,
+                                true,
+                            ),
+                        )
+                    } else {
+                        navigator.pop()
+                        ReaderActivity.newIntent(
+                            context,
+                            currentState.manga.id,
+                            currentState.chapterId,
+                            sourceId = currentState.manga.source,
+                        ).also(context::startActivity)
+                    }
+                }
+            }
+        }
+
         Scaffold(
             topBar = { scrollBehavior ->
                 AppBar(
@@ -41,31 +77,8 @@ class DeepLinkMangaScreen(
                 )
             },
         ) { contentPadding ->
-            when (state) {
-                is DeepLinkMangaScreenModel.State.Loading -> {
-                    LoadingScreen(Modifier.padding(contentPadding))
-                }
-                is DeepLinkMangaScreenModel.State.NoResults -> {
-                    navigator.replace(GlobalMangaSearchScreen(query))
-                }
-                is DeepLinkMangaScreenModel.State.Result -> {
-                    val resultState = state as DeepLinkMangaScreenModel.State.Result
-                    if (resultState.chapterId == null) {
-                        navigator.replace(
-                            MangaScreen(
-                                resultState.manga.id,
-                                true,
-                            ),
-                        )
-                    } else {
-                        navigator.pop()
-                        ReaderActivity.newIntent(
-                            context,
-                            resultState.manga.id,
-                            resultState.chapterId,
-                        ).also(context::startActivity)
-                    }
-                }
+            if (state is DeepLinkMangaScreenModel.State.Loading) {
+                LoadingScreen(Modifier.padding(contentPadding))
             }
         }
     }

@@ -16,14 +16,11 @@ import eu.kanade.tachiyomi.ui.reader.ReaderActivity
 import eu.kanade.tachiyomi.ui.reader.model.ChapterTransition
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
 import eu.kanade.tachiyomi.ui.reader.model.ViewerChapters
-import eu.kanade.tachiyomi.ui.reader.setting.ReaderPreferences
 import eu.kanade.tachiyomi.ui.reader.viewer.Viewer
 import eu.kanade.tachiyomi.ui.reader.viewer.ViewerNavigation.NavigationRegion
 import kotlinx.coroutines.MainScope
 import kotlinx.coroutines.cancel
 import tachiyomi.core.common.util.system.logcat
-import uy.kohesive.injekt.Injekt
-import uy.kohesive.injekt.api.get
 import uy.kohesive.injekt.injectLazy
 import kotlin.math.max
 import kotlin.math.min
@@ -60,7 +57,7 @@ class WebtoonViewer(val activity: ReaderActivity, val isContinuous: Boolean = tr
     /**
      * Configuration used by this viewer, like allow taps, or crop image borders.
      */
-    val config = WebtoonConfig(scope)
+    val config = WebtoonConfig(scope, activity.activeReaderPreferences())
 
     /**
      * Adapter of the recycler view.
@@ -73,7 +70,7 @@ class WebtoonViewer(val activity: ReaderActivity, val isContinuous: Boolean = tr
     private var currentPage: Any? = null
 
     private val threshold: Int =
-        Injekt.get<ReaderPreferences>()
+        activity.activeReaderPreferences()
             .readerHideThreshold()
             .get()
             .threshold
@@ -207,17 +204,25 @@ class WebtoonViewer(val activity: ReaderActivity, val isContinuous: Boolean = tr
      */
     private fun onPageSelected(page: ReaderPage, allowPreload: Boolean) {
         val pages = page.chapter.pages ?: return
-        logcat { "onPageSelected: ${page.number}/${pages.size}" }
+        if (!activity.viewModel.incognitoMode) logcat { "onPageSelected: ${page.number}/${pages.size}" }
         activity.onPageSelected(page)
 
         // Preload next chapter once we're within the last 5 pages of the current chapter
         val inPreloadRange = pages.size - page.number < 5
         if (inPreloadRange && allowPreload && page.chapter == adapter.currentChapter) {
-            logcat { "Request preload next chapter because we're at page ${page.number} of ${pages.size}" }
+            if (!activity.viewModel.incognitoMode) {
+                logcat {
+                    "Request preload next chapter because we're at page ${page.number} of ${pages.size}"
+                }
+            }
             val nextItem = adapter.items.getOrNull(adapter.items.size - 1)
             val transitionChapter = (nextItem as? ChapterTransition.Next)?.to ?: (nextItem as?ReaderPage)?.chapter
             if (transitionChapter != null) {
-                logcat { "Requesting to preload chapter ${transitionChapter.chapter.chapter_number}" }
+                if (!activity.viewModel.incognitoMode) {
+                    logcat {
+                        "Requesting to preload chapter ${transitionChapter.chapter.chapter_number}"
+                    }
+                }
                 activity.requestPreloadChapter(transitionChapter)
             }
         }
@@ -228,10 +233,14 @@ class WebtoonViewer(val activity: ReaderActivity, val isContinuous: Boolean = tr
      * preload of the destination chapter of the transition.
      */
     private fun onTransitionSelected(transition: ChapterTransition) {
-        logcat { "onTransitionSelected: $transition" }
+        if (!activity.viewModel.incognitoMode) logcat { "onTransitionSelected: $transition" }
         val toChapter = transition.to
         if (toChapter != null) {
-            logcat { "Request preload destination chapter because we're on the transition" }
+            if (!activity.viewModel.incognitoMode) {
+                logcat {
+                    "Request preload destination chapter because we're on the transition"
+                }
+            }
             activity.requestPreloadChapter(toChapter)
         }
     }
@@ -244,7 +253,7 @@ class WebtoonViewer(val activity: ReaderActivity, val isContinuous: Boolean = tr
         adapter.setChapters(chapters, forceTransition)
 
         if (recycler.isGone) {
-            logcat { "Recycler first layout" }
+            if (!activity.viewModel.incognitoMode) logcat { "Recycler first layout" }
             val pages = chapters.currChapter.pages ?: return
             moveToPage(pages[min(chapters.currChapter.requestedPage, pages.lastIndex)])
             recycler.isVisible = true
@@ -262,7 +271,7 @@ class WebtoonViewer(val activity: ReaderActivity, val isContinuous: Boolean = tr
                 onScrolled(pos = position)
             }
         } else {
-            logcat { "Page $page not found in adapter" }
+            if (!activity.viewModel.incognitoMode) logcat { "Page $page not found in adapter" }
         }
     }
 

@@ -44,7 +44,7 @@ abstract class PagerViewer(val activity: ReaderActivity) : Viewer {
     /**
      * Configuration used by the pager, like allow taps, scale mode on images, page transitions...
      */
-    val config = PagerConfig(this, scope)
+    val config = PagerConfig(this, scope, activity.activeReaderPreferences())
 
     /**
      * Adapter of the pager.
@@ -224,7 +224,7 @@ abstract class PagerViewer(val activity: ReaderActivity) : Viewer {
      */
     private fun onReaderPageSelected(page: ReaderPage, allowPreload: Boolean, forward: Boolean) {
         val pages = page.chapter.pages ?: return
-        logcat { "onReaderPageSelected: ${page.number}/${pages.size}" }
+        if (!activity.viewModel.incognitoMode) logcat { "onReaderPageSelected: ${page.number}/${pages.size}" }
         activity.onPageSelected(page)
 
         // Notify holder of page change
@@ -238,7 +238,11 @@ abstract class PagerViewer(val activity: ReaderActivity) : Viewer {
         // Preload next chapter once we're within the last 5 pages of the current chapter
         val inPreloadRange = pages.size - page.number < 5
         if (inPreloadRange && allowPreload && page.chapter == adapter.currentChapter) {
-            logcat { "Request preload next chapter because we're at page ${page.number} of ${pages.size}" }
+            if (!activity.viewModel.incognitoMode) {
+                logcat {
+                    "Request preload next chapter because we're at page ${page.number} of ${pages.size}"
+                }
+            }
             adapter.nextTransition?.to?.let(activity::requestPreloadChapter)
         }
     }
@@ -248,10 +252,14 @@ abstract class PagerViewer(val activity: ReaderActivity) : Viewer {
      * preload of the destination chapter of the transition.
      */
     private fun onTransitionSelected(transition: ChapterTransition) {
-        logcat { "onTransitionSelected: $transition" }
+        if (!activity.viewModel.incognitoMode) logcat { "onTransitionSelected: $transition" }
         val toChapter = transition.to
         if (toChapter != null) {
-            logcat { "Request preload destination chapter because we're on the transition" }
+            if (!activity.viewModel.incognitoMode) {
+                logcat {
+                    "Request preload destination chapter because we're on the transition"
+                }
+            }
             activity.requestPreloadChapter(toChapter)
         } else if (transition is ChapterTransition.Next) {
             // No more chapters, show menu because the user is probably going to close the reader
@@ -283,7 +291,7 @@ abstract class PagerViewer(val activity: ReaderActivity) : Viewer {
 
         // Layout the pager once a chapter is being set
         if (pager.isGone) {
-            logcat { "Pager first layout" }
+            if (!activity.viewModel.incognitoMode) logcat { "Pager first layout" }
             val pages = chapters.currChapter.pages ?: return
             moveToPage(pages[min(chapters.currChapter.requestedPage, pages.lastIndex)])
             pager.isVisible = true
@@ -303,7 +311,7 @@ abstract class PagerViewer(val activity: ReaderActivity) : Viewer {
                 onPageChange(position)
             }
         } else {
-            logcat { "Page $page not found in adapter" }
+            if (!activity.viewModel.incognitoMode) logcat { "Page $page not found in adapter" }
         }
     }
 

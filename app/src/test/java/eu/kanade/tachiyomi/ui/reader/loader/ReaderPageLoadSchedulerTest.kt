@@ -3,17 +3,21 @@ package eu.kanade.tachiyomi.ui.reader.loader
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.ui.reader.model.ReaderPage
 import io.kotest.matchers.shouldBe
+import io.kotest.matchers.types.shouldBeInstanceOf
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.jupiter.api.Test
+import java.net.SocketTimeoutException
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ReaderPageLoadSchedulerTest {
@@ -490,6 +494,208 @@ class ReaderPageLoadSchedulerTest {
         advanceTimeBy(30_000)
         runCurrent()
         starts.toSet() shouldBe (9..14).toSet()
+    }
+
+    @Test
+    fun `manual retry bypasses loadCached and passes forceRefresh true`() = runTest {
+        val pages = pages(1)
+        val coordinator = ReaderPageLoadCoordinator { testScheduler.currentTime }
+        var cachedHits = 0
+        val forceFlags = mutableListOf<Boolean>()
+        val scheduler = ReaderPageLoadScheduler(
+            scope = backgroundScope,
+            sourceId = 1,
+            canLoadAhead = { true },
+            coordinator = coordinator,
+            requiresNetwork = { false },
+            loadCached = {
+                cachedHits++
+                it.status = Page.State.READY
+                true
+            },
+            load = { page, forceRefresh ->
+                forceFlags += forceRefresh
+                page.status = Page.State.READY
+            },
+        )
+
+        scheduler.schedule(pages, 0)
+        runCurrent()
+        cachedHits shouldBe 1
+        forceFlags shouldBe emptyList()
+
+        scheduler.retry(pages[0])
+        runCurrent()
+        cachedHits shouldBe 1
+        forceFlags shouldBe listOf(true)
+    }
+
+    @Test
+    fun `duplicate rapid retry taps do not cancel or duplicate an active manual retry`() = runTest {
+        val pages = pages(1).onEach { it.status = Page.State.ERROR }
+        val release = CompletableDeferred<Unit>()
+        var starts = 0
+        val scheduler = scheduler {
+            starts++
+            it.status = Page.State.DOWNLOAD_IMAGE
+            release.await()
+            it.status = Page.State.READY
+        }
+
+        scheduler.retry(pages[0])
+        runCurrent()
+        starts shouldBe 1
+
+        repeat(4) { scheduler.retry(pages[0]) }
+        runCurrent()
+        starts shouldBe 1
+
+        release.complete(Unit)
+        runCurrent()
+        starts shouldBe 1
+        pages[0].status shouldBe Page.State.READY
+    }
+
+    @Test
+    fun `manual retries enforce per-page exponential backoff and per-source minimum spacing`() = runTest {
+        val pages = pages(2)
+        val coordinator = ReaderPageLoadCoordinator { testScheduler.currentTime }
+        var failPage0 = true
+        val startTimes = mutableListOf<Pair<Int, Long>>()
+        val scheduler = scheduler(coordinator = coordinator) {
+            startTimes += it.index to testScheduler.currentTime
+            it.status = if (it.index == 0 && failPage0) Page.State.ERROR else Page.State.READY
+        }
+
+        // Initial load of page 0 fails at t=0 -> failure #1 -> 1s backoff
+        scheduler.schedule(pages, 0)
+        runCurrent()
+        startTimes shouldBe listOf(0 to 0L)
+
+        // Retry #1 waits 1s (t=1000), fails -> failure #2 -> 2s backoff
+        scheduler.retry(pages[0])
+        advanceTimeBy(999)
+        runCurrent()
+        startTimes.count { it.first == 0 } shouldBe 1
+        advanceTimeBy(1)
+        runCurrent()
+        startTimes.last { it.first == 0 } shouldBe (0 to 1_000L)
+
+        // Retry #2 waits 2s (t=3000), fails -> failure #3 -> 4s backoff
+        scheduler.retry(pages[0])
+        advanceTimeBy(1_999)
+        runCurrent()
+        startTimes.count { it.first == 0 } shouldBe 2
+        advanceTimeBy(1)
+        runCurrent()
+        startTimes.last { it.first == 0 } shouldBe (0 to 3_000L)
+
+        // Retry #3 waits 4s (t=7000), fails -> failure #4 -> 8s backoff
+        scheduler.retry(pages[0])
+        advanceTimeBy(3_999)
+        runCurrent()
+        startTimes.count { it.first == 0 } shouldBe 3
+        advanceTimeBy(1)
+        runCurrent()
+        startTimes.last { it.first == 0 } shouldBe (0 to 7_000L)
+
+        // Retry #4 waits 8s (t=15000), succeeds -> resets page 0 backoff
+        failPage0 = false
+        scheduler.retry(pages[0])
+        advanceTimeBy(7_999)
+        runCurrent()
+        startTimes.count { it.first == 0 } shouldBe 4
+        advanceTimeBy(1)
+        runCurrent()
+        startTimes.last { it.first == 0 } shouldBe (0 to 15_000L)
+        pages[0].status shouldBe Page.State.READY
+
+        // Per-source manual retry pacing enforces 1s gap before retrying another page
+        scheduler.retry(pages[1])
+        advanceTimeBy(999)
+        runCurrent()
+        startTimes.count { it.first == 1 && it.second >= 15_000L } shouldBe 0
+        advanceTimeBy(1)
+        runCurrent()
+        startTimes.last { it.first == 1 } shouldBe (1 to 16_000L)
+    }
+
+    @Test
+    fun `recovery probe mode limits concurrency to one foreground transfer and pauses background preloads`() = runTest {
+        val coordinator = ReaderPageLoadCoordinator { testScheduler.currentTime }
+        coordinator.enterRecoveryProbe(1)
+
+        val fg1Release = CompletableDeferred<Unit>()
+        val fg2Release = CompletableDeferred<Unit>()
+        var fgRunning = 0
+        var fgPeak = 0
+        var bgStarted = false
+
+        val fg1 = launch {
+            coordinator.withPermit(1, foreground = true) {
+                fgRunning++
+                fgPeak = maxOf(fgPeak, fgRunning)
+                fg1Release.await()
+                fgRunning--
+            }
+        }
+        val fg2 = launch {
+            coordinator.withPermit(1, foreground = true) {
+                fgRunning++
+                fgPeak = maxOf(fgPeak, fgRunning)
+                fg2Release.await()
+                fgRunning--
+            }
+        }
+        val bg = launch {
+            coordinator.withPermit(1, foreground = false) {
+                bgStarted = true
+            }
+        }
+
+        runCurrent()
+        advanceTimeBy(5_000)
+        runCurrent()
+        fgRunning shouldBe 1
+        fgPeak shouldBe 1
+        bgStarted shouldBe false
+
+        fg1Release.complete(Unit)
+        runCurrent()
+        fg1.join()
+        fgRunning shouldBe 1
+        fgPeak shouldBe 1
+        bgStarted shouldBe false
+
+        fg2Release.complete(Unit)
+        runCurrent()
+        fg2.join()
+        coordinator.completeRecoveryProbe(1) shouldBe true
+        coordinator.completeRecoveryProbe(1) shouldBe false
+
+        advanceTimeBy(1_000)
+        runCurrent()
+        bg.join()
+        bgStarted shouldBe true
+    }
+
+    @Test
+    fun `timeout cancellation marks page as error with SocketTimeoutException instead of queue`() = runTest {
+        val pages = pages(1)
+        val coordinator = ReaderPageLoadCoordinator { testScheduler.currentTime }
+        val scheduler = scheduler(coordinator = coordinator) {
+            withTimeout(100) { delay(500) }
+        }
+
+        scheduler.schedule(pages, 0)
+        advanceTimeBy(100)
+        runCurrent()
+
+        pages[0].status shouldBe Page.State.ERROR
+        pages[0].errorFlow.value.shouldBeInstanceOf<SocketTimeoutException>()
+        var permitAcquired = false
+        coordinator.withPermit(1, foreground = true) { permitAcquired = true }
+        permitAcquired shouldBe true
     }
 
     private fun TestScope.scheduler(

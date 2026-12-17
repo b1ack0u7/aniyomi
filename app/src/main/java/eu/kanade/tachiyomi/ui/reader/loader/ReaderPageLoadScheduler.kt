@@ -6,13 +6,17 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
 
 internal class ReaderPageLoadScheduler(
@@ -22,25 +26,48 @@ internal class ReaderPageLoadScheduler(
     private val coordinator: ReaderPageLoadCoordinator = SourcePageLoadCoordinator.instance,
     private val requiresNetwork: (ReaderPage) -> Boolean = { true },
     private val loadCached: ((ReaderPage) -> Boolean)? = null,
-    private val load: suspend (ReaderPage) -> Unit,
+    private val load: suspend (ReaderPage, Boolean) -> Unit,
 ) {
+    constructor(
+        scope: CoroutineScope,
+        sourceId: Long,
+        canLoadAhead: () -> Boolean,
+        coordinator: ReaderPageLoadCoordinator,
+        requiresNetwork: (ReaderPage) -> Boolean,
+        loadCached: ((ReaderPage) -> Boolean)?,
+        load: suspend (ReaderPage) -> Unit,
+    ) : this(
+        scope = scope,
+        sourceId = sourceId,
+        canLoadAhead = canLoadAhead,
+        coordinator = coordinator,
+        requiresNetwork = requiresNetwork,
+        loadCached = loadCached,
+        load = { page, _ -> load(page) },
+    )
+
     private val lock = Any()
     private val downloads = mutableMapOf<Int, Load>()
     private val pendingLoads = mutableMapOf<Int, MutableSet<Job>>()
+    private val consecutiveFailures = mutableMapOf<Int, Int>()
+    private val nextRetryAt = mutableMapOf<Int, Long>()
     private var planningJob: Job? = null
     private var plan: Plan? = null
     private var focusedIndex: Int? = null
     private var plannedIndices: Set<Int> = emptySet()
 
-    suspend fun loadPage(pages: List<ReaderPage>, index: Int) {
+    suspend fun loadPage(pages: List<ReaderPage>, index: Int, forceReload: Boolean = false) {
         if (index !in pages.indices) return
         synchronized(lock) {
-            focusedIndex?.let { schedule(pages, it) }
+            if (forceReload) {
+                launchOnce(pages[index], foreground = index == focusedIndex)
+            }
+            focusedIndex?.let { schedule(pages, it, forceReplan = forceReload) }
         }
         awaitCancellation()
     }
 
-    fun schedule(pages: List<ReaderPage>, index: Int) {
+    fun schedule(pages: List<ReaderPage>, index: Int, forceReplan: Boolean = false) {
         if (index !in pages.indices) return
         synchronized(lock) {
             focusedIndex = index
@@ -50,7 +77,7 @@ internal class ReaderPageLoadScheduler(
                     .values.forEach { it.job.cancel() }
             }
             launchOnce(pages[index], foreground = true)
-            if (plan == nextPlan && planningJob?.isActive == true) return
+            if (!forceReplan && plan == nextPlan && planningJob?.isActive == true) return
             plan = nextPlan
             val ordered = buildList {
                 add(pages[index])
@@ -81,7 +108,11 @@ internal class ReaderPageLoadScheduler(
 
     fun retry(page: ReaderPage) {
         synchronized(lock) {
-            downloads[page.index]?.job?.cancel()
+            val previous = downloads[page.index]
+            if (previous != null && previous.isManualRetry && !previous.job.isCancelled && !previous.job.isCompleted) {
+                return
+            }
+            previous?.job?.cancel()
             page.status = Page.State.QUEUE
             launchOnce(page, foreground = true, retry = true)
         }
@@ -106,27 +137,48 @@ internal class ReaderPageLoadScheduler(
         }
         val predecessors = pendingLoads[page.index].orEmpty().filterNot { it.isCompleted }
         if (!retry && predecessors.isEmpty() && page.status != Page.State.QUEUE) return null
-        val request = Load(foreground)
+        val request = Load(foreground, isManualRetry = retry)
+        val pageRetryAt = if (retry) nextRetryAt[page.index] ?: 0L else 0L
         val job = scope.launch(start = CoroutineStart.LAZY) {
             predecessors.joinAll()
             try {
                 coroutineContext.ensureActive()
-                val network = requiresNetwork(page)
-                // A cache hit can disappear before loading; a miss still needs network admission.
-                if (!network && loadCached?.invoke(page) == true) return@launch
+                val network = retry || requiresNetwork(page)
+                // A cache hit can disappear before loading; a miss or explicit retry still needs network admission.
+                if (!retry && !network && loadCached?.invoke(page) == true) return@launch
                 val begin = {
                     synchronized(lock) {
                         coroutineContext.ensureActive()
                         request.started = true
                     }
                 }
+                val runLoad: suspend () -> Unit = {
+                    load(page, retry)
+                    recordPageOutcome(page)
+                }
                 if (network || loadCached != null) {
-                    coordinator.withPermit(sourceId, foreground, begin) { load(page) }
+                    coordinator.withPermit(
+                        sourceId = sourceId,
+                        foreground = foreground,
+                        onStart = begin,
+                        manualRetry = retry,
+                        minStartAt = pageRetryAt,
+                        block = runLoad,
+                    )
                 } else {
                     begin()
-                    load(page)
+                    runLoad()
                 }
             } catch (e: CancellationException) {
+                if (e is TimeoutCancellationException) {
+                    page.stream = null
+                    page.errorFlow.value = SocketTimeoutException(e.message ?: "Image transfer timed out").apply {
+                        initCause(e)
+                    }
+                    page.status = Page.State.ERROR
+                    recordPageOutcome(page)
+                    return@launch
+                }
                 page.stream = null
                 page.status = Page.State.QUEUE
                 throw e
@@ -148,11 +200,38 @@ internal class ReaderPageLoadScheduler(
         return job
     }
 
+    private fun recordPageOutcome(page: ReaderPage) {
+        synchronized(lock) {
+            when (page.status) {
+                Page.State.READY -> {
+                    consecutiveFailures.remove(page.index)
+                    nextRetryAt.remove(page.index)
+                }
+                Page.State.ERROR -> {
+                    val failures = ((consecutiveFailures[page.index] ?: 0) + 1).coerceAtMost(4)
+                    consecutiveFailures[page.index] = failures
+                    nextRetryAt[page.index] = coordinator.currentTimeMillis() + retryBackoffMillis(failures)
+                }
+                else -> Unit
+            }
+        }
+    }
+
     private data class Plan(val pages: List<ReaderPage>, val index: Int, val loadAhead: Boolean)
 
-    private class Load(val foreground: Boolean) {
+    private class Load(val foreground: Boolean, val isManualRetry: Boolean = false) {
         lateinit var job: Job
         var started = false
+    }
+
+    companion object {
+        internal fun retryBackoffMillis(consecutiveFailures: Int): Long = when {
+            consecutiveFailures <= 0 -> 0L
+            consecutiveFailures == 1 -> 1_000L
+            consecutiveFailures == 2 -> 2_000L
+            consecutiveFailures == 3 -> 4_000L
+            else -> 8_000L
+        }
     }
 }
 
@@ -165,27 +244,65 @@ internal class ReaderPageLoadCoordinator(
 ) {
     private val sources = ConcurrentHashMap<Long, Source>()
 
+    internal fun currentTimeMillis(): Long = now()
+
+    fun enterRecoveryProbe(sourceId: Long) {
+        sources.getOrPut(sourceId) { Source() }.recovering.value = true
+    }
+
+    fun isInRecoveryProbe(sourceId: Long): Boolean = sources[sourceId]?.recovering?.value == true
+
+    fun completeRecoveryProbe(sourceId: Long): Boolean {
+        val source = sources[sourceId] ?: return false
+        return synchronized(source) {
+            if (source.recovering.value) {
+                source.recovering.value = false
+                true
+            } else {
+                false
+            }
+        }
+    }
+
     suspend fun <T> withPermit(
         sourceId: Long,
         foreground: Boolean,
         onStart: () -> Unit = {},
+        manualRetry: Boolean = false,
+        minStartAt: Long = 0L,
         block: suspend () -> T,
     ): T {
         val source = sources.getOrPut(sourceId) { Source() }
         if (foreground) {
-            return source.transfers.withPermit {
-                synchronized(source) { source.lastStart = now() }
-                onStart()
-                block()
+            if (manualRetry) {
+                awaitManualRetryPacing(source, minStartAt)
+            }
+            val execute: suspend () -> T = {
+                source.transfers.withPermit {
+                    synchronized(source) { source.lastStart = now() }
+                    onStart()
+                    block()
+                }
+            }
+            return if (source.recovering.value) {
+                source.probe.withPermit { execute() }
+            } else {
+                execute()
             }
         }
         return source.preloads.withPermit {
             while (true) {
+                if (source.recovering.value) {
+                    source.recovering.first { !it }
+                }
                 val wait = synchronized(source) { source.lastStart?.let { it + PRELOAD_INTERVAL_MS - now() } ?: 0L }
                 if (wait > 0) delay(wait)
+                if (source.recovering.value) continue
                 source.transfers.acquire()
                 val admitted = synchronized(source) {
-                    if (source.lastStart?.let { now() - it >= PRELOAD_INTERVAL_MS } != false) {
+                    if (!source.recovering.value &&
+                        source.lastStart?.let { now() - it >= PRELOAD_INTERVAL_MS } != false
+                    ) {
                         source.lastStart = now()
                         true
                     } else {
@@ -208,13 +325,43 @@ internal class ReaderPageLoadCoordinator(
         }
     }
 
+    private suspend fun awaitManualRetryPacing(source: Source, minStartAt: Long) {
+        while (true) {
+            val wait = synchronized(source) {
+                val currentTime = now()
+                val sourceWait = source.lastManualRetryStart?.let { it + RETRY_MIN_INTERVAL_MS - currentTime } ?: 0L
+                val pageWait = minStartAt - currentTime
+                maxOf(sourceWait, pageWait, 0L)
+            }
+            if (wait > 0L) delay(wait)
+            val admitted = synchronized(source) {
+                val currentTime = now()
+                val sourceReady = source.lastManualRetryStart?.let {
+                    currentTime - it >= RETRY_MIN_INTERVAL_MS
+                } != false
+                val pageReady = currentTime >= minStartAt
+                if (sourceReady && pageReady) {
+                    source.lastManualRetryStart = currentTime
+                    true
+                } else {
+                    false
+                }
+            }
+            if (admitted) return
+        }
+    }
+
     private class Source {
         val transfers = Semaphore(2)
         val preloads = Semaphore(1)
+        val probe = Semaphore(1)
+        val recovering = MutableStateFlow(false)
         var lastStart: Long? = null
+        var lastManualRetryStart: Long? = null
     }
 
     private companion object {
         const val PRELOAD_INTERVAL_MS = 1_000L
+        const val RETRY_MIN_INTERVAL_MS = 1_000L
     }
 }

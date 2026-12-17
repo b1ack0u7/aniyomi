@@ -163,7 +163,7 @@ class PagerViewerAdapter(private val viewer: PagerViewer) : ViewPagerAdapter() {
             if (position != -1) {
                 return position
             } else {
-                logcat { "Position for ${view.item} not found" }
+                if (!viewer.activity.viewModel.incognitoMode) logcat { "Position for ${view.item} not found" }
             }
         }
         return POSITION_NONE
