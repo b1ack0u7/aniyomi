@@ -19,7 +19,9 @@ import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.i18n.stringResource
 
 @Composable
-fun Screen.migrateMangaSourceTab(): TabContent {
+fun Screen.migrateMangaSourceTab(
+    navigateUp: (() -> Unit)? = null,
+): TabContent {
     val uriHandler = LocalUriHandler.current
     val navigator = LocalNavigator.currentOrThrow
     val screenModel = rememberScreenModel { MigrateMangaSourceScreenModel() }
@@ -27,6 +29,7 @@ fun Screen.migrateMangaSourceTab(): TabContent {
 
     return TabContent(
         titleRes = MR.strings.label_migration,
+        navigateUp = navigateUp,
         actions = persistentListOf(
             AppBar.Action(
                 title = stringResource(MR.strings.migration_help_guide),

@@ -8,11 +8,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.platform.LocalContext
 import cafe.adriel.voyager.core.model.rememberScreenModel
+import cafe.adriel.voyager.navigator.LocalNavigator
 import cafe.adriel.voyager.navigator.Navigator
+import cafe.adriel.voyager.navigator.currentOrThrow
 import cafe.adriel.voyager.navigator.tab.LocalTabNavigator
 import cafe.adriel.voyager.navigator.tab.TabOptions
+import eu.kanade.domain.ui.model.NavStyle
 import eu.kanade.presentation.components.TabbedScreen
 import eu.kanade.presentation.util.Tab
 import eu.kanade.tachiyomi.R
@@ -25,12 +29,14 @@ import eu.kanade.tachiyomi.ui.browse.manga.extension.MangaExtensionsScreenModel
 import eu.kanade.tachiyomi.ui.browse.manga.extension.mangaExtensionsTab
 import eu.kanade.tachiyomi.ui.browse.manga.migration.sources.migrateMangaSourceTab
 import eu.kanade.tachiyomi.ui.browse.manga.source.mangaSourcesTab
+import eu.kanade.tachiyomi.ui.home.HomeScreen
 import eu.kanade.tachiyomi.ui.main.MainActivity
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.launch
 import tachiyomi.i18n.MR
 import tachiyomi.presentation.core.i18n.stringResource
 
@@ -66,6 +72,20 @@ data object BrowseTab : Tab {
     @Composable
     override fun Content() {
         val context = LocalContext.current
+        val navigator = LocalNavigator.currentOrThrow
+        val scope = rememberCoroutineScope()
+        val fromMore = currentNavigationStyle() == NavStyle.MOVE_BROWSE_TO_MORE
+        val navigateUp: (() -> Unit)? = if (fromMore) {
+            {
+                if (navigator.lastItem == HomeScreen) {
+                    scope.launch { HomeScreen.openTab(HomeScreen.Tab.AnimeLib()) }
+                } else {
+                    navigator.pop()
+                }
+            }
+        } else {
+            null
+        }
 
         // Hoisted for extensions tab's search bar
         val mangaExtensionsScreenModel = rememberScreenModel { MangaExtensionsScreenModel() }
@@ -75,12 +95,12 @@ data object BrowseTab : Tab {
         val animeExtensionsState by animeExtensionsScreenModel.state.collectAsState()
 
         val tabs = persistentListOf(
-            animeSourcesTab(),
-            mangaSourcesTab(),
-            animeExtensionsTab(animeExtensionsScreenModel),
-            mangaExtensionsTab(mangaExtensionsScreenModel),
-            migrateAnimeSourceTab(),
-            migrateMangaSourceTab(),
+            animeSourcesTab(navigateUp),
+            mangaSourcesTab(navigateUp),
+            animeExtensionsTab(animeExtensionsScreenModel, navigateUp = navigateUp),
+            mangaExtensionsTab(mangaExtensionsScreenModel, navigateUp = navigateUp),
+            migrateAnimeSourceTab(navigateUp),
+            migrateMangaSourceTab(navigateUp),
         )
 
         val state = rememberPagerState { tabs.size }

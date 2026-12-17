@@ -20,7 +20,9 @@ import tachiyomi.i18n.aniyomi.AYMR
 import tachiyomi.presentation.core.i18n.stringResource
 
 @Composable
-fun Screen.migrateAnimeSourceTab(): TabContent {
+fun Screen.migrateAnimeSourceTab(
+    navigateUp: (() -> Unit)? = null,
+): TabContent {
     val uriHandler = LocalUriHandler.current
     val navigator = LocalNavigator.currentOrThrow
     val screenModel = rememberScreenModel { MigrateAnimeSourceScreenModel() }
@@ -28,6 +30,7 @@ fun Screen.migrateAnimeSourceTab(): TabContent {
 
     return TabContent(
         titleRes = AYMR.strings.label_migration_anime,
+        navigateUp = navigateUp,
         actions = persistentListOf(
             AppBar.Action(
                 title = stringResource(MR.strings.migration_help_guide),

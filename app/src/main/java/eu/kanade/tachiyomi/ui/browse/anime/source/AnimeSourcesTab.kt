@@ -25,13 +25,16 @@ import tachiyomi.i18n.aniyomi.AYMR
 import tachiyomi.presentation.core.i18n.stringResource
 
 @Composable
-fun Screen.animeSourcesTab(): TabContent {
+fun Screen.animeSourcesTab(
+    navigateUp: (() -> Unit)? = null,
+): TabContent {
     val navigator = LocalNavigator.currentOrThrow
     val screenModel = rememberScreenModel { AnimeSourcesScreenModel() }
     val state by screenModel.state.collectAsState()
 
     return TabContent(
         titleRes = AYMR.strings.label_anime_sources,
+        navigateUp = navigateUp,
         actions = persistentListOf(
             AppBar.Action(
                 title = stringResource(MR.strings.action_global_search),
